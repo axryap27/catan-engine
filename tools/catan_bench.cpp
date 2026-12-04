@@ -4,7 +4,7 @@
 //
 // Defaults: 2000 games from seed 1, random play, one thread. The checksum (xor of final state
 // hashes) changes only when play changes, and does not depend on the thread count.
-//   --policy greedy  all four seats play the greedy baseline: realistic ~70-turn games
+//   --policy greedy  all four seats play the greedy baseline: realistic ~78-turn games
 //   --threads N      play on N threads (0 = all hardware threads); games share nothing
 //   --sweep          repeat the run at 1, 2, 4, ... threads and the hardware count, and print
 //                    throughput and scaling

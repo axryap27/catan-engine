@@ -1,4 +1,5 @@
-"""Measuring an agent: the random bot, and matches against random, greedy or itself."""
+"""Measuring an agent: matches against random, greedy or itself (the random bot and the game loop
+are rollout.py's; random_actions is re-exported here)."""
 
 import math
 from dataclasses import dataclass

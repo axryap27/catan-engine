@@ -21,7 +21,7 @@ namespace catan {
 inline constexpr int VICTORY_POINTS_TO_WIN = 10;
 inline constexpr int DISCARD_THRESHOLD = 7;  // a 7 makes hands larger than this discard half
 // The game ends with no winner once `turn` reaches this. Placeholder until scoring of capped
-// games is decided (STATUS.md, open decisions).
+// games is decided (still an open decision).
 inline constexpr uint16_t TURN_CAP = 1000;
 
 // Build costs, indexed by Resource (brick, lumber, wool, grain, ore).

@@ -36,7 +36,7 @@ A C++ engine for 4-player Settlers of Catan, plus a self-play pipeline that trai
  └──────────────────────┘
 ```
 
-The only link between C++ and Python is files: game data flows one way, model checkpoints flow back.
+In the planned pipeline the only link between C++ and Python is files: game data flows one way, model checkpoints flow back. Today the learning-stage trainer (`train/`) instead plays its games through the `bind` module, in one process.
 
 ## Modules
 
@@ -61,7 +61,8 @@ The only link between C++ and Python is files: game data flows one way, model ch
                  │  eval  │  tournaments, baselines, ratings
                  └────────┘
 
-   bind: Python bindings for debugging and tests, never in training
+   bind: Python bindings for debugging and tests (and, until selfplay exists, the
+         learning-stage trainer's games), not in the planned training pipeline
 ```
 
 | Module | Responsibility |
@@ -73,7 +74,7 @@ The only link between C++ and Python is files: game data flows one way, model ch
 | `search` | Look-ahead search (ISMCTS) used at evaluation time |
 | `selfplay` | Runs many games in parallel and writes training data |
 | `eval` | Plays matches and measures strength |
-| `bind` | Thin Python bindings for notebooks, debugging, and comparisons with other engines |
+| `bind` | Thin Python bindings for notebooks, debugging, and comparisons with other engines; also how the learning-stage trainer plays games until `selfplay` exists |
 
 ## The decision loop
 

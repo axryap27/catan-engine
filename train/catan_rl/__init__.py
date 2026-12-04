@@ -1,10 +1,12 @@
-"""PPO trainer for the Catan engine.
+"""Reinforcement-learning trainer for the Catan engine (REINFORCE, actor-critic and GAE so far;
+PPO is next).
 
     engine        imports the compiled catan_engine module (from build/python/bind if needed)
     actions       the move distribution: a type, then that type's argument, both masked
     policy        PolicyNet (observation -> logits) and Agent (plays games: numpy in, numpy out)
-    evaluate      the random bot and play_match: win rate against random, greedy or itself
-    rollout       play(): batches of games against bots, optionally recording the agent's moves
+    evaluate      play_match: win rate against random, greedy or itself
+    rollout       the random bot, and play(): batches of games against bots, optionally recording
+                  the agent's moves
     trainer       the training loop every algorithm shares (Config, Trainer)
     reinforce     stage 2: REINFORCE against bots
     actor_critic  stage 3: a critic (value head), discounted returns, the actor-critic loss

@@ -25,7 +25,7 @@ These choices from Settlers-RL are sound and cheap to copy.
 
 | Idea | What it means | Why it works |
 | --- | --- | --- |
-| Board encoded per tile, with attention | Each of the 19 hexes becomes a 61-number feature vector. Two rounds of attention let every tile see every other tile before the results are combined | A tile's value depends on the rest of the board, such as nearby ports and who has built around it |
+| Board encoded per tile, with attention | Each of the 19 hexes becomes a 102-number feature vector. Two rounds of attention let every tile see every other tile before the results are combined | A tile's value depends on the rest of the board, such as nearby ports and who has built around it |
 | LayerNorm | A normalization step after each attention and fully connected layer | Settlers-RL reports this mattered a lot for stable training |
 | Number tokens one-hot | Each hex's dice number (2-12) is a category, not a quantity | 6 and 8 are the best numbers and 2 and 12 the worst, so "bigger is better" is false and the raw number would mislead the network |
 | Seats relative to the viewer | Players are encoded as "me, next player clockwise, the one after, the one after that" | The same position looks the same no matter which seat the agent sits in |
