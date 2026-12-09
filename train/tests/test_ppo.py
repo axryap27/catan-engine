@@ -291,13 +291,22 @@ def perturb(net: torch.nn.Module, seed: int) -> None:
             p.add_(0.1 * torch.randn(p.shape, generator=g))
 
 
-def reference_update(net, ep, cfg: Config, update: int = 0):
+# Adam's eps for the step-by-step comparisons. Adam scales each step to about lr whatever the
+# gradient's size, so a weight whose gradient nearly cancels to 0 moves +-lr on the SIGN of
+# rounding noise: values differing by 1e-7 (the trainer computes the critic in chunks, the
+# reference all at once, and BLAS may round those differently, as on CI's macOS VMs) then move a
+# few of 75k weights by 1e-5. With eps 1e-3, near-zero gradients take near-zero steps and the
+# comparison stays tight everywhere else.
+ADAM_EPS = 1e-3
+
+
+def reference_update(net, ep, cfg: Config, update: int = 0, eps: float = ADAM_EPS):
     """The module docstring's update, written out with none of ppo.py but epoch_order: per
     epoch, the critic's values (fresh each epoch, or once), GAE's advantages and the targets
     A + V; per minibatch of the epoch's order, the clipped loss on the whole minibatch at once,
     the gradient's norm clipped, one Adam step. Returns the net and the norms."""
     net = fresh_copy(net)
-    opt = torch.optim.Adam(net.parameters(), lr=cfg.lr)
+    opt = torch.optim.Adam(net.parameters(), lr=cfg.lr, eps=eps)
     rewards = final_move_rewards(ep, game_rewards(ep, cfg.reward))
     obs, mask = torch.as_tensor(ep.obs), torch.as_tensor(ep.mask)
     types, args = torch.as_tensor(ep.types), torch.as_tensor(ep.args)
@@ -343,6 +352,8 @@ def test_an_update_is_the_documented_loop(tmp_path, play_calls, changes):
     minibatch into forward/backward chunks of at most `minibatch` moves: the same steps."""
     cfg = dataclasses.replace(TINY, **changes)
     trainer = Trainer(cfg, tmp_path)
+    for group in trainer.optimizer.param_groups:
+        group["eps"] = ADAM_EPS  # as reference_update's (see ADAM_EPS)
     perturb(trainer.net, 3)
     before = copy.deepcopy(trainer.net)
     norms = []
