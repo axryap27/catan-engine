@@ -29,6 +29,7 @@ their inputs.
 
 import functools
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -213,3 +214,96 @@ def log_prob_entropy(logits: torch.Tensor, mask: torch.Tensor, phases: torch.Ten
     # distribution here, but only for a type whose P(type) is exactly 0, so it adds nothing.
     entropy = type_entropy + (type_p * arg_entropy).sum(dim=-1)
     return log_prob, entropy
+
+
+# ---- numpy fast paths ---------------------------------------------------------------------------
+#
+# Playing needs no gradients, and for the handful of rows a rollout step decides, torch's
+# per-op dispatch costs far more than the arithmetic. These versions do the same maths in numpy
+# on one batch of arrays, drawing all their randomness in ONE torch.rand call on the caller's
+# generator (so checkpointed generator state stays the single source of randomness).
+
+_TYPE_SECTION_NP = TYPE_SECTION.numpy()
+_SECTION_COLUMNS_NP = _SECTION_COLUMNS.numpy()  # (8, 72); padding entries point at MASK_SIZE
+_NEG32 = np.float32(NEG)
+
+
+def phase_of_np(obs: np.ndarray) -> np.ndarray:
+    """phase_of for a numpy (B, OBS_SIZE) array."""
+    return obs[:, _PHASE_START:_PHASE_END].argmax(axis=1)
+
+
+def _arg_sections_np(types: np.ndarray, phases: np.ndarray) -> np.ndarray:
+    """arg_sections in numpy."""
+    sections = _TYPE_SECTION_NP[types]
+    picking_resource = ((phases == _YOP_PICK) | (phases == _MONOPOLY_PICK)) & (types == _PLAY_DEV)
+    return np.where(picking_resource, _RESOURCE, sections)
+
+
+def _uniforms(rows: int, generator: torch.Generator | None) -> np.ndarray:
+    """(rows, 2) float32 in (0, 1]: one draw for the type, one for the argument."""
+    device = generator.device if generator is not None else None
+    return 1.0 - torch.rand((rows, 2), generator=generator, device=device).cpu().numpy()
+
+
+def _pick(cdf: np.ndarray, u: np.ndarray) -> np.ndarray:
+    """Inverse-CDF draw per row from an unnormalised cumulative sum cdf (B, K) and u in (0, 1]:
+    the number of entries strictly below u * total. Entries with zero probability are never
+    chosen: leading ones sit at 0 < u * total, trailing ones at cdf == total >= u * total."""
+    return (cdf < (u * cdf[:, -1])[:, None]).sum(axis=1)
+
+
+def sample_np(logits: np.ndarray, mask: np.ndarray, phases: np.ndarray,
+              generator: torch.Generator | None = None
+              ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """sample() for numpy arrays and no gradient: (types int64, args int64, log_prob float32),
+    the same distribution and the same log_prob as log_prob_entropy gives the drawn moves.
+    logits must be float32."""
+    rows = len(logits)
+    r = np.arange(rows)
+    u = _uniforms(rows, generator)
+    masked = np.empty((rows, ce.MASK_SIZE + 1), np.float32)  # + the NEG pad column
+    masked[:, :-1] = np.where(mask > 0, logits, _NEG32)
+    masked[:, -1] = _NEG32
+
+    type_l = masked[:, :NUM_TYPES]
+    type_max = type_l.max(axis=1, keepdims=True)
+    type_p = np.exp(type_l - type_max)
+    type_sum = type_p.sum(axis=1)
+    types = _pick(np.cumsum(type_p, axis=1), u[:, 0])
+    type_logp = type_l[r, types] - type_max[:, 0] - np.log(type_sum)
+
+    sections = _arg_sections_np(types, phases)
+    arg_l = masked[r[:, None], _SECTION_COLUMNS_NP[sections]]  # (B, 72)
+    arg_max = arg_l.max(axis=1, keepdims=True)
+    arg_p = np.exp(arg_l - arg_max)
+    args = _pick(np.cumsum(arg_p, axis=1), u[:, 1])
+    arg_logp = arg_l[r, args] - arg_max[:, 0] - np.log(arg_p.sum(axis=1))
+    none = sections == 0
+    args = np.where(none, 0, args)
+    log_prob = type_logp + np.where(none, np.float32(0), arg_logp)
+    return types.astype(np.int64), args.astype(np.int64), log_prob.astype(np.float32)
+
+
+def uniform_legal_np(mask: np.ndarray, phases: np.ndarray,
+                     generator: torch.Generator | None = None
+                     ) -> tuple[np.ndarray, np.ndarray]:
+    """(types, args) int64: a uniformly random legal type, then a uniformly random legal argument
+    of its section (sample() with all-zero logits, without building them)."""
+    rows = len(mask)
+    r = np.arange(rows)
+    u = _uniforms(rows, generator)
+    cum = np.cumsum(mask[:, :NUM_TYPES] > 0, axis=1)
+    count = cum[:, -1]
+    k = np.minimum((u[:, 0] * count).astype(np.int64), count - 1)
+    types = (cum <= k[:, None]).sum(axis=1)  # the k-th (0-based) legal type
+
+    sections = _arg_sections_np(types, phases)
+    padded = np.zeros((rows, ce.MASK_SIZE + 1), np.uint8)
+    padded[:, :-1] = mask
+    legal = padded[r[:, None], _SECTION_COLUMNS_NP[sections]] > 0  # (B, 72)
+    cum = np.cumsum(legal, axis=1)
+    count = cum[:, -1]
+    k = np.minimum((u[:, 1] * count).astype(np.int64), count - 1)
+    args = (cum <= k[:, None]).sum(axis=1)
+    return types.astype(np.int64), np.where(sections == 0, 0, args).astype(np.int64)

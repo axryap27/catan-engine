@@ -443,3 +443,45 @@ def test_agent_generator_drives_the_agent(runs):
                  generator=gen(SETUPS["greedy"].generator_seed), record=True)
     n = min(ep.moves, other.moves)
     assert not np.array_equal(ep.types[:n], other.types[:n])
+
+
+# ---- random_actions: the numpy implementation -------------------------------------------------
+
+def test_random_actions_args_and_resource_rule(positions):
+    """Argument-less types get arg 0; in YOP_PICK / MONOPOLY_PICK the PLAY_DEV argument names a
+    resource (a legal entry of the resource section); every draw is legal by the mask."""
+    start, size = ce.MASK_SECTIONS["resource"]
+    seen_pick = 0
+    for seed in range(5):
+        types, args = random_actions(positions.obs, positions.mask, gen(seed))
+        for i, (t, a) in enumerate(zip(types.tolist(), args.tolist())):
+            assert positions.games[i].is_legal(t, a)
+            if t in (AT.ROLL, AT.BUY_DEV, AT.END_TURN, AT.PROPOSE_TRADE, AT.RESPOND_TRADE):
+                assert a == 0
+            if positions.phases[i] in (ce.Phase.YOP_PICK, ce.Phase.MONOPOLY_PICK):
+                assert t == AT.PLAY_DEV and 0 <= a < size
+                assert positions.mask[i, start + a] != 0
+                seen_pick += 1
+    assert seen_pick > 0
+
+
+def test_random_actions_reaches_every_legal_type(positions):
+    """On every position, repeated draws hit every legal type and nothing else."""
+    reps = 200
+    obs, mask = np.repeat(positions.obs, reps, axis=0), np.repeat(positions.mask, reps, axis=0)
+    types, _ = random_actions(obs, mask, gen(3))
+    for i in range(len(positions)):
+        legal_types = {t for t, _ in positions.legal[i]}
+        got = set(types[i * reps:(i + 1) * reps].tolist())
+        assert got <= legal_types
+        if len(legal_types) <= 4:  # 200 draws miss a 1-in-4 type with probability ~1e-25
+            assert got == legal_types
+
+
+def test_random_actions_same_seed_same_draws_and_generator_advances(positions):
+    g = gen(9)
+    first = random_actions(positions.obs, positions.mask, g)
+    second = random_actions(positions.obs, positions.mask, g)  # the generator moved on
+    again = random_actions(positions.obs, positions.mask, gen(9))
+    assert np.array_equal(first[0], again[0]) and np.array_equal(first[1], again[1])
+    assert not (np.array_equal(first[0], second[0]) and np.array_equal(first[1], second[1]))

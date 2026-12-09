@@ -227,3 +227,77 @@ def test_act_accepts_row_subsets_and_leaves_inputs_alone(net, positions):
         assert np.array_equal(x, y)
     assert np.array_equal(obs, positions.obs) and np.array_equal(mask, positions.mask)
     assert_legal(positions, range(0, len(positions), 2), from_view[0], from_view[1])
+
+
+# ---- Agent.act: the fast numpy sampler ----------------------------------------------------
+
+def loud_net(seed: int = 3) -> PolicyNet:
+    """A net whose logits are far from uniform, so log-prob checks are not trivially log(1/n)."""
+    net = make_net(seed, hidden=64)
+    with torch.no_grad():
+        net.head.weight.mul_(100.0)
+        net.head.bias.normal_(0, 1.0, generator=gen(seed))
+    return net
+
+
+def test_act_log_prob_equals_log_prob_entropy_on_real_rollouts():
+    """PPO needs ratio == 1 before any update: the recorded log_prob is log_prob_entropy's."""
+    from catan_rl.rollout import play
+    for opponent, games in (("greedy", 8), ("random", 4)):
+        agent = Agent(loud_net(), generator=gen(1))
+        ep = play(agent, opponent, games=games, first_seed=77, generator=gen(2), record=True)
+        assert ep.moves > 100
+        obs = torch.as_tensor(ep.obs)
+        with torch.no_grad():
+            lp, _ = actions.log_prob_entropy(
+                agent.net(obs), torch.as_tensor(ep.mask), actions.phase_of(obs),
+                torch.as_tensor(ep.types), torch.as_tensor(ep.args))
+        np.testing.assert_allclose(ep.log_prob, lp.numpy(), rtol=0, atol=1e-5)
+        assert (ep.mask[np.arange(ep.moves), ep.types] != 0).all()
+
+
+def test_act_samples_are_legal_with_loud_net(positions):
+    agent = Agent(loud_net(), generator=gen(4))
+    for _ in range(5):
+        types, args, _ = agent.act(positions.obs, positions.mask)
+        for i, (t, a) in enumerate(zip(types.tolist(), args.tolist())):
+            assert positions.games[i].is_legal(t, a)
+
+
+def test_act_distribution_matches_actions_sample(positions):
+    """On one position, drawn many times, Agent.act's move frequencies match the exact
+    probabilities of log_prob_entropy (which actions.sample draws from) within 5 standard errors."""
+    net = loud_net()
+    i = max(positions.where(lambda j: positions.phases[j] == ce.Phase.MAIN),
+            key=lambda j: (len(positions.legal[j]), -j))
+    n = 20_000
+    obs = np.repeat(positions.obs[i:i + 1], n, axis=0)
+    mask = np.repeat(positions.mask[i:i + 1], n, axis=0)
+    types, args, _ = Agent(net, generator=gen(8)).act(obs, mask)
+    counts: dict = {}
+    for m in zip(types.tolist(), args.tolist()):
+        counts[m] = counts.get(m, 0) + 1
+    moves = positions.legal[i]
+    k = len(moves)
+    t = torch.tensor([m[0] for m in moves])
+    a = torch.tensor([m[1] for m in moves])
+    o = torch.as_tensor(positions.obs[i:i + 1]).expand(k, -1)
+    with torch.no_grad():
+        want, _ = actions.log_prob_entropy(
+            net(o), torch.as_tensor(positions.mask[i:i + 1]).expand(k, -1),
+            actions.phase_of(o), t, a)
+    p = want.exp().numpy()
+    assert abs(p.sum() - 1) < 1e-4
+    assert set(counts) <= set(moves)
+    for move, pm in zip(moves, p):
+        se = np.sqrt(pm * (1 - pm) / n)
+        assert abs(counts.get(move, 0) / n - pm) <= 5 * se + 1e-4, move
+
+
+def test_deterministic_act_matches_mode_exactly(positions):
+    net = loud_net()
+    types, args, _ = Agent(net, deterministic=True).act(positions.obs, positions.mask)
+    obs = torch.as_tensor(positions.obs)
+    with torch.no_grad():
+        t, a = actions.mode(net(obs), torch.as_tensor(positions.mask), actions.phase_of(obs))
+    assert np.array_equal(types, t.numpy()) and np.array_equal(args, a.numpy())

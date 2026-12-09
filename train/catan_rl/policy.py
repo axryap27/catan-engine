@@ -64,19 +64,22 @@ class Agent:
             ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """obs (B, OBS_SIZE) uint8 and mask (B, MASK_SIZE) uint8, as from VecGames.observe() or
         a subset of its rows; B = 0 is allowed. Returns (types int64 (B,), args int64 (B,),
-        log_prob float32 (B,)): each chosen move and its log-probability under the net. Runs
-        under torch.no_grad()."""
+        log_prob float32 (B,)): each chosen move and its log-probability under the net. No
+        gradients."""
         if len(obs) == 0:
             return (np.empty(0, np.int64), np.empty(0, np.int64), np.empty(0, np.float32))
-        with torch.no_grad():  # playing, not learning: skip building the autograd graph
+        # inference_mode is no_grad plus skipped version-counter bookkeeping. Only the network
+        # runs in torch: the sampling is numpy (actions.sample_np), where a few rows cost far
+        # less than torch's per-op dispatch.
+        with torch.inference_mode():
             obs_t = torch.as_tensor(obs, device=self.device)
-            mask_t = torch.as_tensor(mask, device=self.device)
             logits = self.net(obs_t)
-            phases = actions.phase_of(obs_t)
             if self.deterministic:
+                mask_t = torch.as_tensor(mask, device=self.device)
+                phases = actions.phase_of(obs_t)
                 types, args = actions.mode(logits, mask_t, phases)
                 log_prob, _ = actions.log_prob_entropy(logits, mask_t, phases, types, args)
-            else:
-                types, args, log_prob = actions.sample(logits, mask_t, phases, self.generator)
-        return (types.cpu().numpy(), args.cpu().numpy(),
-                log_prob.to(torch.float32).cpu().numpy())
+                return (types.cpu().numpy(), args.cpu().numpy(),
+                        log_prob.to(torch.float32).cpu().numpy())
+            logits_np = logits.float().cpu().numpy()
+        return actions.sample_np(logits_np, mask, actions.phase_of_np(obs), self.generator)

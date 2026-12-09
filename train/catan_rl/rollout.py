@@ -25,16 +25,15 @@ OPPONENTS = ("random", "greedy", "self")
 def random_actions(obs: np.ndarray, mask: np.ndarray,
                    generator: torch.Generator | None = None) -> tuple[np.ndarray, np.ndarray]:
     """The random bot: a uniformly random legal type, then a uniformly random legal argument
-    (actions.sample with all-zero logits). Arrays as for Agent.act; returns (types, args) int64.
+    (actions.sample with all-zero logits, done in numpy). Arrays as for Agent.act; returns
+    (types, args) int64.
 
     The C++ random policy (eval/) is uniform over all legal moves instead, so it ends its turn
     far less often; the two are different baselines."""
     # All-zero logits give every legal type the same probability, and then every legal argument
-    # the same probability: exactly the random bot, with no network needed.
-    logits = torch.zeros(len(obs), ce.MASK_SIZE)
-    types, args, _ = actions.sample(
-        logits, torch.as_tensor(mask), actions.phase_of(torch.as_tensor(obs)), generator)
-    return types.numpy(), args.numpy()
+    # the same probability: exactly the random bot, with no network (and no logits) needed.
+    # One torch.rand call on `generator` supplies every draw; the rest is numpy.
+    return actions.uniform_legal_np(mask, actions.phase_of_np(obs), generator)
 
 
 @dataclass(frozen=True)
@@ -113,9 +112,9 @@ def play(agent: Agent, opponent: str = "random", games: int = 64, first_seed: in
             agent_rows = ~finished & (decider == seat)
         # A finished slot restarts as a fresh game that nobody scores; random play is the
         # cheapest way to keep it running, since the loop steps all slots together.
-        random_rows = finished.copy()
+        random_rows = finished
         if opponent == "random":
-            random_rows |= ~agent_rows
+            random_rows = finished | ~agent_rows
         elif opponent == "greedy":
             greedy_rows = ~agent_rows & ~finished
             if greedy_rows.any():
@@ -123,23 +122,27 @@ def play(agent: Agent, opponent: str = "random", games: int = 64, first_seed: in
                 types[greedy_rows] = greedy_types[greedy_rows]
                 args[greedy_rows] = greedy_args[greedy_rows]
 
+        # Index arrays, built once, instead of re-scanning a boolean mask for every array.
+        agent_idx = np.flatnonzero(agent_rows)
+        random_idx = np.flatnonzero(random_rows)
+
         # The random bot draws before the agent does, step by step: when both share one
         # generator (or torch's global one) this order fixes who gets which random numbers.
-        if random_rows.any():
-            types[random_rows], args[random_rows] = random_actions(
-                obs[random_rows], mask[random_rows], generator)
-        if agent_rows.any():
-            agent_obs, agent_mask = obs[agent_rows], mask[agent_rows]
+        if len(random_idx):
+            types[random_idx], args[random_idx] = random_actions(
+                obs[random_idx], mask[random_idx], generator)
+        if len(agent_idx):
+            agent_obs, agent_mask = obs[agent_idx], mask[agent_idx]
             agent_types, agent_args, agent_log_prob = agent.act(agent_obs, agent_mask)
-            types[agent_rows], args[agent_rows] = agent_types, agent_args
-            decisions += int(agent_rows.sum())
+            types[agent_idx], args[agent_idx] = agent_types, agent_args
+            decisions += len(agent_idx)
             if record:
                 chunks["obs"].append(agent_obs)
                 chunks["mask"].append(agent_mask)
                 chunks["types"].append(agent_types)
                 chunks["args"].append(agent_args)
                 chunks["log_prob"].append(agent_log_prob)
-                chunks["game"].append(np.flatnonzero(agent_rows))
+                chunks["game"].append(agent_idx)
 
         done, winner, final_vp, final_turns = env.step(types, args)
 

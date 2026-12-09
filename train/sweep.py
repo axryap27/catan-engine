@@ -1,6 +1,6 @@
 """Run many training runs at once on one machine, and compare them.
 
-    .venv/bin/python train/sweep.py run SPEC.json --parallel 4 --threads 1    # launch (or resume)
+    .venv/bin/python train/sweep.py run SPEC.json --parallel 6 --threads 1    # launch (or resume)
     .venv/bin/python train/sweep.py run SPEC.json --dry-run                   # just show the plan
     .venv/bin/python train/sweep.py summary runs/gae-lr --csv summary.csv    # one row per run, then per config
     .venv/bin/python train/sweep.py curves runs/gae-lr --csv curves.csv      # every metrics line, for plotting
@@ -601,7 +601,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     run = sub.add_parser("run", help="launch (or resume) the runs of a spec")
     run.add_argument("spec", help="the sweep's JSON spec")
-    run.add_argument("--parallel", type=int, default=4, help="runs at once (default %(default)s)")
+    run.add_argument("--parallel", type=int, default=6,
+                     help="runs at once (default %(default)s, the best measured on a 6P+6E Mac "
+                          "with --threads 1)")
     run.add_argument("--threads", type=int, default=1,
                      help="torch/OpenMP threads per run (default %(default)s); parallel x "
                           "threads is the number of cores used")
