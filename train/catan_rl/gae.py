@@ -72,8 +72,16 @@ def td_errors(rewards: np.ndarray, values: np.ndarray, game: np.ndarray, games: 
     critic's value at move m. game (M,) int64: the game, 0 .. games - 1, that move m was made
     in. Moves are in the order they were played, the games' moves interleaved (as in Episodes).
     M = 0 gives an empty array. Does not modify its inputs."""
-    # Stage 4, step 1.
-    raise NotImplementedError("stage 4, step 1: td_errors")
+    deltas = np.zeros(len(rewards), dtype=np.float32)
+    # Walk backwards, as in discounted_returns: when we reach move m, its game's next move has
+    # been seen already, and next_value[g] holds that move's value (0 until then: after a game's
+    # last move there is nothing more to come).
+    next_value = np.zeros(games, dtype=np.float64)
+    for m in range(len(rewards) - 1, -1, -1):
+        g = game[m]
+        deltas[m] = rewards[m] + gamma * next_value[g] - values[m]
+        next_value[g] = values[m]
+    return deltas
 
 
 def gae_advantages(rewards: np.ndarray, values: np.ndarray, game: np.ndarray, games: int,
@@ -87,8 +95,10 @@ def gae_advantages(rewards: np.ndarray, values: np.ndarray, game: np.ndarray, ga
 
     where delta = td_errors(rewards, values, game, games, gamma). The arguments are td_errors';
     lam is in [0, 1]. M = 0 gives an empty array. Does not modify its inputs."""
-    # Stage 4, step 2.
-    raise NotImplementedError("stage 4, step 2: gae_advantages")
+    # A[m] = delta[m] + (gamma * lam) * A[n1] is discounted_returns' recursion, with the TD
+    # errors as the per-move rewards and gamma * lam as the discount.
+    deltas = td_errors(rewards, values, game, games, gamma)
+    return actor_critic.discounted_returns(deltas, game, games, gamma * lam)
 
 
 class Trainer(actor_critic.Trainer):

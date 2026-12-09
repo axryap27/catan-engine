@@ -26,6 +26,7 @@ from dataclasses import dataclass
 
 import numpy as np
 import torch
+from torch import nn
 
 from catan_rl import trainer
 from catan_rl.policy import PolicyNet
@@ -56,14 +57,23 @@ class ActorCriticNet(PolicyNet):
 
     def __init__(self, hidden: int = 256, layers: int = 2):
         super().__init__(hidden, layers)
-        # Stage 3, step 1: the critic's layers.
-        raise NotImplementedError("stage 3, step 1: ActorCriticNet's critic")
+        # One body, two heads: the critic reads the same features as the actor's head, so
+        # whatever the body learns about the board serves both.
+        self.value_head = nn.Linear(self.head.in_features, 1)
+        # Small weights, like the actor's head: every value starts near 0. On a first batch
+        # of games that gives a value loss of 0.27 and a gradient norm of 2.8;
+        # orthogonal gain 1 starts the values at -0.5 +- 0.3, the loss at 0.89 and the norm at
+        # 30. The policy's own gradient norm is about 0.02 either way, and clipping scales the
+        # whole gradient by max_grad_norm / norm, so a wild critic slows the actor down too.
+        nn.init.orthogonal_(self.value_head.weight, gain=0.01)
+        nn.init.zeros_(self.value_head.bias)
 
     def logits_and_value(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """obs (B, OBS_SIZE), uint8 or float, on the net's device -> (logits (B, MASK_SIZE),
         equal to forward(obs); value (B,) float32)."""
-        # Stage 3, step 1.
-        raise NotImplementedError("stage 3, step 1: ActorCriticNet.logits_and_value")
+        features = self.features(obs)  # one pass through the body, read by both heads
+        # squeeze(-1): the value head's output is (B, 1), one column; the contract is (B,).
+        return self.head(features), self.value_head(features).squeeze(-1)
 
 
 def final_move_rewards(episodes: Episodes, rewards: np.ndarray) -> np.ndarray:
@@ -91,8 +101,16 @@ def discounted_returns(rewards: np.ndarray, game: np.ndarray, games: int,
     0 .. games - 1, that move m was made in. Moves are in the order they were played, the games'
     moves interleaved (as in Episodes). M = 0 gives an empty array. Does not modify its
     inputs."""
-    # Stage 3, step 2.
-    raise NotImplementedError("stage 3, step 2: discounted_returns")
+    returns = np.zeros(len(rewards), dtype=np.float32)
+    # Walk backwards through the moves: when we reach move m, its game's next move has been
+    # seen already, and later[g] holds that move's return. One running return per game,
+    # because the games' moves are interleaved.
+    later = np.zeros(games, dtype=np.float64)
+    for m in range(len(rewards) - 1, -1, -1):
+        g = game[m]
+        later[g] = rewards[m] + gamma * later[g]
+        returns[m] = later[g]
+    return returns
 
 
 @dataclass(frozen=True)
@@ -111,8 +129,15 @@ def actor_critic_loss(log_prob: torch.Tensor, entropy: torch.Tensor, value: torc
     net's outputs, with gradient; returns (B,) is the moves' returns G. The advantage is a
     constant: no gradient flows through it, so the policy term trains only the actor and the
     critic learns only from the value term."""
-    # Stage 3, step 3.
-    raise NotImplementedError("stage 3, step 3: actor_critic_loss")
+    # detach(): the advantage is a number the policy is scored by, not something to optimize.
+    # Without it, the policy term's gradient would also flow into the critic and push value
+    # to make -advantage * log_prob small, which has nothing to do with predicting returns.
+    advantage = (returns - value).detach()
+    policy = -(advantage * log_prob).mean()
+    value_loss = ((value - returns) ** 2).mean()
+    mean_entropy = entropy.mean()
+    return Losses(total=policy + value_coef * value_loss - entropy_coef * mean_entropy,
+                  policy=policy, value=value_loss, entropy=mean_entropy)
 
 
 def explained_variance(returns: np.ndarray, values: np.ndarray) -> float:
