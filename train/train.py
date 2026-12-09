@@ -4,10 +4,12 @@
     .venv/bin/python train/train.py actor-critic --run runs/ac                   # stage 3
     .venv/bin/python train/train.py actor-critic --run runs/ac --updates 400     # resume, go on
     .venv/bin/python train/train.py gae --run runs/gae                           # stage 4
+    .venv/bin/python train/train.py ppo --run runs/ppo                           # stage 5
 
 Rerunning with the same --run resumes from its checkpoint, with the run's own settings: flags
 you leave out keep them, and a flag that changes one (other than --updates) is an error. Every
-Config field has a flag (--games-per-update, --lr, --reward win|vp, --entropy-coef, ...); see
+Config field has a flag (--games-per-update, --lr, --reward win|vp, --entropy-coef, ...; a
+true/false setting takes true or false, 1 or 0, yes or no); see
 `train/train.py ALGORITHM --help` and catan_rl/trainer.py. --device and --threads (torch's CPU
 threads) are not settings of the run: they are not saved, and may differ on every resume.
 """
@@ -18,12 +20,13 @@ import sys
 
 import torch
 
-from catan_rl import actor_critic, gae, reinforce, trainer
+from catan_rl import actor_critic, gae, ppo, reinforce, trainer
 
 ALGORITHMS: dict[str, type[trainer.Trainer]] = {
     "reinforce": reinforce.Trainer,
     "actor-critic": actor_critic.Trainer,
     "gae": gae.Trainer,
+    "ppo": ppo.Trainer,
 }
 CHOICES = {"reward": trainer.REWARDS, "baseline": reinforce.BASELINES,
            "opponent": trainer.OPPONENTS}
@@ -46,7 +49,27 @@ HELP = {
     "gamma": "discount per agent move (1: every move's return is its game's reward)",
     "value_coef": "weight of the critic's loss",
     "gae_lambda": "GAE's lambda: 1 scores a move by the rest of its game, 0 by its TD error",
+    "clip": "PPO's clip: a move stops pulling once its probability ratio leaves "
+            "[1 - clip, 1 + clip] in the direction its advantage favours",
+    "epochs": "passes over each batch of games",
+    "sgd_minibatches": "minibatches (optimizer steps) per pass; --minibatch still caps the "
+                       "moves per forward/backward chunk",
+    "normalize_advantages": "rescale each minibatch's advantages to mean 0 and std 1",
+    "target_kl": "stop a batch's passes once one's approximate KL exceeds this (0: never)",
+    "recompute_advantages": "recompute the critic's values, the advantages and the targets "
+                            "every pass (false: once per batch)",
 }
+
+
+def parse_bool(text: str) -> bool:
+    """A true/false flag's value: true, 1 or yes; false, 0 or no (any case). bool() would not
+    do: bool("false") is True."""
+    value = text.strip().lower()
+    if value in ("true", "1", "yes"):
+        return True
+    if value in ("false", "0", "no"):
+        return False
+    raise argparse.ArgumentTypeError(f"expected true or false (or 1/0, yes/no), got {text!r}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -63,12 +86,13 @@ def build_parser() -> argparse.ArgumentParser:
         sub.add_argument("--device", default="cpu", help="torch device (default %(default)s)")
         sub.add_argument("--threads", type=int, default=None, help="torch CPU threads (default: "
                          "torch's own); like --device, not a setting of the run")
-        # One flag per Config field, typed from the dataclass. SUPPRESS leaves a flag that
-        # wasn't given out of the parsed args, so main() can tell "not given" from "given the
-        # default".
+        # One flag per Config field, typed from the dataclass (a bool through parse_bool).
+        # SUPPRESS leaves a flag that wasn't given out of the parsed args, so main() can tell
+        # "not given" from "given the default".
         for field in dataclasses.fields(trainer_type.config_type):
             sub.add_argument(
-                "--" + field.name.replace("_", "-"), dest=field.name, type=field.type,
+                "--" + field.name.replace("_", "-"), dest=field.name,
+                type=parse_bool if field.type is bool else field.type,
                 default=argparse.SUPPRESS, choices=CHOICES.get(field.name),
                 help=f"{HELP[field.name]} (default {field.default})")
     return parser

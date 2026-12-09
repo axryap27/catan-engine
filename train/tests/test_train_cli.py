@@ -84,7 +84,7 @@ def test_each_algorithm_has_only_its_own_flags(tmp_path):
     assert "--baseline" not in ga
 
 
-@pytest.mark.parametrize("args", [[], ["--run", "run"], ["ppo", "--run", "run"]],
+@pytest.mark.parametrize("args", [[], ["--run", "run"], ["dqn", "--run", "run"]],
                          ids=["nothing", "no-algorithm", "unknown-algorithm"])
 def test_no_known_algorithm_is_a_usage_error(tmp_path, args):
     r = cli(*args, cwd=tmp_path)

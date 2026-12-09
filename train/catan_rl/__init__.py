@@ -1,5 +1,5 @@
-"""Reinforcement-learning trainer for the Catan engine (REINFORCE, actor-critic and GAE so far;
-PPO is next).
+"""Reinforcement-learning trainer for the Catan engine (REINFORCE, actor-critic, GAE and PPO so
+far; self-play is next).
 
     engine        imports the compiled catan_engine module (from build/python/bind if needed)
     actions       the move distribution: a type, then that type's argument, both masked
@@ -11,4 +11,5 @@ PPO is next).
     reinforce     stage 2: REINFORCE against bots
     actor_critic  stage 3: a critic (value head), discounted returns, the actor-critic loss
     gae           stage 4: actor-critic with generalized advantage estimation
+    ppo           stage 5: PPO, several clipped steps per batch of games
 """

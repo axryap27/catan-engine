@@ -4,10 +4,14 @@ An algorithm is a Trainer subclass: a Config subclass with its own settings, mak
 untrained network) and learn() (the gradient of its loss on a batch of freshly played games).
 The base class does everything else, the same way for every algorithm:
 
-    step()   play config.games_per_update recorded games against config.opponent, learn(),
-             clip the gradient, take one Adam step
-    run()    step until config.updates, evaluating every config.eval_every updates and saving a
-             checkpoint after each evaluation; a run directory resumes exactly where it stopped
+    step()      play config.games_per_update recorded games against config.opponent, then
+                optimize() on them
+    optimize()  turn those games into weight updates: by default learn(), clip the gradient,
+                take one Adam step; an algorithm that takes several steps per batch (PPO)
+                overrides it
+    run()       step until config.updates, evaluating every config.eval_every updates and saving
+                a checkpoint after each evaluation; a run directory resumes exactly where it
+                stopped
 """
 
 import abc
@@ -102,6 +106,13 @@ def check_choice(config: Config, name: str, choices: tuple[str, ...]) -> None:
     """ValueError unless config.<name> is one of `choices`."""
     if getattr(config, name) not in choices:
         raise ValueError(f"unknown {name} {getattr(config, name)!r}: use one of {choices}")
+
+
+def check_bool(config: Config, name: str) -> None:
+    """ValueError unless config.<name> is True or False (not 0, 1 or a string)."""
+    value = getattr(config, name)
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be True or False, got {value!r}")
 
 
 def game_rewards(episodes: Episodes, reward: str) -> np.ndarray:
@@ -235,7 +246,8 @@ class Trainer(abc.ABC):
     def learn(self, episodes: Episodes) -> dict[str, float]:
         """Adds to the net's (zeroed) .grad the gradient of the algorithm's loss on `episodes`,
         games just played by the current net, and returns that batch's statistics for the
-        metrics line: at least "reward" (the mean game reward), "loss" and "entropy"."""
+        metrics line: at least "reward" (the mean game reward), "loss" and "entropy". The
+        default optimize() calls it once per update."""
 
     def log_line(self, metrics: dict) -> str:
         """The line run() logs after each update. A subclass may append its own statistics."""
@@ -256,10 +268,9 @@ class Trainer(abc.ABC):
 
     def step(self) -> dict:
         """One update: play config.games_per_update recorded games against config.opponent on
-        the next training seeds, learn() from them, clip the gradient, take one optimizer step.
-        Returns the metrics: update (after this step), games, moves, win_rate, mean_vp,
-        mean_turns, capped, learn()'s statistics, grad_norm (before clipping), rollout_seconds,
-        update_seconds."""
+        the next training seeds, then optimize() on them. Returns the metrics: update (after
+        this step), games, moves, win_rate, mean_vp, mean_turns, capped, optimize()'s
+        statistics (by default learn()'s and grad_norm), rollout_seconds, update_seconds."""
         config = self.config
         start = time.perf_counter()
 
@@ -267,15 +278,7 @@ class Trainer(abc.ABC):
         agent = Agent(self.net, self.device, generator=self.agent_gen)
         episodes = play(agent, config.opponent, config.games_per_update,
                         first_seed=self.next_seed, generator=self.bot_gen, record=True)
-
-        # One gradient step per batch. The moves were sampled from the policy as it was; after
-        # this step it is a different policy, so the same moves would give a biased gradient.
-        self.optimizer.zero_grad()
-        stats = self.learn(episodes)
-        # Clipping caps how far one noisy batch can move the weights. It returns the norm from
-        # before clipping, which is the useful number to watch.
-        grad_norm = torch.nn.utils.clip_grad_norm_(self.net.parameters(), config.max_grad_norm)
-        self.optimizer.step()
+        stats = self.optimize(episodes)
 
         self.update += 1
         # Advance by the batch size: this batch's counted games used seeds next_seed ..
@@ -291,10 +294,28 @@ class Trainer(abc.ABC):
             "mean_turns": float(episodes.turns.mean()),
             "capped": int(episodes.capped.sum()),
             **stats,
-            "grad_norm": float(grad_norm),
             "rollout_seconds": episodes.seconds,
             "update_seconds": time.perf_counter() - start,
         }
+
+    def optimize(self, episodes: Episodes) -> dict[str, float]:
+        """Updates the weights from `episodes`, games just played by the current net (self.update
+        is still the number of updates completed before them), and returns the statistics for
+        the metrics line. By default: zero the gradients, learn(), clip the gradient's norm to
+        config.max_grad_norm, take one optimizer step; the statistics are learn()'s plus
+        grad_norm (the norm before clipping). An algorithm that updates differently (PPO: many
+        steps per batch) overrides this; it must draw nothing from the training generators, so
+        that resuming stays exact."""
+        # One gradient step per batch. The moves were sampled from the policy as it was; after
+        # this step it is a different policy, so the same moves would give a biased gradient.
+        self.optimizer.zero_grad()
+        stats = self.learn(episodes)
+        # Clipping caps how far one noisy batch can move the weights. It returns the norm from
+        # before clipping, which is the useful number to watch.
+        grad_norm = torch.nn.utils.clip_grad_norm_(self.net.parameters(),
+                                                   self.config.max_grad_norm)
+        self.optimizer.step()
+        return {**stats, "grad_norm": float(grad_norm)}
 
     def evaluate(self) -> MatchResult:
         """play_match against config.opponent with config.eval_games games on its default seeds,

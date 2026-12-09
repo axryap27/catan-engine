@@ -109,7 +109,7 @@ def _normalize(algorithm: str, where: str, settings: dict) -> dict:
         kind = fields[key].type
         is_int = isinstance(value, int) and not isinstance(value, bool)
         ok = {int: is_int, float: is_int or isinstance(value, float),
-              str: isinstance(value, str)}[kind]
+              str: isinstance(value, str), bool: isinstance(value, bool)}[kind]
         if not ok:
             raise SpecError(f"{where}: {key} must be a {kind.__name__}, got {value!r}")
         out[key] = float(value) if kind is float else value

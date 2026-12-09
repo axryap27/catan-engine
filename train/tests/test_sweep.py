@@ -75,7 +75,9 @@ def test_names_use_only_safe_characters():
 @pytest.mark.parametrize("spec,words", [
     ({"name": "s", "algorithm": "gae", "base": {"lrr": 1}}, ["lrr", "gae"]),
     ({"name": "s", "algorithm": "reinforce", "grid": {"gae_lambda": [0.9]}}, ["gae_lambda"]),
-    ({"name": "s", "algorithm": "ppo"}, ["ppo"]),
+    ({"name": "s", "algorithm": "dqn"}, ["dqn"]),
+    ({"name": "s", "algorithm": "ppo", "base": {"normalize_advantages": 1}},
+     ["normalize_advantages", "bool"]),
     ({"name": "s", "runs": [{"lr": 1e-3}]}, ["runs[0]", "algorithm"]),
     ({"name": "s", "algorithm": "gae", "runs": [{"algorithm": "x"}]}, ["x"]),
     ({"name": "s", "algorithm": "gae", "grid": {"lr": 1e-3}}, ["grid"]),
@@ -101,6 +103,17 @@ def test_bad_specs_fail_with_a_clear_message(spec, words):
         sweep.plan_runs(spec)
     for word in words:
         assert word in str(e.value), (word, str(e.value))
+
+
+def test_bool_settings_sweep_and_reach_train_py_parsed(tmp_path):
+    plans = sweep.plan_runs({"name": "s", "algorithm": "ppo",
+                             "grid": {"normalize_advantages": [True, False]}})
+    assert sorted(p.dir_name for p in plans) == [
+        "ppo__normalize_advantages=False__seed0", "ppo__normalize_advantages=True__seed0"]
+    for plan in plans:
+        argv = plan.command(tmp_path / plan.dir_name, threads=1)
+        args = sweep.train.build_parser().parse_args(argv[argv.index("ppo"):])
+        assert args.normalize_advantages is plan.flags["normalize_advantages"]
 
 
 def test_int_values_for_float_settings_become_floats():

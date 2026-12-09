@@ -354,6 +354,29 @@ def test_step_clips_learns_gradient_and_takes_one_adam_step(tmp_path):
                                    msg=k)
 
 
+def test_step_hands_the_games_to_optimize(tmp_path, play_calls):
+    """An algorithm that overrides optimize() (PPO) decides how the games become weight
+    updates: step() calls it once with the games it played, while self.update still counts
+    the updates before them, and puts its statistics in the metrics; learn() is not called and
+    nothing else touches the weights."""
+    class Custom(Probe):
+        def optimize(self, episodes):
+            self.optimized = (episodes, self.update)
+            return {"reward": 0.5, "loss": 2.0, "entropy": 1.0, "custom": 7.0}
+
+    trainer = Custom(PROBE, tmp_path)
+    before = copy.deepcopy(trainer.net.state_dict())
+    metrics = trainer.step()
+    (_, ep), = play_calls
+    assert trainer.optimized[0] is ep and trainer.optimized[1] == 0
+    assert trainer.calls == []
+    assert metrics["custom"] == 7.0 and metrics["loss"] == 2.0 and "grad_norm" not in metrics
+    assert metrics["update"] == 1 == trainer.update
+    for k, v in trainer.net.state_dict().items():
+        assert torch.equal(v, before[k]), k
+    assert all(not s for s in trainer.optimizer.state_dict()["state"].values())
+
+
 def test_run_logs_each_update_with_log_line(tmp_path):
     trainer = Probe(PROBE, tmp_path)
     log: list[str] = []
