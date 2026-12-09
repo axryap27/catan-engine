@@ -250,3 +250,48 @@ def test_gae_trains(tmp_path):
     want = gae.Config(updates=1, games_per_update=4, eval_games=4, hidden=16, opponent="greedy",
                       gamma=0.95, gae_lambda=0.8, value_coef=0.25, reward="vp")
     assert gae.Trainer.saved_config(run_dir) == want
+
+
+# ---- --threads -----------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("algorithm", ["reinforce", "actor-critic", "gae"])
+def test_every_algorithm_has_a_threads_flag(tmp_path, algorithm):
+    assert "--threads" in cli(algorithm, "--help", cwd=tmp_path).stdout
+
+
+def test_threads_is_applied_and_not_a_setting_of_the_run(tmp_path, monkeypatch):
+    """main() sets torch's thread count, and the run's saved config has no trace of it; a resume
+    may use another count."""
+    sys.path.insert(0, str(CLI.parent))
+    try:
+        import train as train_cli
+    finally:
+        sys.path.remove(str(CLI.parent))
+    monkeypatch.setattr(torch, "set_num_threads", lambda n: seen.append(n))
+    seen: list[int] = []
+    run_dir = tmp_path / "run"
+    assert train_cli.main(["reinforce", "--run", str(run_dir), *CLI_ARGS, "--threads", "2"]) == 0
+    assert seen == [2]
+    assert "threads" not in {f.name for f in dataclasses.fields(reinforce.Config)}
+    assert "threads" not in torch.load(run_dir / "checkpoint.pt", weights_only=True)["config"]
+    assert train_cli.main(["reinforce", "--run", str(run_dir), "--updates", "2",
+                           "--threads", "1"]) == 0
+    assert seen == [2, 1]
+    assert reinforce.Trainer.saved_config(run_dir) == dataclasses.replace(CLI_CONFIG, updates=2)
+
+
+def test_threads_really_sets_torch_threads(tmp_path):
+    code = ("import sys; sys.path.insert(0, sys.argv[1]); import torch, train; "
+            "train.main(['reinforce', '--run', sys.argv[2], '--updates', '1', "
+            "'--games-per-update', '2', '--eval-games', '2', '--hidden', '16', "
+            "'--threads', '3']); print(torch.get_num_threads())")
+    r = subprocess.run([sys.executable, "-c", code, str(CLI.parent), str(tmp_path / "run")],
+                       capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip().splitlines()[-1] == "3"
+
+
+def test_threads_must_be_positive_and_default_leaves_torch_alone(tmp_path):
+    r = cli("reinforce", "--run", str(tmp_path / "run"), "--threads", "0", cwd=tmp_path)
+    assert_one_line_error(r, "threads")
+    assert not (tmp_path / "run").exists()

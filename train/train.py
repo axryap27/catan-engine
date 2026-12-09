@@ -8,12 +8,15 @@
 Rerunning with the same --run resumes from its checkpoint, with the run's own settings: flags
 you leave out keep them, and a flag that changes one (other than --updates) is an error. Every
 Config field has a flag (--games-per-update, --lr, --reward win|vp, --entropy-coef, ...); see
-`train/train.py ALGORITHM --help` and catan_rl/trainer.py.
+`train/train.py ALGORITHM --help` and catan_rl/trainer.py. --device and --threads (torch's CPU
+threads) are not settings of the run: they are not saved, and may differ on every resume.
 """
 
 import argparse
 import dataclasses
 import sys
+
+import torch
 
 from catan_rl import actor_critic, gae, reinforce, trainer
 
@@ -58,6 +61,8 @@ def build_parser() -> argparse.ArgumentParser:
         sub.add_argument("--run", required=True, help="run directory (checkpoint.pt, "
                          "metrics.jsonl); if it holds a checkpoint, training resumes from it")
         sub.add_argument("--device", default="cpu", help="torch device (default %(default)s)")
+        sub.add_argument("--threads", type=int, default=None, help="torch CPU threads (default: "
+                         "torch's own); like --device, not a setting of the run")
         # One flag per Config field, typed from the dataclass. SUPPRESS leaves a flag that
         # wasn't given out of the parsed args, so main() can tell "not given" from "given the
         # default".
@@ -72,6 +77,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     trainer_type = ALGORITHMS[args.algorithm]
+    if args.threads is not None:
+        if args.threads < 1:
+            print(f"error: --threads must be at least 1, got {args.threads}", file=sys.stderr)
+            return 2
+        torch.set_num_threads(args.threads)
     fields = dataclasses.fields(trainer_type.config_type)
     given = {f.name: getattr(args, f.name) for f in fields if hasattr(args, f.name)}
     try:
