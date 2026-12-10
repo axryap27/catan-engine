@@ -49,6 +49,13 @@ In PPO pilots (2 seeds each: 100 updates against random bots, 200 against greedy
 reward vp) it learned at least as fast per update as the MLP (against random: 96.5% at update
 60, the MLP 93.5% and 89.5%, both about 95% at 100; against greedy both reached about 4.4 VP),
 but not per second of CPU.
+
+In C++. infer/include/catan/tilenet.h runs the same function (export.py writes its weights,
+cpp_rollout.py and `--rollout cpp` play it), with logits equal to torch's to float rounding
+(about 1e-6 relative) and the board map built from the engine's own topology. There a forward
+pass costs about 2x the MLP's (28 us against 15 on one M3 Pro core), a whole decision of a game
+against greedy bots about 1.8x (32 us against 18), and a 128-game update's games take 0.33 s on
+one thread and 0.07 s on six, where the Python loop takes 0.5 to 0.7 s.
 """
 
 import torch

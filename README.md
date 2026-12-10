@@ -61,7 +61,7 @@ The API is documented in `bind/python/catan_engine.pyi`.
 
 The trainer (`train/catan_rl/`, PyTorch): the policy network, its masked move distribution, win-rate matches, and one training loop with resumable checkpoints that runs each algorithm: REINFORCE, actor-critic, actor-critic with GAE, and PPO, against bots or in a self-play league (past snapshots of the network mixed with bots). `train/imitate.py` clones the greedy bot by behavior cloning (supervised on its recorded decisions, held out by board) so RL can start from a policy that already wins games (`--init-from`). `train/sweep.py` runs many training runs in parallel from a JSON spec and summarizes them.
 
-With `--rollout cpp` the games are played in C++ instead of the Python loop: the engine, belief tracking, encoding, the MLP's forward pass, sampling and the bots all run in `ce.rollout`, which plays whole games on `--rollout-threads` threads (default 6) and hands back the same training data. Only the MLP has a C++ version (`--arch tiles` keeps the Python loop). The games are the same kind (same boards, bots and move distribution) with other random draws, and do not depend on the thread count, so resuming stays exact.
+With `--rollout cpp` the games are played in C++ instead of the Python loop: the engine, belief tracking, encoding, the network's forward pass (the MLP's or, with `--arch tiles`, the attention-over-tiles network's), sampling and the bots all run in `ce.rollout`, which plays whole games on `--rollout-threads` threads (default 6) and hands back the same training data. The games are the same kind (same boards, bots and move distribution) with other random draws, and do not depend on the thread count, so resuming stays exact. The C++ networks compute torch's logits to float rounding (about 1e-6), so PPO's first ratio is 1.
 
 ```bash
 .venv/bin/pip install -r train/requirements.txt
@@ -71,12 +71,13 @@ With `--rollout cpp` the games are played in C++ instead of the Python loop: the
 .venv/bin/python train/train.py ppo --run runs/league --opponent league --threads 1  # self-play league
 .venv/bin/python train/train.py ppo --run runs/ppo --threads 1 --learn-device mps  # play on the CPU, learn on an Apple GPU
 .venv/bin/python train/train.py ppo --run runs/ppo-cpp --rollout cpp --threads 1  # games played in C++
+.venv/bin/python train/train.py ppo --run runs/tiles --arch tiles --rollout cpp --init-from clone.pt --opponent greedy --learn-device mps
 .venv/bin/python train/imitate.py collect --games 2000 --out d.npz             # greedy bots' decisions
 .venv/bin/python train/imitate.py fit --data d.npz --out clone.pt              # clone them; then train.py ... --init-from clone.pt
 .venv/bin/python train/sweep.py run SPEC.json                                  # 6 runs at a time, 1 thread each
 ```
 
-**RL progress.** Every number below comes from a spec in `train/sweeps/` (200-game evaluations; a 95% interval is about ±6 points at 75%, ±1.5 at 2%). Against 3 random bots, the untrained network wins about 26% (chance is 25%). After 100 updates, over 3 seeds: REINFORCE 76.0% ± 4.0, actor-critic (a learned estimate of each position's chance of winning) 77.5% ± 1.0, GAE (scoring each move by how that estimate changed right after it) 79.7% ± 2.4, and PPO, which reuses each batch for several clipped gradient steps, 95.7% ± 0.8, past 80% by update 20-30. Against 3 greedy bots, PPO rewarded only for winning never wins, so it learns nothing; rewarded by victory points it climbs from 2.4 to 4.8 VP but wins only 1-2% (best of a 2-seed sweep over learning rate and batch size; an entropy bonus didn't help). In a self-play league, where each opponent seat is a greedy bot or a past snapshot of the network, PPO learns from wins alone: in 300 updates it reaches 80-91% against random bots and about 3x the greedy wins of training against greedy bots alone, still only 1-4%. An attention-over-tiles network (`--arch tiles`, 270k weights against the MLP's 728k) learns as fast per update and generalizes better to unseen boards, at about 2.4x the CPU cost per update. Beating the greedy bot is still ahead: longer league runs are next.
+**RL progress.** Every number below comes from a spec in `train/sweeps/` (200-game evaluations; a 95% interval is about ±6 points at 75%, ±1.5 at 2%). Against 3 random bots, the untrained network wins about 26% (chance is 25%). After 100 updates, over 3 seeds: REINFORCE 76.0% ± 4.0, actor-critic (a learned estimate of each position's chance of winning) 77.5% ± 1.0, GAE (scoring each move by how that estimate changed right after it) 79.7% ± 2.4, and PPO, which reuses each batch for several clipped gradient steps, 95.7% ± 0.8, past 80% by update 20-30. Against 3 greedy bots, PPO rewarded only for winning never wins, so it learns nothing; rewarded by victory points it climbs from 2.4 to 4.8 VP but wins only 1-2% (best of a 2-seed sweep over learning rate and batch size; an entropy bonus didn't help). In a self-play league, where each opponent seat is a greedy bot or a past snapshot of the network, PPO learns from wins alone: in 300 updates it reaches 80-91% against random bots and about 3x the greedy wins of training against greedy bots alone, still only 1-4%. An attention-over-tiles network (`--arch tiles`, 270k weights against the MLP's 728k) learns as fast per update and generalizes better to unseen boards, at about 2.4x the CPU cost per update (in C++ its games cost about 1.8x the MLP's per decision). Beating the greedy bot is still ahead: longer league runs are next.
 
 CI runs the tests with GCC and Clang on Linux and macOS, under ASan/UBSan, plus a 10,000-game fuzz that cross-checks every legal move against an independent reference implementation.
 
@@ -89,14 +90,14 @@ eval      baselines (random, greedy) and paired-seed matches    done
 encode    game state -> neural network input                    done
 bind      Python bindings and a text view of the board           done
 train     RL trainer (REINFORCE ... PPO), sweeps (Python)        in progress
-infer     runs the trained model from C++                       MLP + move sampling done
+infer     runs the trained model from C++                       MLP, tiles net, sampling done
 selfplay  plays many games in parallel, writes training data    batched rollout done (in memory)
 search    look-ahead search (evaluation only)
 ```
 
 ## What's left
 
-The game engine, hidden-card tracking, baselines, the network's input encoding, the Python bindings, and the policy network are done. REINFORCE, actor-critic, GAE and PPO train against random and greedy bots, or by self-play in a league, with games played from Python or, for the MLP, in C++ (`--rollout cpp`). TODO: beat the greedy bot; then the rest of the C++ pipeline (the tiles network in C++, batched inference, self-play writing training data to files).
+The game engine, hidden-card tracking, baselines, the network's input encoding, the Python bindings, and the policy network are done. REINFORCE, actor-critic, GAE and PPO train against random and greedy bots, or by self-play in a league, with games played from Python or in C++ (`--rollout cpp`, either network). TODO: beat the greedy bot; then the rest of the C++ pipeline (batched inference, self-play writing training data to files).
 
 ## Docs
 

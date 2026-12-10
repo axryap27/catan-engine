@@ -49,7 +49,7 @@ from catan_rl.rollout import GREEDY, RANDOM, Episodes, opponent_lineup, play, pl
 REWARDS = ("win", "vp")
 OPPONENTS = ("random", "greedy", "league")  # "league": self-play (league.py)
 ARCHS = ("mlp", "tiles")  # policy.PolicyNet, or tiles.TileNet (attention over the board's tiles)
-# Where the games are played: the Python loop (rollout.py), or C++ (cpp_rollout.py: MLP only).
+# Where the games are played: the Python loop (rollout.py), or C++ (cpp_rollout.py: either arch).
 ROLLOUTS = ("python", "cpp")
 # Threads the C++ rollout plays on, unless the Trainer is given another number. Not a setting of
 # the run: the games come out the same on any number of threads.
@@ -84,7 +84,7 @@ class Config:
     layers: int = 2
     arch: str = "mlp"              # ARCHS: the network's architecture (see make_net)
     rollout: str = "python"        # ROLLOUTS: play the games in Python (rollout.py) or in C++
-                                   # (cpp_rollout.py, arch "mlp" only; same games, other draws)
+                                   # (cpp_rollout.py; same games, other draws)
     opponent: str = "random"       # OPPONENTS: who it trains and is scored against
     eval_every: int = 10           # updates between evaluations
     eval_games: int = 200          # games per evaluation
@@ -128,9 +128,6 @@ class Config:
         check_choice(self, "reward", REWARDS)
         check_choice(self, "arch", ARCHS)
         check_choice(self, "rollout", ROLLOUTS)
-        if self.rollout == "cpp" and self.arch != "mlp":
-            raise ValueError(f"rollout 'cpp' runs only arch 'mlp' (the C++ inference code has no "
-                             f"{self.arch!r} network); use rollout 'python'")
         check_choice(self, "opponent", OPPONENTS)
         check_int(self, "learner_seats", low=1, high=ce.NUM_PLAYERS)
         weights = ("league_greedy", "league_past", "league_random")
@@ -349,7 +346,7 @@ class Trainer(abc.ABC):
         self.next_seed = config.train_first_seed  # board seed of the next batch's first game
         self.pool: list[int] = []  # the league's snapshots (their updates), oldest first
         self._past_nets: list[PolicyNet] = []  # reused for the past networks' weights
-        self._cpp_snapshots: dict[int, ce.MlpNet] = {}  # rollout "cpp": exported snapshots
+        self._cpp_snapshots: dict[int, ce.Network] = {}  # rollout "cpp": exported snapshots
 
         if checkpoint is not None:
             # Both hold CPU tensors (save()); loading copies them to the learner's device.
@@ -514,7 +511,7 @@ class Trainer(abc.ABC):
                                            seed=seed, threads=self.rollout_threads, record=True)
         return episodes, self._league_stats(episodes, lineups)
 
-    def _cpp_snapshot(self, update: int) -> "ce.MlpNet":
+    def _cpp_snapshot(self, update: int) -> "ce.Network":
         """Snapshot `update` of the pool, exported for C++. Snapshots never change, so each is
         exported once and kept while it is in the pool's window (or is the one asked for)."""
         if update not in self._cpp_snapshots:

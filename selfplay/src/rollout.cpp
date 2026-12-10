@@ -76,13 +76,13 @@ struct Game {
 // What one worker thread reuses from game to game.
 struct Worker {
     unique_ptr<Policy> greedy = make_greedy_policy();
-    Mlp::Scratch scratch;
+    Network::Scratch scratch;
     Observation obs{};
     MaskBuffer mask{};
     float logits[MASK_SIZE] = {};
 };
 
-void play_game(int i, const vector<const Mlp*>& nets, const int8_t* seats,
+void play_game(int i, const vector<const Network*>& nets, const int8_t* seats,
                const RolloutOptions& options, Worker& w, GameRecord& record) {
     Game g(options.first_seed + static_cast<uint64_t>(i), options.standard_board);
     const uint64_t key = random_u64(options.seed, ROLLOUT_STREAM, static_cast<uint64_t>(i));
@@ -146,10 +146,10 @@ void play_game(int i, const vector<const Mlp*>& nets, const int8_t* seats,
 
 }  // namespace
 
-vector<GameRecord> run_rollout(const vector<const Mlp*>& nets, const vector<int8_t>& lineup,
+vector<GameRecord> run_rollout(const vector<const Network*>& nets, const vector<int8_t>& lineup,
                                const RolloutOptions& options) {
     if (nets.empty()) throw invalid_argument("run_rollout: need at least one net (the learner)");
-    for (const Mlp* net : nets) {
+    for (const Network* net : nets) {
         if (!net) throw invalid_argument("run_rollout: a net is null");
     }
     if (lineup.empty() || lineup.size() % NUM_PLAYERS != 0) {

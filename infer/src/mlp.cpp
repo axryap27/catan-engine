@@ -17,11 +17,16 @@
 #include <string>
 #include <utility>
 
+#include "weights.h"
+
 using namespace std;
 
 namespace catan {
 
 namespace {
+
+using infer_detail::LOG1P;
+using infer_detail::Reader;
 
 // Outputs accumulated together: 16 NEON registers. (On an M3 Pro: with the prefetch below, the
 // sparse first layer takes 3 us instead of 4.3 us at 32; the dense layers are about the same.)
@@ -33,16 +38,6 @@ constexpr int PREFETCH = 8;
 int round_up(int n) {
     return (n + BLOCK - 1) / BLOCK * BLOCK;
 }
-
-// log1p of every byte value, as torch.log1p computes it on a float32 input (to the float
-// nearest the true value).
-struct Log1pTable {
-    float v[256];
-    Log1pTable() {
-        for (int i = 0; i < 256; ++i) v[i] = static_cast<float>(log1p(static_cast<double>(i)));
-    }
-};
-const Log1pTable LOG1P;
 
 // acc[j] += x * w[j] for one block. Both first-layer kernels and the dense layers use this one
 // statement, so they round identically.
@@ -109,43 +104,6 @@ void layer_norm_relu(const float* y, int n, const float* gain, const float* shif
     throw invalid_argument("MLP weights: " + why);
 }
 
-class Reader {
-public:
-    Reader(const uint8_t* p, size_t size) : p_(p), end_(p + size) {}
-
-    uint32_t u32() {
-        uint32_t v = 0;
-        for (int i = 0; i < 4; ++i) v |= static_cast<uint32_t>(p_[i]) << (8 * i);
-        p_ += 4;
-        return v;
-    }
-
-    // `rows` x `cols` floats in torch's row-major layout, written transposed into `out`
-    // (out[c * out_cols + r]); std::invalid_argument naming `what` for a value that is not
-    // finite.
-    void matrix_t(int rows, int cols, float* out, int out_cols, const char* what) {
-        for (int r = 0; r < rows; ++r) {
-            for (int c = 0; c < cols; ++c) out[static_cast<size_t>(c) * out_cols + r] = f32(what);
-        }
-    }
-
-    void vector(int n, float* out, const char* what) {
-        for (int i = 0; i < n; ++i) out[i] = f32(what);
-    }
-
-    size_t left() const { return static_cast<size_t>(end_ - p_); }
-
-private:
-    float f32(const char* what) {
-        const float v = bit_cast<float>(u32());
-        if (!isfinite(v)) bad(string("a weight of ") + what + " is not finite");
-        return v;
-    }
-
-    const uint8_t* p_;
-    const uint8_t* end_;
-};
-
 }  // namespace
 
 Mlp Mlp::parse(const void* data, size_t size) {
@@ -157,7 +115,7 @@ Mlp Mlp::parse(const void* data, size_t size) {
     if (memcmp(bytes, MLP_MAGIC, sizeof MLP_MAGIC) != 0) {
         bad("not a weights file (it does not start with \"CATANMLP\")");
     }
-    Reader in(bytes + sizeof MLP_MAGIC, size - sizeof MLP_MAGIC);
+    Reader in(bytes + sizeof MLP_MAGIC, size - sizeof MLP_MAGIC, "MLP");
     const uint32_t version = in.u32();
     const uint32_t encode_version = in.u32();
     const uint32_t obs_size = in.u32();
@@ -238,22 +196,14 @@ void Mlp::run(const uint8_t* obs, bool sparse, float* logits, float* value,
               Scratch& scratch) const {
     if (value && !has_value_) throw logic_error("Mlp::forward: this net has no value head");
     const size_t width = static_cast<size_t>(max(width_, head_width_));
-    if (scratch.a_.size() < width) {
-        scratch.a_.resize(width);
-        scratch.b_.resize(width);
-    }
-    if (scratch.input_.size() < OBS_SIZE) {
-        scratch.input_.resize(OBS_SIZE);
-        scratch.nonzero_.resize(OBS_SIZE);
-    }
-    float* x = scratch.a_.data();  // a layer's input (after LayerNorm and ReLU)
-    float* y = scratch.b_.data();  // its output before them
-    float* input = scratch.input_.data();
+    float* x = scratch.floats(2 * width + OBS_SIZE);  // a layer's input (after LayerNorm, ReLU)
+    float* y = x + width;                             // its output before them
+    float* input = y + width;                         // the (nonzero) inputs' log1p
 
     // First layer: log1p of the observation, then W x + b.
     const Layer& first = layers_[0];
     if (sparse) {
-        uint16_t* idx = scratch.nonzero_.data();
+        uint16_t* idx = scratch.indices(OBS_SIZE);  // which inputs are not 0
         int count = 0;
         for (int k = 0; k < OBS_SIZE; ++k) {
             if (obs[k] != 0) {

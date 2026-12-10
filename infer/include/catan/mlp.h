@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "catan/encode.h"
+#include "catan/network.h"
 
 // The policy network, run from C++: the same function as train/catan_rl/policy.py's PolicyNet
 // (and, with a value head, actor_critic.py's ActorCriticNet), so self-play can pick moves
@@ -51,28 +52,20 @@ inline constexpr uint32_t MLP_MAX_HIDDEN = 4096;
 inline constexpr uint32_t MLP_MAX_LAYERS = 64;
 inline constexpr float LAYER_NORM_EPS = 1e-5f;  // torch.nn.LayerNorm's default
 
-class Mlp {
+class Mlp : public Network {
 public:
-    // Working memory for forward(): activations and the list of nonzero inputs. One per thread;
-    // it grows to fit the first network it is used with.
-    class Scratch {
-        friend class Mlp;
-        std::vector<float> a_, b_;       // activations
-        std::vector<uint16_t> nonzero_;  // which inputs are not 0 ...
-        std::vector<float> input_;       // ... and their log1p
-    };
-
     // Reads a weights file's bytes. std::invalid_argument, saying what is wrong, if they are not
     // a version-1 file for this build's OBS_SIZE, MASK_SIZE and ENCODE_VERSION.
     static Mlp parse(const void* data, size_t size);
 
     int hidden() const { return hidden_; }
     int layers() const { return static_cast<int>(layers_.size()); }
-    bool has_value() const { return has_value_; }
+    bool has_value() const override { return has_value_; }
 
     // One observation (OBS_SIZE bytes) -> logits (MASK_SIZE floats) and, if `value` is not null,
-    // the value head's output (std::logic_error if the net has none).
-    void forward(const uint8_t* obs, float* logits, float* value, Scratch& scratch) const;
+    // the value head's output (std::logic_error if the net has none). The scratch (Mlp::Scratch
+    // is Network::Scratch) holds the activations and the list of nonzero inputs.
+    void forward(const uint8_t* obs, float* logits, float* value, Scratch& scratch) const override;
 
     // The same function with a dense first layer, multiplying every input, zeros included: the
     // plain definition, kept for tests (forward() must give exactly the same numbers).

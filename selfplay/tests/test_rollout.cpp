@@ -26,7 +26,9 @@
 #include "catan/rollout.h"
 #include "catan/rules.h"
 #include "catan/sample.h"
+#include "catan/tilenet.h"
 #include "mlp_testing.h"
+#include "tiles_testing.h"
 
 using namespace std;
 using namespace catan;
@@ -50,6 +52,34 @@ const Mlp& other() {
 const vector<const Mlp*>& nets() {
     static const vector<const Mlp*> n = {&learner(), &other()};
     return n;
+}
+const vector<const Network*>& mlp_players() {
+    static const vector<const Network*> n(nets().begin(), nets().end());
+    return n;
+}
+
+// Tile nets, small for the same reason: a learner and another with a value head.
+const TileNet& tile_learner() {
+    TileSizes s;
+    s.hidden = 16;
+    s.dim = 8;
+    s.heads = 2;
+    s.blocks = 1;
+    s.ff = 16;
+    static const TileNet net = parse_tiles(random_tiles(23, s, 2.0f));
+    return net;
+}
+const TileNet& tile_other() {
+    TileSizes s;
+    s.hidden = 12;
+    s.layers = 2;
+    s.dim = 12;
+    s.heads = 3;
+    s.blocks = 2;
+    s.ff = 8;
+    s.has_value = true;
+    static const TileNet net = parse_tiles(random_tiles(24, s, 2.0f));
+    return net;
 }
 
 // Every kind of seat in every position: learner alone or in several seats, against each bot,
@@ -136,8 +166,8 @@ struct Replay {
 };
 
 // Replays game i of a rollout from its trace and checks everything the header promises.
-void check_game(int i, const GameRecord& rec, const vector<int8_t>& lineup,
-                const RolloutOptions& o) {
+void check_game(int i, const GameRecord& rec, const vector<int8_t>& lineup, const RolloutOptions& o,
+                const vector<const Network*>& players = mlp_players()) {
     INFO("game " << i);
     const int8_t* seats = lineup.data() + 4 * i;
     Replay g(o.first_seed + i, o.standard_board);
@@ -175,7 +205,7 @@ void check_game(int i, const GameRecord& rec, const vector<int8_t>& lineup,
             Observation obs;
             encode(g.board, g.state, g.belief, t.seat, obs);
             float logits[MASK_SIZE];
-            nets()[t.controller]->forward(obs.data(), logits, nullptr, scratch);
+            players[t.controller]->forward(obs.data(), logits, nullptr, scratch);
             const SampledMove want = sample_move(logits, mask.data(), phase, unit_interval(r_type),
                                                  unit_interval(r_arg));
             REQUIRE(want.type == t.type);
@@ -297,4 +327,26 @@ TEST_CASE("run_rollout rejects bad arguments") {
     CHECK_THROWS_AS(run_rollout(nets(), {0, G, G, 2}, options(1)), invalid_argument);
     CHECK_THROWS_AS(run_rollout(nets(), {0, G, G, -3}, options(1)), invalid_argument);
     CHECK_THROWS_AS(run_rollout(nets(), lineup, options(0)), invalid_argument);
+}
+
+TEST_CASE("tile nets play rollouts too, alone or with an MLP, on any number of threads") {
+    const vector<const TileNet*> tiles = {&tile_learner(), &tile_other()};
+    const vector<const Network*> as_networks(tiles.begin(), tiles.end());
+    const vector<const Network*> mixed = {&tile_learner(), &learner()};  // net 1 an MLP
+    for (const auto* players : {&as_networks, &mixed}) {
+        const RolloutOptions o = options(3, 13);
+        const vector<GameRecord> records = run_rollout(*players, mixed_lineup(), o);
+        for (size_t i = 0; i < records.size(); ++i)
+            check_game(static_cast<int>(i), records[i], mixed_lineup(), o, *players);
+        for (const int threads : {1, 4}) {
+            INFO(threads << " threads");
+            const vector<GameRecord> again =
+                run_rollout(*players, mixed_lineup(), options(threads, 13));
+            for (size_t i = 0; i < records.size(); ++i) require_same(records[i], again[i]);
+        }
+    }
+    // A vector of TileNet pointers is taken as it is, like one of Mlp pointers.
+    const vector<GameRecord> direct = run_rollout(tiles, mixed_lineup(), options(2, 13));
+    const vector<GameRecord> via = run_rollout(as_networks, mixed_lineup(), options(2, 13));
+    for (size_t i = 0; i < direct.size(); ++i) require_same(direct[i], via[i]);
 }

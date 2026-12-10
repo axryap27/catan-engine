@@ -244,8 +244,20 @@ class VecGames:
 # ---- the network and the C++ rollout (infer/, selfplay/) ----
 
 MLP_FORMAT_VERSION: int  # 1: the weights file format of infer/include/catan/mlp.h
+TILES_FORMAT_VERSION: int  # 1: the weights file format of infer/include/catan/tilenet.h
 
-class MlpNet:
+class Network:
+    """A policy network run in C++ (infer/network.h): an MlpNet or a TileNet. Not constructed
+    directly; rollout() takes any mix of them."""
+
+    @property
+    def has_value(self) -> bool: ...
+    def forward(self, obs: npt.NDArray[np.uint8]) -> tuple[
+            npt.NDArray[np.float32], npt.NDArray[np.float32] | None]:
+        """(logits (B, MASK_SIZE), value (B,) or None without a value head) for obs, a uint8
+        array (B, OBS_SIZE). Equal to torch's forward pass to float rounding (about 1e-6)."""
+
+class MlpNet(Network):
     """A policy network run in C++ (infer/mlp.h): the MLP of train/catan_rl/policy.py
     (log1p, layers x [Linear, LayerNorm, ReLU], a Linear head to MASK_SIZE logits; with a value
     head if the file has one), read from the bytes train/catan_rl/export.py writes. It holds
@@ -258,14 +270,33 @@ class MlpNet:
     def hidden(self) -> int: ...
     @property
     def layers(self) -> int: ...
-    @property
-    def has_value(self) -> bool: ...
-    def forward(self, obs: npt.NDArray[np.uint8]) -> tuple[
-            npt.NDArray[np.float32], npt.NDArray[np.float32] | None]:
-        """(logits (B, MASK_SIZE), value (B,) or None without a value head) for obs, a uint8
-        array (B, OBS_SIZE). Equal to torch's forward pass to float rounding (about 1e-6)."""
 
-def rollout(nets: list[MlpNet], lineup: npt.ArrayLike, first_seed: int = 1,
+class TileNet(Network):
+    """The attention-over-tiles network run in C++ (infer/tilenet.h): train/catan_rl/tiles.py's
+    TileNet (with a value head if the file has one: TileActorCriticNet), read from the bytes
+    train/catan_rl/export.py writes (magic b"CATANTIL"). It holds its own copy of the weights.
+    Raises ValueError, saying why, as MlpNet does (and for heads that do not divide dim)."""
+
+    def __init__(self, weights: bytes) -> None: ...
+    @property
+    def hidden(self) -> int: ...
+    @property
+    def layers(self) -> int: ...
+    @property
+    def dim(self) -> int: ...
+    @property
+    def heads(self) -> int: ...
+    @property
+    def blocks(self) -> int: ...
+    @property
+    def ff(self) -> int: ...
+    @staticmethod
+    def board_map() -> npt.NDArray[np.float32]:
+        """(TILES * BOARD_SCORES, MASK_SIZE): the weight of each tile score in each board
+        logit, as the C++ forward pass builds it from the topology (equal to
+        tiles.board_map())."""
+
+def rollout(nets: list[Network], lineup: npt.ArrayLike, first_seed: int = 1,
             standard_board: bool = False, seed: int = 0, threads: int = 1,
             record: bool = True, trace: bool = False) -> dict:
     """Plays len(lineup) games to the end in C++ (selfplay/rollout.h), on `threads` threads,

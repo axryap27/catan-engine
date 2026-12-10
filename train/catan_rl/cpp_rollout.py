@@ -14,8 +14,10 @@ The same games, played differently:
                     first_seed + i), the same chance, the same greedy bot, the same random bot
                     (a uniformly random legal type, then argument), and the same move
                     distribution (actions.py's) for the networks
-    the network     only the MLP (policy.PolicyNet and actor_critic.ActorCriticNet), exported
-                    with export.to_cpp: a copy of the weights at that moment
+    the network     the MLP (policy.PolicyNet, actor_critic.ActorCriticNet) or the tiles network
+                    (tiles.TileNet, TileActorCriticNet), exported with export.to_cpp: a copy of
+                    the weights at that moment (ce.MlpNet or ce.TileNet; one rollout may mix
+                    them)
     randomness      the networks' sampling and the random bot draw from the engine's counter-
                     based generator keyed by (seed, game, decision number), not from torch
                     generators: one `seed` per batch, nothing to save for an exact resume, and
@@ -28,7 +30,8 @@ The same games, played differently:
 
 The recorded log-probabilities are computed in C++ from the C++ forward pass; they agree with
 actions.log_prob_entropy under the same weights in torch to about 1e-6, so PPO's first ratio
-is 1 to that precision.
+is 1 to that precision. (For either network: infer/'s forward passes match torch's to float
+rounding.)
 """
 
 import time
@@ -41,11 +44,12 @@ from catan_rl.engine import ce
 from catan_rl.rollout import Episodes
 
 
-def play_lineup(nets: Sequence["ce.MlpNet"], lineup: np.ndarray, first_seed: int = 1,
+def play_lineup(nets: Sequence["ce.Network"], lineup: np.ndarray, first_seed: int = 1,
                 standard_board: bool = False, seed: int = 0, threads: int = 1,
                 record: bool = False) -> Episodes:
     """rollout.play_lineup in C++: plays len(lineup) complete games, seat s of game i played by
-    controller lineup[i, s]: RANDOM, GREEDY or nets[k] (ce.MlpNet, e.g. export.to_cpp(net)).
+    controller lineup[i, s]: RANDOM, GREEDY or nets[k] (a ce.MlpNet or ce.TileNet, e.g.
+    export.to_cpp(net)).
     nets[0] is the learner: each of its seats is scored, as a trajectory of its own.
 
     record=True keeps every move the learner made, game by game, each game's in play order.
@@ -75,7 +79,7 @@ def play_lineup(nets: Sequence["ce.MlpNet"], lineup: np.ndarray, first_seed: int
         trajectory_vp=trajectory_vp)
 
 
-def play(net: "ce.MlpNet", opponent: str = "random", games: int = 64, first_seed: int = 1,
+def play(net: "ce.Network", opponent: str = "random", games: int = 64, first_seed: int = 1,
          standard_board: bool = False, seed: int = 0, threads: int = 1,
          record: bool = False) -> Episodes:
     """rollout.play in C++: the net in seat i % 4 of game i, `opponent` ("random", "greedy" or

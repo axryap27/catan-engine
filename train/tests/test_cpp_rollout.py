@@ -27,7 +27,6 @@ from catan_rl.engine import ce
 from catan_rl.evaluate import MatchResult
 from catan_rl.policy import Agent, PolicyNet
 from catan_rl.rollout import GREEDY, RANDOM, Episodes
-from catan_rl.tiles import TileNet
 
 CLI_DIR = Path(__file__).resolve().parents[1]
 
@@ -110,9 +109,10 @@ def test_write_writes_the_bytes(tmp_path):
 
 
 @pytest.mark.parametrize("net", [
-    TileNet(16, 1), nn.Linear(4, 4), nn.Sequential(nn.Linear(ce.OBS_SIZE, ce.MASK_SIZE))],
-    ids=["tiles", "linear", "sequential"])
+    nn.Linear(4, 4), nn.Sequential(nn.Linear(ce.OBS_SIZE, ce.MASK_SIZE))],
+    ids=["linear", "sequential"])
 def test_only_the_mlp_exports(net):
+    """(And the tiles network, which has a format of its own: test_cpp_tiles.py.)"""
     with pytest.raises(ValueError, match="MLP"):
         export.to_bytes(net)
 
@@ -514,15 +514,6 @@ def test_an_untrained_net_almost_never_beats_greedy_bots():
 
 # ---- the trainer: rollout "cpp" -----------------------------------------------------------------
 
-def test_tiles_with_cpp_is_refused(tmp_path):
-    with pytest.raises(ValueError, match="rollout"):
-        base.Config(arch="tiles", rollout="cpp").check()
-    with pytest.raises(ValueError, match="rollout"):
-        ppo.Trainer(ppo.Config(arch="tiles", rollout="cpp"), tmp_path)
-    base.Config(arch="tiles", rollout="python").check()
-    base.Config(arch="mlp", rollout="cpp").check()
-
-
 @pytest.mark.parametrize("threads", [0, -2, True, 1.5, "4"])
 def test_rollout_threads_must_be_a_positive_int(tmp_path, threads):
     with pytest.raises(ValueError, match="rollout_threads"):
@@ -709,10 +700,6 @@ def test_the_cli_trains_in_cpp_and_rollout_threads_is_not_a_setting(tmp_path, ca
     capsys.readouterr()
     assert train_cli.main([*args[:3], "--rollout-threads", "0"]) == 2
     assert "rollout-threads" in capsys.readouterr().err
-    assert train_cli.main(["ppo", "--run", str(tmp_path / "t"), "--arch", "tiles",
-                           "--rollout", "cpp"]) == 2
-    assert "rollout" in capsys.readouterr().err
-    assert not (tmp_path / "t" / "checkpoint.pt").exists()
 
 
 def test_a_sweep_gives_each_run_its_threads_for_the_cpp_rollout(tmp_path):

@@ -1,4 +1,4 @@
-add_library(catan_infer src/mlp.cpp src/sample.cpp)
+add_library(catan_infer src/mlp.cpp src/sample.cpp src/tilenet.cpp)
 target_include_directories(catan_infer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(catan_infer PUBLIC catan::encode)
 target_compile_options(catan_infer PRIVATE -Wall -Wextra -Wpedantic -Werror)

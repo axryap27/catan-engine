@@ -1,7 +1,7 @@
-// The `catan_engine` bindings of infer/ and selfplay/: MlpNet (a policy network loaded from
-// export.py's weights file) and rollout() (selfplay/rollout.h: a batch of games played to the
-// end in C++, on several threads). The API is fixed by catan_engine.pyi; bad arguments raise
-// ValueError.
+// The `catan_engine` bindings of infer/ and selfplay/: Network, with MlpNet and TileNet (policy
+// networks loaded from export.py's weights files), and rollout() (selfplay/rollout.h: a batch
+// of games played to the end in C++, on several threads). The API is fixed by
+// catan_engine.pyi; bad arguments raise ValueError.
 
 #include "catan/rollout.h"
 
@@ -19,6 +19,8 @@
 
 #include "catan/encode.h"
 #include "catan/mlp.h"
+#include "catan/network.h"
+#include "catan/tilenet.h"
 
 namespace py = pybind11;
 using namespace std;
@@ -26,17 +28,19 @@ using namespace catan;
 
 namespace {
 
-shared_ptr<const Mlp> load_mlp(const py::bytes& weights) {
+// A network of type Net (Mlp or TileNet) read from a weights file's bytes.
+template <class Net>
+shared_ptr<Net> load(const py::bytes& weights) {
     const string_view data = weights;
     try {
-        return make_shared<const Mlp>(Mlp::parse(data.data(), data.size()));
+        return make_shared<Net>(Net::parse(data.data(), data.size()));
     } catch (const invalid_argument& e) {
         throw py::value_error(e.what());
     }
 }
 
 // (logits (B, MASK_SIZE) float32, value (B,) float32 or None) for obs (B, OBS_SIZE) uint8.
-py::tuple mlp_forward(const Mlp& net, const py::handle& obs_arg) {
+py::tuple net_forward(const Network& net, const py::handle& obs_arg) {
     const py::array a = py::array::ensure(obs_arg);
     if (!a || a.ndim() != 2 || a.shape(1) != OBS_SIZE || a.dtype().kind() != 'u' ||
         a.dtype().itemsize() != 1) {
@@ -58,7 +62,7 @@ py::tuple mlp_forward(const Mlp& net, const py::handle& obs_arg) {
     float* lp = logits.mutable_data();
     {
         py::gil_scoped_release nogil;
-        Mlp::Scratch scratch;
+        Network::Scratch scratch;
         for (py::ssize_t r = 0; r < rows; ++r) {
             net.forward(op + r * OBS_SIZE, lp + r * MASK_SIZE, vp ? vp + r : nullptr, scratch);
         }
@@ -73,7 +77,7 @@ py::array_t<T> array_of(const vector<T>& v) {
     return out;
 }
 
-py::dict rollout(const vector<shared_ptr<const Mlp>>& nets, const py::handle& lineup_arg,
+py::dict rollout(const vector<shared_ptr<const Network>>& nets, const py::handle& lineup_arg,
                  uint64_t first_seed, bool standard_board, uint64_t seed, int64_t threads,
                  bool record, bool trace) {
     if (nets.empty())
@@ -100,7 +104,7 @@ py::dict rollout(const vector<shared_ptr<const Mlp>>& nets, const py::handle& li
     if (threads < 1) {
         throw py::value_error("rollout: threads must be at least 1, got " + to_string(threads));
     }
-    vector<const Mlp*> raw;
+    vector<const Network*> raw;
     for (const auto& net : nets) {
         if (!net) throw py::value_error("rollout: a net is None");
         raw.push_back(net.get());
@@ -215,25 +219,47 @@ namespace catan_bind {
 
 void bind_rollout(py::module_& m) {
     m.attr("MLP_FORMAT_VERSION") = MLP_FORMAT_VERSION;
+    m.attr("TILES_FORMAT_VERSION") = TILES_FORMAT_VERSION;
 
-    py::class_<Mlp, shared_ptr<Mlp>>(m, "MlpNet",
-                                     "A policy network (infer/mlp.h) read from export.py's "
-                                     "weights file.")
-        .def(py::init([](const py::bytes& weights) {
-                 return const_pointer_cast<Mlp>(load_mlp(weights));
-             }),
-             py::arg("weights"))
-        .def_property_readonly("hidden", &Mlp::hidden)
-        .def_property_readonly("layers", &Mlp::layers)
-        .def_property_readonly("has_value", &Mlp::has_value)
-        .def("forward", mlp_forward, py::arg("obs"),
+    py::class_<Network, shared_ptr<Network>>(
+        m, "Network", "A policy network run in C++ (infer/network.h): an MlpNet or a TileNet.")
+        .def_property_readonly("has_value", &Network::has_value)
+        .def("forward", net_forward, py::arg("obs"),
              "(logits (B, MASK_SIZE) float32, value (B,) float32 or None) of obs (B, OBS_SIZE).");
+
+    py::class_<Mlp, Network, shared_ptr<Mlp>>(m, "MlpNet",
+                                              "A policy network (infer/mlp.h) read from "
+                                              "export.py's weights file.")
+        .def(py::init(&load<Mlp>), py::arg("weights"))
+        .def_property_readonly("hidden", &Mlp::hidden)
+        .def_property_readonly("layers", &Mlp::layers);
+
+    py::class_<TileNet, Network, shared_ptr<TileNet>>(
+        m, "TileNet",
+        "The attention-over-tiles network (infer/tilenet.h) read from export.py's weights file.")
+        .def(py::init(&load<TileNet>), py::arg("weights"))
+        .def_property_readonly("hidden", &TileNet::hidden)
+        .def_property_readonly("layers", &TileNet::layers)
+        .def_property_readonly("dim", &TileNet::dim)
+        .def_property_readonly("heads", &TileNet::heads)
+        .def_property_readonly("blocks", &TileNet::blocks)
+        .def_property_readonly("ff", &TileNet::ff)
+        .def_static(
+            "board_map",
+            [] {
+                const vector<float> map = TileNet::board_map();
+                py::array_t<float> out(vector<py::ssize_t>{TILE_TOKENS * BOARD_SCORES, MASK_SIZE});
+                memcpy(out.mutable_data(), map.data(), map.size() * sizeof(float));
+                return out;
+            },
+            "The board map the C++ forward pass uses, built from the topology: "
+            "(TILES * BOARD_SCORES, MASK_SIZE) float32, equal to tiles.board_map().");
 
     m.def(
         "rollout",
-        [](const vector<shared_ptr<Mlp>>& nets, const py::handle& lineup, uint64_t first_seed,
+        [](const vector<shared_ptr<Network>>& nets, const py::handle& lineup, uint64_t first_seed,
            bool standard_board, uint64_t seed, int64_t threads, bool record, bool trace) {
-            const vector<shared_ptr<const Mlp>> held(nets.begin(), nets.end());
+            const vector<shared_ptr<const Network>> held(nets.begin(), nets.end());
             return rollout(held, lineup, first_seed, standard_board, seed, threads, record, trace);
         },
         py::arg("nets"), py::arg("lineup"), py::arg("first_seed") = 1,

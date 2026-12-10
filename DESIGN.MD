@@ -36,7 +36,7 @@ A C++ engine for 4-player Settlers of Catan, plus a self-play pipeline that trai
  └──────────────────────┘
 ```
 
-In the planned pipeline the only link between C++ and Python is files: game data flows one way, model checkpoints flow back. Today the learning-stage trainer (`train/`) instead plays its games through the `bind` module, in one process: step by step from Python, or (`--rollout cpp`) a whole batch at once in C++, where `selfplay`'s rollout plays the games on several threads with `infer`'s MLP and hands the training data back in memory, with the weights handed over as an exported file's bytes.
+In the planned pipeline the only link between C++ and Python is files: game data flows one way, model checkpoints flow back. Today the learning-stage trainer (`train/`) instead plays its games through the `bind` module, in one process: step by step from Python, or (`--rollout cpp`) a whole batch at once in C++, where `selfplay`'s rollout plays the games on several threads with `infer`'s networks and hands the training data back in memory, with the weights handed over as an exported file's bytes.
 
 ## Modules
 
@@ -70,7 +70,7 @@ In the planned pipeline the only link between C++ and Python is files: game data
 | `core` | Board, game state, rules, legal-move masks. Knows nothing about networks or players' knowledge |
 | `belief` | Tracks, per player, which opponents' cards are known; samples plausible hidden hands |
 | `encode` | Turns a state, from one player's point of view, into a network input |
-| `infer` | Runs the exported model; other modules see only an `Evaluator` interface. Built so far: the MLP policy's forward pass on the CPU (`mlp.h`, weights from `train/catan_rl/export.py`) and the two-part move distribution (`sample.h`); no `Evaluator` interface or GPU yet |
+| `infer` | Runs the exported model; other modules see only an `Evaluator` interface. Built so far: the CPU forward passes of both policy networks behind one `Network` interface (`network.h`): the MLP (`mlp.h`) and the attention-over-tiles network (`tilenet.h`), weights from `train/catan_rl/export.py`; and the two-part move distribution (`sample.h`); no `Evaluator` interface or GPU yet |
 | `search` | Look-ahead search (ISMCTS) used at evaluation time |
 | `selfplay` | Runs many games in parallel and writes training data. Built so far: a multithreaded rollout (`rollout.h`) that plays a batch of games with networks and bots and returns the learner's moves in memory, through `bind`; no files yet |
 | `eval` | Plays matches and measures strength |

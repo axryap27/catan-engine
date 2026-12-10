@@ -9,7 +9,8 @@ against bots or by self-play in a league).
     evaluate      play_match: win rate against random, greedy or itself
     rollout       the random bot, and play() / play_lineup(): batches of games, each seat played
                   by a bot or a network, optionally recording the learner's moves (Episodes)
-    export        writes an MLP's weights in the file format the C++ inference code reads
+    export        writes a network's weights (the MLP's or the tiles net's) in the file formats
+                  the C++ inference code reads
     cpp_rollout   play() / play_lineup() in C++ (ce.rollout): the same Episodes, many games at
                   once on several threads (--rollout cpp)
     trainer       the training loop every algorithm shares (Config, Trainer)

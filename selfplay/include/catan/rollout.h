@@ -1,9 +1,10 @@
 #pragma once
 #include <array>
+#include <concepts>
 #include <cstdint>
 #include <vector>
 
-#include "catan/mlp.h"
+#include "catan/network.h"
 #include "catan/types.h"
 
 // Plays a batch of games to the end, many at once on several threads, with networks and bots in
@@ -83,11 +84,20 @@ struct GameRecord {
 };
 
 // Plays lineup.size() / 4 games: seat s of game i by controller lineup[4 * i + s]. nets[k] plays
-// controller k and must outlive the call. Throws std::invalid_argument for no nets, a null net,
-// a lineup that is empty or not a multiple of 4 long, an id that is not GREEDY_CONTROLLER,
-// RANDOM_CONTROLLER or 0 .. nets.size() - 1, or threads < 1.
-std::vector<GameRecord> run_rollout(const std::vector<const Mlp*>& nets,
+// controller k and must outlive the call; any network (mlp.h's Mlp, tilenet.h's TileNet), in any
+// mix. Throws std::invalid_argument for no nets, a null net, a lineup that is empty or not a
+// multiple of 4 long, an id that is not GREEDY_CONTROLLER, RANDOM_CONTROLLER or
+// 0 .. nets.size() - 1, or threads < 1.
+std::vector<GameRecord> run_rollout(const std::vector<const Network*>& nets,
                                     const std::vector<int8_t>& lineup,
                                     const RolloutOptions& options);
+
+// The same, for networks held as pointers to one architecture (a std::vector<const Mlp*>, say).
+template <std::derived_from<Network> Net>
+std::vector<GameRecord> run_rollout(const std::vector<const Net*>& nets,
+                                    const std::vector<int8_t>& lineup,
+                                    const RolloutOptions& options) {
+    return run_rollout(std::vector<const Network*>(nets.begin(), nets.end()), lineup, options);
+}
 
 }  // namespace catan

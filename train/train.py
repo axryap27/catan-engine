@@ -14,8 +14,9 @@ net or the random bot (--league-greedy, --league-past, --league-random), and eve
 greedy bot, and also against random bots and its own snapshot from --eval-past-offset updates
 earlier.
 
---rollout cpp plays the games in C++ (catan_rl/cpp_rollout.py: the engine, the network and the
-bots on --rollout-threads threads, several times faster; MLP only), instead of the Python loop.
+--rollout cpp plays the games in C++ (catan_rl/cpp_rollout.py: the engine, the network, either
+arch, and the bots on --rollout-threads threads, several times faster), instead of the Python
+loop.
 
 Rerunning with the same --run resumes from its checkpoint, with the run's own settings: flags
 you leave out keep them, and a flag that changes one (other than --updates) is an error. Every
@@ -69,8 +70,8 @@ HELP = {
             "followed by an MLP (hidden and layers size that MLP)",
     "opponent": "who the agent trains and is evaluated against: three random or greedy bots, "
                 "or a league (self-play; evaluated against greedy bots)",
-    "rollout": "where the games are played: the Python loop, or C++ (arch mlp only; the same "
-               "games with other random draws, on --rollout-threads threads)",
+    "rollout": "where the games are played: the Python loop, or C++ (the same games with "
+               "other random draws, on --rollout-threads threads)",
     "eval_every": "updates between evaluations",
     "eval_games": "games per evaluation",
     "seed": "network init and every random generator",
