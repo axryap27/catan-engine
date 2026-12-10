@@ -116,6 +116,14 @@ def test_bool_settings_sweep_and_reach_train_py_parsed(tmp_path):
         assert args.normalize_advantages is plan.flags["normalize_advantages"]
 
 
+def test_learn_device_is_passed_through_and_parses(tmp_path):
+    (plan,) = sweep.plan_runs({"name": "s", "algorithm": "ppo"})
+    assert "--learn-device" not in plan.command(tmp_path, threads=1)
+    argv = plan.command(tmp_path, threads=1, learn_device="cpu:0")
+    args = sweep.train.build_parser().parse_args(argv[argv.index("ppo"):])
+    assert args.learn_device == "cpu:0"
+
+
 def test_int_values_for_float_settings_become_floats():
     (plan,) = sweep.plan_runs({"name": "s", "algorithm": "reinforce", "grid": {"lr": [1]}})
     assert plan.flags["lr"] == 1.0 and isinstance(plan.flags["lr"], float)

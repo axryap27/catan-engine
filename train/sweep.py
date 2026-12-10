@@ -76,10 +76,13 @@ class Plan:
     def updates(self) -> int:
         return self.flags.get("updates", train.ALGORITHMS[self.algorithm].config_type().updates)
 
-    def command(self, run_dir: Path, threads: int) -> list[str]:
-        """The argv that trains this run (sys.executable, so the same venv)."""
+    def command(self, run_dir: Path, threads: int, learn_device: str | None = None) -> list[str]:
+        """The argv that trains this run (sys.executable, so the same venv). learn_device, like
+        threads, is how the run is computed, not a setting of it (train.py --learn-device)."""
         argv = [sys.executable, str(TRAIN_SCRIPT), self.algorithm, "--run", str(run_dir),
                 "--threads", str(threads)]
+        if learn_device:
+            argv += ["--learn-device", learn_device]
         for key, value in self.flags.items():
             argv += ["--" + key.replace("_", "-"), str(value)]
         return argv
@@ -225,7 +228,8 @@ class _Stop(Exception):
     """SIGINT or SIGTERM arrived."""
 
 
-def launch(plans: list[Plan], sweep_dir: Path, parallel: int, threads: int) -> tuple[list, bool]:
+def launch(plans: list[Plan], sweep_dir: Path, parallel: int, threads: int,
+           learn_device: str | None = None) -> tuple[list, bool]:
     """Runs the plans, at most `parallel` at a time; returns (failed plans, interrupted). A
     child that fails doesn't stop the others. On SIGINT or SIGTERM the children get SIGTERM
     (they resume from their last checkpoint) and the rest don't start."""
@@ -247,7 +251,7 @@ def launch(plans: list[Plan], sweep_dir: Path, parallel: int, threads: int) -> t
                 started += 1
                 run_dir = sweep_dir / plan.dir_name
                 run_dir.mkdir(parents=True, exist_ok=True)
-                argv = plan.command(run_dir, threads)
+                argv = plan.command(run_dir, threads, learn_device)
                 with open(run_dir / "log.txt", "a") as log:
                     log.write(f"=== launched {time.strftime('%Y-%m-%d %H:%M:%S')}: "
                               f"{' '.join(argv)}\n")
@@ -315,7 +319,7 @@ def cmd_run(args) -> int:
                      "resume" if (run_dir / "checkpoint.pt").exists() else "new")
             print(f"  [{state}] {p.dir_name}")
             if p.dir_name in todo_names:
-                print("      " + " ".join(p.command(run_dir, args.threads)))
+                print("      " + " ".join(p.command(run_dir, args.threads, args.learn_device)))
         return 0
 
     try:
@@ -325,7 +329,7 @@ def cmd_run(args) -> int:
         return 2
     print(f"{sweep_dir}: {len(plans)} run(s), {skipped} already complete, {len(todo)} to launch "
           f"(--parallel {args.parallel}, --threads {args.threads})", flush=True)
-    failed, interrupted = launch(todo, sweep_dir, args.parallel, args.threads)
+    failed, interrupted = launch(todo, sweep_dir, args.parallel, args.threads, args.learn_device)
     ran = len(todo) - len(failed)
     if interrupted:
         print(f"interrupted after {len(failed)} failure(s); rerun to resume")
@@ -607,6 +611,9 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--threads", type=int, default=1,
                      help="torch/OpenMP threads per run (default %(default)s); parallel x "
                           "threads is the number of cores used")
+    run.add_argument("--learn-device", default=None,
+                     help="passed to every run's train.py --learn-device (e.g. mps: learn on the "
+                          "Mac's GPU, play on the CPU); default: train.py's own")
     run.add_argument("--root", default="runs", help="sweeps go to ROOT/NAME (default %(default)s)")
     run.add_argument("--dry-run", action="store_true", help="show the plan, launch nothing")
     run.add_argument("--force", action="store_true",
