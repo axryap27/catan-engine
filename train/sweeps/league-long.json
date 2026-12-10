@@ -1,0 +1,4 @@
+{"name": "league-long", "algorithm": "ppo",
+ "base": {"opponent": "league", "updates": 2000, "eval_every": 50, "eval_games": 200,
+          "league_greedy": 0.25, "league_past": 0.75, "pool_window": 20},
+ "seeds": [0]}

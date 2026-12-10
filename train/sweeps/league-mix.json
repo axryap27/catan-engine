@@ -1,0 +1,6 @@
+{"name": "league-mix", "algorithm": "ppo",
+ "base": {"opponent": "league", "updates": 400, "eval_every": 25, "eval_games": 200},
+ "runs": [{"league_greedy": 0.5, "league_past": 0.5},
+          {"league_greedy": 0.25, "league_past": 0.75},
+          {"league_greedy": 0.1, "league_past": 0.9}],
+ "seeds": [0, 1]}

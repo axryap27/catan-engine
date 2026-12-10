@@ -1,0 +1,4 @@
+{"name": "ppo-vs-greedy", "algorithm": "ppo",
+ "base": {"opponent": "greedy", "reward": "vp", "updates": 300, "eval_every": 25, "eval_games": 200},
+ "grid": {"lr": [1e-4, 3e-4], "games_per_update": [64, 256]},
+ "seeds": [0, 1]}

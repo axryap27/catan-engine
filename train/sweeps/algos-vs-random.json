@@ -1,0 +1,5 @@
+{"name": "algos-vs-random",
+ "base": {"updates": 100, "eval_every": 10, "eval_games": 200, "opponent": "random"},
+ "runs": [{"algorithm": "reinforce"}, {"algorithm": "actor-critic"},
+          {"algorithm": "gae", "gamma": 0.99}, {"algorithm": "ppo"}],
+ "seeds": [0, 1, 2]}

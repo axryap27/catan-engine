@@ -1,0 +1,4 @@
+{"name": "ppo-vs-greedy-followup", "algorithm": "ppo",
+ "base": {"opponent": "greedy", "reward": "vp", "updates": 300, "eval_every": 25, "eval_games": 200, "lr": 3e-4, "games_per_update": 256},
+ "grid": {"entropy_coef": [0.01]},
+ "seeds": [0, 1]}
