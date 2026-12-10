@@ -448,6 +448,8 @@ def summarize_run(run: RunData, last_k: int) -> dict:
     evals = [r for r in rows if _num(r, "eval_win_rate") is not None]
     final = evals[-1] if evals else None
     best = max(evals, key=lambda r: r["eval_win_rate"], default=None)  # first of any ties
+    dets = [r for r in rows if _num(r, "eval_det_win_rate") is not None]  # eval_deterministic
+    final_det = dets[-1] if dets else None
     batch = [w for r in rows if r["update"] >= 1 and (w := _num(r, "win_rate")) is not None]
     entropy = [e for r in rows if (e := _num(r, "entropy")) is not None]
     finished = run.planned is not None and done >= run.planned
@@ -460,6 +462,10 @@ def summarize_run(run: RunData, last_k: int) -> dict:
         "best_eval": best["eval_win_rate"] if best else None,
         "best_eval_update": best["update"] if best else None,
         "last_k_eval": _mean([r["eval_win_rate"] for r in evals[-last_k:]]),
+        "final_det_eval": final_det["eval_det_win_rate"] if final_det else None,
+        "final_det_ci_low": _num(final_det, "eval_det_ci_low") if final_det else None,
+        "final_det_ci_high": _num(final_det, "eval_det_ci_high") if final_det else None,
+        "last_k_det_eval": _mean([r["eval_det_win_rate"] for r in dets[-last_k:]]),
         "batch_win_rate_last10": _mean(batch[-10:]),
         "final_entropy": entropy[-1] if entropy else None,
         "wall_seconds": sum(s for r in rows if (s := _num(r, "update_seconds")) is not None),
@@ -512,6 +518,8 @@ SUMMARY_COLUMNS = ["run", "algorithm", "seed", "updates_done", "updates_planned"
                    "final_ci_low", "final_ci_high", "best_eval", "best_eval_update",
                    "last_k_eval", "batch_win_rate_last10", "final_entropy", "wall_seconds",
                    "status"]
+# Runs with config eval_deterministic (the top move's evaluation): shown only if any run has them.
+DET_COLUMNS = ["final_det_eval", "final_det_ci_low", "final_det_ci_high", "last_k_det_eval"]
 
 
 def cmd_summary(args) -> int:
@@ -528,6 +536,7 @@ def cmd_summary(args) -> int:
         return 2
     summaries = [summarize_run(r, args.last) for r in runs]
 
+    has_det = any(s["final_det_eval"] is not None for s in summaries)
     rows = []
     for run, s in zip(runs, summaries):
         ci = ("" if s["final_ci_low"] is None
@@ -540,8 +549,16 @@ def cmd_summary(args) -> int:
             _pct(s["last_k_eval"]), _pct(s["batch_win_rate_last10"]),
             "-" if s["final_entropy"] is None else f"{s['final_entropy']:.2f}",
             f"{s['wall_seconds']:.0f} s", s["status"]])
-    print(_table(["algorithm", "config", "seed", "updates", "final eval (95% CI)", "best eval",
-                  f"last-{args.last} eval", "batch win (last 10)", "entropy", "time", "status"], rows))
+    header = ["algorithm", "config", "seed", "updates", "final eval (95% CI)", "best eval",
+              f"last-{args.last} eval", "batch win (last 10)", "entropy", "time", "status"]
+    if has_det:  # two columns for the top move's evaluation, before time and status
+        header[7:7] = ["final top move (95% CI)", f"last-{args.last} top move"]
+        for row, s in zip(rows, summaries):
+            dci = ("" if s["final_det_ci_low"] is None else
+                   f" [{_pct(s['final_det_ci_low'], 0)}, {_pct(s['final_det_ci_high'], 0)}]")
+            row[7:7] = [_pct(s["final_det_eval"]) + dci if s["final_det_eval"] is not None
+                        else "-", _pct(s["last_k_det_eval"])]
+    print(_table(header, rows))
 
     groups = group_runs(runs, summaries)
     print("\nBy configuration (seeds grouped; mean ± std over seeds, best first):")
@@ -554,12 +571,12 @@ def cmd_summary(args) -> int:
         vary_keys = sorted({k for r in runs for k in r.varying})
         with open(args.csv, "w", newline="") as f:
             w = csv.writer(f)
-            w.writerow(SUMMARY_COLUMNS[:3] + [f"cfg_{k}" for k in vary_keys]
-                       + SUMMARY_COLUMNS[3:])
+            columns = SUMMARY_COLUMNS + (DET_COLUMNS if has_det else [])
+            w.writerow(columns[:3] + [f"cfg_{k}" for k in vary_keys] + columns[3:])
             for run, s in zip(runs, summaries):
-                w.writerow([_cell(s[c]) for c in SUMMARY_COLUMNS[:3]]
+                w.writerow([_cell(s[c]) for c in columns[:3]]
                            + [_cell(run.varying.get(k)) for k in vary_keys]
-                           + [_cell(s[c]) for c in SUMMARY_COLUMNS[3:]])
+                           + [_cell(s[c]) for c in columns[3:]])
         print(f"\nwrote {args.csv}")
     return 0
 

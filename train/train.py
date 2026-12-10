@@ -74,6 +74,8 @@ HELP = {
                "other random draws, on --rollout-threads threads)",
     "eval_every": "updates between evaluations",
     "eval_games": "games per evaluation",
+    "eval_deterministic": "also evaluate playing the top move on the same boards (logs "
+                          "eval_det_win_rate and its interval); training is unaffected",
     "seed": "network init and every random generator",
     "train_first_seed": "training games use board seeds from here up",
     "learner_seats": "league: seats per game played by the current net, every one learned from",

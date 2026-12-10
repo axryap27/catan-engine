@@ -88,6 +88,7 @@ class Config:
     opponent: str = "random"       # OPPONENTS: who it trains and is scored against
     eval_every: int = 10           # updates between evaluations
     eval_games: int = 200          # games per evaluation
+    eval_deterministic: bool = False  # also evaluate playing the top move (eval_det_* metrics)
     seed: int = 0                  # network init and every random generator
     train_first_seed: int = 1_000_000  # training games use board seeds from here up; evaluation
                                        # uses play_match's seeds 1.., so the two never overlap
@@ -125,6 +126,7 @@ class Config:
         check_number(self, "lr", low=0, low_ok=False)
         check_number(self, "max_grad_norm", low=0, low_ok=False)
         check_number(self, "entropy_coef", low=0)
+        check_bool(self, "eval_deterministic")
         check_choice(self, "reward", REWARDS)
         check_choice(self, "arch", ARCHS)
         check_choice(self, "rollout", ROLLOUTS)
@@ -562,12 +564,16 @@ class Trainer(abc.ABC):
             # One copy of every weight (about 0.7M floats): negligible next to an update.
             self.acting_net.load_state_dict(self.net.state_dict())
 
-    def evaluate(self, opponent: str | None = None) -> MatchResult:
+    def evaluate(self, opponent: str | None = None, deterministic: bool = False) -> MatchResult:
         """play_match against `opponent` (by default config.opponent; for "league", "greedy":
         beating the greedy bot is the goal) with config.eval_games games on its default seeds,
         sampling from the current net with a generator seeded from (config.seed, self.update),
         so evaluation never disturbs the training generators. With config.rollout "cpp" the
-        same games are played in C++, every draw from that seed."""
+        same games are played in C++, every draw from that seed.
+
+        deterministic=True plays the top move instead of sampling (always in the Python loop:
+        the C++ rollout only samples), on the same boards and seats with the same random-bot
+        generator seed; it draws nothing from any generator but its own fresh bot generator."""
         if opponent is None:
             opponent = "greedy" if self.config.opponent == "league" else self.config.opponent
         # Own generators, seeded by plain arithmetic from (seed, update): evaluation draws
@@ -577,6 +583,10 @@ class Trainer(abc.ABC):
         # the training generators' (seed and seed + 1) and from each other's.
         # The default first_seed: the same evaluation boards every time, so differences between
         # evaluations come from the net, not from easier or harder boards.
+        if deterministic:
+            agent = Agent(self.acting_net, self.device, deterministic=True)
+            bot_gen = torch.Generator().manual_seed(self._eval_seed(_EVAL_BOT_OFFSET))
+            return play_match(agent, opponent, games=self.config.eval_games, generator=bot_gen)
         if self.config.rollout == "cpp":  # one seed for all the draws, from (seed, update) too
             episodes = cpp_rollout.play(export.to_cpp(self.acting_net), opponent,
                                         self.config.eval_games,
@@ -654,7 +664,9 @@ class Trainer(abc.ABC):
     def run(self, log: Callable[[str], None] | None = print) -> None:
         """Trains until config.updates updates are done. Evaluates before the first update (on
         a fresh run), every config.eval_every updates and after the last, adding eval_win_rate,
-        eval_ci_low, eval_ci_high and eval_games (evaluate()'s) to that update's metrics line;
+        eval_ci_low, eval_ci_high and eval_games (evaluate()'s) to that update's metrics line,
+        and with config.eval_deterministic also eval_det_win_rate, eval_det_ci_low and
+        eval_det_ci_high (evaluate(deterministic=True): the top move, on the same boards);
         with opponent "league" also eval_random_win_rate (evaluate("random")),
         eval_past_win_rate and eval_past_update (evaluate_past(); null while there is no
         snapshot that old). Appends every metrics line to metrics.jsonl and saves a checkpoint
@@ -670,6 +682,12 @@ class Trainer(abc.ABC):
             low, high = result.ci
             metrics = {"eval_win_rate": result.win_rate, "eval_ci_low": low,
                        "eval_ci_high": high, "eval_games": result.games}
+            if config.eval_deterministic:
+                det = self.evaluate(deterministic=True)
+                say(at + "top move " + str(det))
+                det_low, det_high = det.ci
+                metrics.update(eval_det_win_rate=det.win_rate, eval_det_ci_low=det_low,
+                               eval_det_ci_high=det_high)
             if config.opponent == "league":
                 # Greedy wins come late; these show progress before then. Against the past:
                 # above 25% means the net beats who it was eval_past_offset updates ago.
