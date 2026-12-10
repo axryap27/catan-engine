@@ -83,9 +83,11 @@ against the policy loss, and `value_lr_mult` scales the head's own learning rate
 explained variance is reported at every evaluation.
 
 Weights files (save_weights): torch.save of {"header": {arch, hidden, layers, has_value,
-dataset info, ...}, "state_dict": ...}. Trainer(Config(init_from=path)) loads one into a fresh run.
+dataset info, ...}, "state_dict": ...}. Trainer(Config(init_from=path)) loads one (or a trainer checkpoint, or a run
+directory) into a fresh run.
 """
 
+import dataclasses
 import json
 import math
 import time
@@ -656,23 +658,44 @@ def save_weights(path: str | Path, net: PolicyNet, header: dict) -> None:
 
 
 def read_weights(path: str | Path) -> dict:
-    """The {"header", "state_dict"} of a weights file; ValueError if it is missing or not one."""
+    """The {"header", "state_dict"} of a weight source: a weights file from imitate.py fit, a
+    trainer checkpoint.pt, or a run directory (its checkpoint.pt). From a checkpoint only the
+    network is taken (no optimizer, update count, generators or pool); its header is the config's
+    arch, hidden and layers plus kind "checkpoint", the algorithm and update, and has_value (False
+    for a REINFORCE checkpoint, which has no critic). ValueError if it is none of these."""
+    path = Path(path)
+    if path.is_dir():
+        if not (path / "checkpoint.pt").exists():
+            raise ValueError(f"init_from: {path} has no checkpoint.pt")
+        path = path / "checkpoint.pt"
     try:
         blob = torch.load(path, map_location="cpu", weights_only=True)
     except FileNotFoundError:
         raise ValueError(f"init_from: no weights file at {path}") from None
     except Exception as e:
         raise ValueError(f"init_from: {path} is not a weights file ({e})") from e
-    if not (isinstance(blob, dict) and {"header", "state_dict"} <= set(blob)):
-        raise ValueError(f"init_from: {path} is not a weights file from imitate.py fit")
-    return blob
+    if isinstance(blob, dict) and {"header", "state_dict"} <= set(blob):
+        return blob
+    if isinstance(blob, dict) and {"config", "net", "update"} <= set(blob):
+        config = blob["config"]
+        config = config if isinstance(config, dict) else dataclasses.asdict(config)
+        algorithm = blob.get("algorithm", "reinforce")
+        header = {"arch": config.get("arch", "mlp"), "hidden": config["hidden"],
+                  "layers": config["layers"], "kind": "checkpoint", "algorithm": algorithm,
+                  "update": int(blob["update"]),
+                  "has_value": any(k.startswith("value_head.") for k in blob["net"])}
+        return {"header": header, "state_dict": blob["net"]}
+    raise ValueError(f"init_from: {path} is not a weights file from imitate.py fit, a trainer "
+                     "checkpoint or a run directory")
 
 
 def load_weights(net: PolicyNet, path: str | Path, arch: str, hidden: int, layers: int) -> dict:
     """Loads a weights file into `net`, which was built for (arch, hidden, layers); returns the
     header. ValueError, naming both sides, if the file's arch, hidden or layers differ. A net
     without a critic ignores the file's value_head.* weights; a net with one needs a file that
-    has them."""
+    has them (so a REINFORCE checkpoint can start REINFORCE runs, and actor-critic runs of any
+    kind can start REINFORCE ones, but a REINFORCE checkpoint cannot start a critic run: it is
+    refused, not given a fresh value head)."""
     blob = read_weights(path)
     header = blob["header"]
     want = {"arch": arch, "hidden": hidden, "layers": layers}

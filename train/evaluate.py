@@ -26,7 +26,6 @@ threads.
 """
 
 import argparse
-import dataclasses
 import json
 import math
 import sys
@@ -53,36 +52,28 @@ def load_source(path: str | Path) -> tuple[str, torch.nn.Module, dict]:
     checkpoint.pt path, or a weights file from imitate.py fit. info says what was loaded (kind,
     arch, hidden, layers, and for checkpoints the algorithm and update). ValueError if it is
     none of these."""
+    try:
+        blob = imitation.read_weights(path)
+    except ValueError as e:
+        raise ValueError(str(e).removeprefix("init_from: ")) from None
+    header = blob["header"]
+    arch, hidden, layers = header["arch"], header["hidden"], header["layers"]
     path = Path(path)
-    if path.is_dir():
-        path = path / "checkpoint.pt"
-        if not path.exists():
-            raise ValueError(f"{path.parent} has no checkpoint.pt")
-    if not path.exists():
-        raise ValueError(f"no such file: {path}")
-    blob = torch.load(path, map_location="cpu", weights_only=True)
-    if isinstance(blob, dict) and {"config", "net", "update"} <= set(blob):
-        config = blob["config"]
-        config = config if isinstance(config, dict) else dataclasses.asdict(config)
-        arch, hidden, layers = config.get("arch", "mlp"), config["hidden"], config["layers"]
-        algorithm = blob.get("algorithm", "reinforce")
-        if algorithm == "reinforce":  # a policy without a critic
+    if header.get("kind") == "checkpoint":
+        if header["algorithm"] == "reinforce":  # a policy without a critic
             net = TileNet(hidden, layers) if arch == "tiles" else PolicyNet(hidden, layers)
         else:
             net = actor_critic.make_net(arch, hidden, layers)
-        net.load_state_dict(blob["net"])
-        name = f"{path.parent.name} u{blob['update']}"
-        info = {"kind": "checkpoint", "path": str(path), "algorithm": algorithm,
-                "update": int(blob["update"])}
-    elif isinstance(blob, dict) and {"header", "state_dict"} <= set(blob):
-        header = blob["header"]
-        arch, hidden, layers = header["arch"], header["hidden"], header["layers"]
+        net.load_state_dict(blob["state_dict"])
+        ckpt = path / "checkpoint.pt" if path.is_dir() else path
+        name = f"{ckpt.parent.name} u{header['update']}"
+        info = {"kind": "checkpoint", "path": str(ckpt), "algorithm": header["algorithm"],
+                "update": header["update"]}
+    else:
         net = actor_critic.make_net(arch, hidden, layers)
         imitation.load_weights(net, path, arch, hidden, layers)
         name = path.name
         info = {"kind": "clone", "path": str(path)}
-    else:
-        raise ValueError(f"{path} is neither a trainer checkpoint nor a weights file")
     info.update(arch=arch, hidden=hidden, layers=layers)
     net.eval()
     return name, net, info

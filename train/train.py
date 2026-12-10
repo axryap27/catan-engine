@@ -86,8 +86,10 @@ HELP = {
     "pool_window": "league: past seats play snapshots from the newest this many",
     "max_past": "league: at most this many distinct snapshots play in one batch",
     "eval_past_offset": "league: also evaluate against the snapshot this many updates old",
-    "init_from": "start a fresh run from this weights file (imitate.py fit: a clone of the "
-                 "greedy bot); its arch, hidden and layers must match; ignored on resume",
+    "init_from": "start a fresh run (update 0) from these weights: an imitate.py fit file, a "
+                 "trainer checkpoint.pt, or a run directory (weights only: no optimizer, "
+                 "generators or pool); its arch, hidden and layers must match; a REINFORCE "
+                 "checkpoint cannot start a critic run; ignored on resume",
     "baseline": "subtract the batch's mean reward from every move's reward, or nothing",
     "gamma": "discount per agent move (1: every move's return is its game's reward)",
     "value_coef": "weight of the critic's loss",

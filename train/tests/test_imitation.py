@@ -3,6 +3,7 @@ weights files, and Trainer's init_from."""
 
 import dataclasses
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -304,6 +305,102 @@ def test_init_from_leaves_the_seeded_generators_alone(tmp_path):
     a = ppo.Trainer(small(ppo.Config, init_from=str(path)), tmp_path / "a")
     b = ppo.Trainer(small(ppo.Config), tmp_path / "b")
     assert torch.equal(a.agent_gen.get_state(), b.agent_gen.get_state())
+
+
+def trained_run(tmp_path, config_type=ppo.Config, name="src", **kw):
+    t = (ppo.Trainer if config_type is ppo.Config else reinforce.Trainer)(
+        small(config_type, **kw), tmp_path / name)
+    t.run(log=None)
+    return t, tmp_path / name
+
+
+@pytest.mark.parametrize("as_dir", [True, False])
+def test_init_from_a_run_directory_or_checkpoint(tmp_path, as_dir):
+    src, run = trained_run(tmp_path)
+    source = run if as_dir else run / "checkpoint.pt"
+    t = ppo.Trainer(small(ppo.Config, init_from=str(source), seed=7), tmp_path / "new")
+    assert t.update == 0 and t.pool == [] and not (tmp_path / "new" / "checkpoint.pt").exists()
+    for k, v in src.net.state_dict().items():
+        assert torch.equal(v, t.net.state_dict()[k])
+
+
+def test_init_from_a_clone_file_still_works(tmp_path):
+    path, net = tiny_weights(tmp_path)
+    header = imitation.read_weights(path)["header"]
+    assert header["hidden"] == 16 and "kind" not in header
+
+
+def test_init_from_a_checkpoint_refuses_other_arch_or_size(tmp_path):
+    _, run = trained_run(tmp_path)
+    with pytest.raises(ValueError, match=r"hidden: file 16, run 32"):
+        ppo.Trainer(dataclasses.replace(small(ppo.Config, init_from=str(run)), hidden=32),
+                    tmp_path / "a")
+    with pytest.raises(ValueError, match=r"arch: file 'mlp', run 'tiles'"):
+        ppo.Trainer(small(ppo.Config, init_from=str(run), arch="tiles"), tmp_path / "b")
+    with pytest.raises(ValueError, match=r"layers: file 1, run 2"):
+        ppo.Trainer(dataclasses.replace(small(ppo.Config, init_from=str(run)), layers=2),
+                    tmp_path / "c")
+
+
+def test_init_from_a_bad_directory_or_file(tmp_path):
+    (tmp_path / "empty").mkdir()
+    with pytest.raises(ValueError, match="no checkpoint.pt"):
+        imitation.read_weights(tmp_path / "empty")
+    torch.save({"x": 1}, tmp_path / "o.pt")
+    with pytest.raises(ValueError, match="checkpoint"):
+        imitation.read_weights(tmp_path / "o.pt")
+
+
+def test_reinforce_checkpoint_starts_reinforce_but_not_a_critic_run(tmp_path):
+    src, run = trained_run(tmp_path, reinforce.Config, "rf")
+    t = reinforce.Trainer(small(reinforce.Config, init_from=str(run), seed=3), tmp_path / "rf2")
+    for k, v in src.net.state_dict().items():
+        assert torch.equal(v, t.net.state_dict()[k])
+    with pytest.raises(ValueError, match="no value head"):
+        ppo.Trainer(small(ppo.Config, init_from=str(run)), tmp_path / "p")
+
+
+def test_actor_critic_checkpoint_starts_a_reinforce_run_with_its_policy(tmp_path):
+    src, run = trained_run(tmp_path)
+    t = reinforce.Trainer(small(reinforce.Config, init_from=str(run)), tmp_path / "rf")
+    assert torch.equal(t.net.head.weight, src.net.head.weight)
+
+
+def test_resume_of_a_checkpoint_started_run_does_not_reload(tmp_path):
+    _, src = trained_run(tmp_path)
+    config = small(ppo.Config, init_from=str(src), seed=9)
+    t = ppo.Trainer(config, tmp_path / "run")
+    t.run(log=None)
+    trained = {k: v.clone() for k, v in t.net.state_dict().items()}
+    shutil.rmtree(src)  # the source is gone: resume must not read it
+    again = ppo.Trainer(dataclasses.replace(config, updates=2), tmp_path / "run")
+    assert again.update == 1
+    for k, v in trained.items():
+        assert torch.equal(v, again.net.state_dict()[k])
+
+
+def test_league_run_starts_from_the_checkpoints_weights(tmp_path):
+    src, run = trained_run(tmp_path)
+    config = dataclasses.replace(small(ppo.Config, init_from=str(run), snapshot_every=1, seed=4),
+                                 opponent="league")
+    t = ppo.Trainer(config, tmp_path / "lg", "cpu", "cpu:0")
+    for k, v in src.net.state_dict().items():
+        assert torch.equal(v, t.net.state_dict()[k].cpu())
+        assert torch.equal(v, t.acting_net.state_dict()[k])
+    t.run(log=None)
+    assert t.pool and t.update == 1
+
+
+def test_cli_init_from_a_run_directory(tmp_path):
+    args = ["ppo", "--updates", "1", "--games-per-update", "2", "--eval-games", "2", "--hidden",
+            "16", "--layers", "1", "--opponent", "greedy"]
+    r = run_cli(TRAIN_CLI, *args, "--run", "src", cwd=tmp_path)
+    assert r.returncode == 0, r.stderr
+    r = run_cli(TRAIN_CLI, *args, "--run", "new", "--init-from", "src", cwd=tmp_path)
+    assert r.returncode == 0, r.stderr
+    r = run_cli(TRAIN_CLI, *args, "--run", "bad", "--init-from", "src", "--hidden", "32",
+                cwd=tmp_path)
+    assert r.returncode != 0 and "hidden" in r.stderr
 
 
 # ---- CLI --------------------------------------------------------------------------------------
