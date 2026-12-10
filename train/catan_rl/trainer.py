@@ -4,7 +4,8 @@ An algorithm is a Trainer subclass: a Config subclass with its own settings, mak
 untrained network) and learn() (the gradient of its loss on a batch of freshly played games).
 The base class does everything else, the same way for every algorithm:
 
-    step()      play config.games_per_update recorded games against config.opponent, then
+    step()      play config.games_per_update recorded games against config.opponent (bots,
+                or with "league" a mix of bots and past versions of the net: league.py), then
                 optimize() on them
     optimize()  turn those games into weight updates: by default learn(), clip the gradient,
                 take one Adam step; an algorithm that takes several steps per batch (PPO)
@@ -27,17 +28,19 @@ from typing import Callable, ClassVar, Iterator
 import numpy as np
 import torch
 
-from catan_rl import actions
+from catan_rl import actions, league
+from catan_rl.engine import ce
 from catan_rl.evaluate import MatchResult, play_match
 from catan_rl.policy import Agent, PolicyNet
-from catan_rl.rollout import Episodes, play
+from catan_rl.rollout import GREEDY, RANDOM, Episodes, play, play_lineup
 
 REWARDS = ("win", "vp")
-OPPONENTS = ("random", "greedy")  # self-play is a later stage
+OPPONENTS = ("random", "greedy", "league")  # "league": self-play (league.py)
 
 # Evaluation seeds: far from the training generators' (seed and seed + 1) and from each other.
 _EVAL_AGENT_OFFSET = 1_000_000_007
 _EVAL_BOT_OFFSET = 2_000_000_011
+_EVAL_PAST_OFFSET = 6_000_000_013  # the past snapshot's sampling, in a league's evaluation
 
 
 @dataclass(frozen=True)
@@ -59,6 +62,21 @@ class Config:
     seed: int = 0                  # network init and every random generator
     train_first_seed: int = 1_000_000  # training games use board seeds from here up; evaluation
                                        # uses play_match's seeds 1.., so the two never overlap
+    # The league (opponent "league", league.py); every algorithm has these, other opponents
+    # ignore them. In PPO pilots (64 games per update, reward win, 300 updates) these defaults
+    # took the win rate against random bots from 25% to 80-91% and against greedy bots to
+    # 0-3.5% (training against greedy bots with reward vp: 79% and 0-1.5%). Weights 0.25 / 0.75
+    # (more games with no greedy bot) and 2 learner seats were within noise of these against
+    # greedy bots (one seed each; 0.25 / 0.75 slightly ahead late), at 15-25% more time per
+    # update.
+    learner_seats: int = 1        # seats per game the current net plays, every one learned from
+    league_greedy: float = 0.5     # each other seat is the greedy bot, a past net or the random
+    league_past: float = 0.5       # bot, with probabilities proportional to these weights
+    league_random: float = 0.0
+    snapshot_every: int = 10       # updates between snapshots of the net joining the pool
+    pool_window: int = 10          # past seats play snapshots from the newest this many
+    max_past: int = 3              # distinct snapshots per batch (each: a forward pass per step)
+    eval_past_offset: int = 50     # also evaluate against the snapshot this many updates old
 
     def check(self) -> None:
         """ValueError for settings no run could use. A subclass with fields of its own extends
@@ -75,6 +93,15 @@ class Config:
         check_number(self, "entropy_coef", low=0)
         check_choice(self, "reward", REWARDS)
         check_choice(self, "opponent", OPPONENTS)
+        check_int(self, "learner_seats", low=1, high=ce.NUM_PLAYERS)
+        weights = ("league_greedy", "league_past", "league_random")
+        for name in weights:
+            check_number(self, name, low=0)
+        if sum(getattr(self, name) for name in weights) <= 0:
+            raise ValueError(f"{', '.join(weights)} must not all be 0")
+        for name in ("snapshot_every", "pool_window", "eval_past_offset"):
+            check_int(self, name, low=1)
+        check_int(self, "max_past", low=1, high=league.MAX_PAST)
 
 
 def check_int(config: Config, name: str, low: int | None = None,
@@ -116,14 +143,15 @@ def check_bool(config: Config, name: str) -> None:
 
 
 def game_rewards(episodes: Episodes, reward: str) -> np.ndarray:
-    """(G,) float32 reward of each game: 1 if the agent won, else 0 (reward="win"); or its final
-    VP / 10, capped at 1 (reward="vp"). ValueError for an unknown reward."""
+    """(T,) float32 reward of each trajectory (Episodes; with one learner seat per game, each
+    game's): 1 if its seat won, else 0 (reward="win"); or its seat's final VP / 10, capped at 1
+    (reward="vp"). ValueError for an unknown reward."""
     if reward == "win":
-        return episodes.won.astype(np.float32)
+        return episodes.trajectory_won.astype(np.float32)
     if reward == "vp":
         # Victory points are a denser signal than win/lose: a game lost 9 to 10 still scores
         # 0.9. Dividing by 10 and capping at 1 puts it on the same 0..1 scale as "win".
-        return np.minimum(episodes.vp / 10, 1.0).astype(np.float32)
+        return np.minimum(episodes.trajectory_vp / 10, 1.0).astype(np.float32)
     raise ValueError(f"unknown reward {reward!r}: use one of {REWARDS}")
 
 
@@ -169,14 +197,17 @@ class Trainer(abc.ABC):
     """Trains one algorithm, saving everything needed to resume exactly.
 
     run_dir holds checkpoint.pt (the algorithm's name, its config, the net and optimizer state,
-    completed updates, the next training seed, and the state of every random generator) and
-    metrics.jsonl (one JSON object per line: update 0 is the evaluation before training, then one
-    line per update; see step() and run(); a statistic that is undefined for a batch, NaN in
-    memory, is null there). `config` must be exactly the algorithm's config_type (TypeError
-    otherwise). If checkpoint.pt exists, the Trainer resumes from it: a checkpoint of another
-    algorithm, or a `config` that differs in anything but `updates`, raises ValueError. Lines
-    of metrics.jsonl past the checkpoint's update (from a run that died after its last save) are
-    dropped. Stopping after k updates and resuming gives the same weights as never stopping."""
+    completed updates, the next training seed, the state of every random generator, and the
+    league's pool manifest: the updates of its snapshots), metrics.jsonl (one JSON object per
+    line: update 0 is the evaluation before training, then one line per update; see step() and
+    run(); a statistic that is undefined for a batch, NaN in memory, is null there) and, with
+    opponent "league", pool/ (the snapshots, league.py). `config` must be exactly the
+    algorithm's config_type (TypeError otherwise). If checkpoint.pt exists, the Trainer resumes
+    from it: a checkpoint of another algorithm, or a `config` that differs in anything but
+    `updates`, raises ValueError, and so does a snapshot in its manifest that is missing. Lines
+    of metrics.jsonl and snapshots past the checkpoint's update (from a run that died after its
+    last save) are dropped. Stopping after k updates and resuming gives the same weights as
+    never stopping."""
 
     algorithm: ClassVar[str]            # its name, saved in (and checked against) checkpoints
     config_type: ClassVar[type[Config]]
@@ -224,6 +255,8 @@ class Trainer(abc.ABC):
         self.bot_gen = torch.Generator().manual_seed(config.seed + 1)
         self.update = 0
         self.next_seed = config.train_first_seed  # board seed of the next batch's first game
+        self.pool: list[int] = []  # the league's snapshots (their updates), oldest first
+        self._past_nets: list[PolicyNet] = []  # reused for the past networks' weights
 
         if checkpoint is not None:
             self.net.load_state_dict(checkpoint["net"])
@@ -232,9 +265,11 @@ class Trainer(abc.ABC):
             self.next_seed = checkpoint["next_seed"]
             self.agent_gen.set_state(checkpoint["agent_gen"])
             self.bot_gen.set_state(checkpoint["bot_gen"])
-        # Metrics from after the last save (a crash) or from a run that never saved are stale:
-        # the resumed run will write them again.
+            self.pool = [int(u) for u in checkpoint.get("pool", [])]  # older runs: no league
+        # Metrics and snapshots from after the last save (a crash) or from a run that never
+        # saved are stale: the resumed run will write them again.
         self._truncate_metrics(self.update if checkpoint is not None else -1)
+        self._clean_pool()
 
     # ---- what an algorithm defines ----------------------------------------------------------
 
@@ -266,18 +301,31 @@ class Trainer(abc.ABC):
     def metrics_path(self) -> Path:
         return self.run_dir / "metrics.jsonl"
 
+    @property
+    def pool_dir(self) -> Path:
+        return self.run_dir / "pool"
+
     def step(self) -> dict:
         """One update: play config.games_per_update recorded games against config.opponent on
-        the next training seeds, then optimize() on them. Returns the metrics: update (after
-        this step), games, moves, win_rate, mean_vp, mean_turns, capped, optimize()'s
+        the next training seeds, then optimize() on them; with "league", the lineups
+        league.draw_lineups gives, and then, every config.snapshot_every updates, a snapshot of
+        the new weights joins the pool. Returns the metrics: update (after this step), games,
+        moves, win_rate and mean_vp (over the trajectories: every learner seat of every game),
+        mean_turns, capped, with "league" trajectories, pool (snapshots before this update),
+        snapshots (the past networks' snapshot updates; null for the frozen current net),
+        greedy_seats, past_seats and random_seats (in the batch's lineups), optimize()'s
         statistics (by default learn()'s and grad_norm), rollout_seconds, update_seconds."""
         config = self.config
         start = time.perf_counter()
 
-        # The Agent shares self.net, so it plays with the weights as they are right now.
-        agent = Agent(self.net, self.device, generator=self.agent_gen)
-        episodes = play(agent, config.opponent, config.games_per_update,
-                        first_seed=self.next_seed, generator=self.bot_gen, record=True)
+        if config.opponent == "league":
+            episodes, league_stats = self._play_league()
+        else:
+            # The Agent shares self.net, so it plays with the weights as they are right now.
+            agent = Agent(self.net, self.device, generator=self.agent_gen)
+            episodes = play(agent, config.opponent, config.games_per_update,
+                            first_seed=self.next_seed, generator=self.bot_gen, record=True)
+            league_stats = {}
         stats = self.optimize(episodes)
 
         self.update += 1
@@ -285,18 +333,61 @@ class Trainer(abc.ABC):
         # next_seed + games - 1 (restarts of finished slots use later seeds, but nobody scores
         # those games), so the next batch's counted games are new boards.
         self.next_seed += config.games_per_update
+        if config.opponent == "league" and self.update % config.snapshot_every == 0:
+            # Written before the checkpoint that lists it: a crash in between leaves a file the
+            # resumed run deletes (and writes again, identical), never a listed file missing.
+            league.save_snapshot(self.pool_dir, self.update, self.net)
+            self.pool.append(self.update)
         return {
             "update": self.update,
             "games": episodes.games,
             "moves": episodes.moves,
-            "win_rate": float(episodes.won.mean()),
-            "mean_vp": float(episodes.vp.mean()),
+            "win_rate": float(episodes.trajectory_won.mean()),
+            "mean_vp": float(episodes.trajectory_vp.mean()),
             "mean_turns": float(episodes.turns.mean()),
             "capped": int(episodes.capped.sum()),
+            **league_stats,
             **stats,
             "rollout_seconds": episodes.seconds,
             "update_seconds": time.perf_counter() - start,
         }
+
+    def _play_league(self) -> tuple[Episodes, dict]:
+        """This update's league games (league.py), recorded, and their statistics for step()."""
+        config = self.config
+        lineups = league.draw_lineups(config, self.update, self.pool)
+        # The learner samples with the training generator, as against bots; each past network
+        # with a generator of its own, seeded from (seed, update, k): nothing to save.
+        agents = [Agent(self.net, self.device, generator=self.agent_gen)]
+        for k, snapshot in enumerate(lineups.snapshots):
+            weights = (self.net.state_dict() if snapshot is None  # frozen: a copy, not shared
+                       else league.load_snapshot(self.pool_dir, snapshot))
+            generator = torch.Generator(device=self.device).manual_seed(
+                league.past_agent_seed(config.seed, self.update, k))
+            agents.append(Agent(self._past_net(k, weights), self.device, generator=generator))
+        episodes = play_lineup(agents, lineups.lineup, first_seed=self.next_seed,
+                               generator=self.bot_gen, record=True)
+        lineup = lineups.lineup
+        return episodes, {
+            "trajectories": episodes.trajectories,
+            "pool": len(self.pool),
+            "snapshots": list(lineups.snapshots),
+            "greedy_seats": int((lineup == GREEDY).sum()),
+            "past_seats": int((lineup >= 1).sum()),
+            "random_seats": int((lineup == RANDOM).sum()),
+        }
+
+    def _past_net(self, k: int, weights: dict[str, torch.Tensor]) -> PolicyNet:
+        """Network k of the ones kept for past (and frozen) weights, holding `weights` (copied
+        in). They are built once, by make_net() under a fixed torch seed (their initial weights
+        are overwritten anyway; fork_rng keeps the global generator where it was)."""
+        while len(self._past_nets) <= k:
+            with torch.random.fork_rng(devices=[]):
+                torch.manual_seed(0)
+                self._past_nets.append(self.make_net().to(self.device))
+        net = self._past_nets[k]
+        net.load_state_dict(weights)
+        return net
 
     def optimize(self, episodes: Episodes) -> dict[str, float]:
         """Updates the weights from `episodes`, games just played by the current net (self.update
@@ -317,24 +408,52 @@ class Trainer(abc.ABC):
         self.optimizer.step()
         return {**stats, "grad_norm": float(grad_norm)}
 
-    def evaluate(self) -> MatchResult:
-        """play_match against config.opponent with config.eval_games games on its default seeds,
+    def evaluate(self, opponent: str | None = None) -> MatchResult:
+        """play_match against `opponent` (by default config.opponent; for "league", "greedy":
+        beating the greedy bot is the goal) with config.eval_games games on its default seeds,
         sampling from the current net with a generator seeded from (config.seed, self.update),
         so evaluation never disturbs the training generators."""
+        if opponent is None:
+            opponent = "greedy" if self.config.opponent == "league" else self.config.opponent
         # Own generators, seeded by plain arithmetic from (seed, update): evaluation draws
         # nothing from the training generators, so evaluating or not leaves training unchanged
         # (which is what lets a resumed run match an uninterrupted one), and the same net at
         # the same update always evaluates the same way. The offsets keep these seeds away from
         # the training generators' (seed and seed + 1) and from each other's.
-        base = self.config.seed * 1_000_003 + self.update
-        agent = Agent(self.net, self.device,
-                      generator=torch.Generator(device=self.device).manual_seed(
-                          base + _EVAL_AGENT_OFFSET))
-        bot_gen = torch.Generator().manual_seed(base + _EVAL_BOT_OFFSET)
+        agent = self._eval_agent(self.net, _EVAL_AGENT_OFFSET)
+        bot_gen = torch.Generator().manual_seed(self._eval_seed(_EVAL_BOT_OFFSET))
         # The default first_seed: the same evaluation boards every time, so differences between
         # evaluations come from the net, not from easier or harder boards.
-        return play_match(agent, self.config.opponent, games=self.config.eval_games,
-                          generator=bot_gen)
+        return play_match(agent, opponent, games=self.config.eval_games, generator=bot_gen)
+
+    def evaluate_past(self) -> tuple[MatchResult, int] | None:
+        """The current net against three copies of the newest snapshot in the pool that is at
+        least config.eval_past_offset updates old, on evaluate()'s boards and seats (seat i % 4
+        of game i) with evaluate()'s generators' seeds (the snapshot samples with its own):
+        (the result, the snapshot's update), or None if the pool has no snapshot that old."""
+        old = [u for u in self.pool if u <= self.update - self.config.eval_past_offset]
+        if not old:
+            return None
+        snapshot = old[-1]
+        past = self._past_net(0, league.load_snapshot(self.pool_dir, snapshot))
+        agents = [self._eval_agent(self.net, _EVAL_AGENT_OFFSET),
+                  self._eval_agent(past, _EVAL_PAST_OFFSET)]
+        games = self.config.eval_games
+        lineup = np.ones((games, ce.NUM_PLAYERS), dtype=np.int64)  # the snapshot (agent 1) ...
+        lineup[np.arange(games), np.arange(games) % ce.NUM_PLAYERS] = 0  # ... but seat i % 4
+        bot_gen = torch.Generator().manual_seed(self._eval_seed(_EVAL_BOT_OFFSET))
+        episodes = play_lineup(agents, lineup, generator=bot_gen)
+        return MatchResult.of(f"update {snapshot}", episodes), snapshot
+
+    def _eval_seed(self, offset: int) -> int:
+        """An evaluation generator's seed: plain arithmetic on (config.seed, self.update), plus
+        `offset` (one per generator)."""
+        return self.config.seed * 1_000_003 + self.update + offset
+
+    def _eval_agent(self, net: PolicyNet, offset: int) -> Agent:
+        """`net` sampling with a fresh generator seeded with _eval_seed(offset)."""
+        return Agent(net, self.device, generator=torch.Generator(device=self.device).manual_seed(
+            self._eval_seed(offset)))
 
     def save(self) -> None:
         """Writes checkpoint.pt atomically (to a temporary file, then renamed)."""
@@ -350,6 +469,9 @@ class Trainer(abc.ABC):
             "next_seed": self.next_seed,
             "agent_gen": self.agent_gen.get_state(),
             "bot_gen": self.bot_gen.get_state(),
+            # The league's manifest. The snapshots themselves are files that never change, so
+            # the list is all a resumed run needs to draw the same opponents (league.py).
+            "pool": list(self.pool),
         }
         # Write the whole file under another name, then rename it over the checkpoint (atomic):
         # a crash while writing leaves the previous checkpoint intact, never half a file.
@@ -363,18 +485,34 @@ class Trainer(abc.ABC):
     def run(self, log: Callable[[str], None] | None = print) -> None:
         """Trains until config.updates updates are done. Evaluates before the first update (on
         a fresh run), every config.eval_every updates and after the last, adding eval_win_rate,
-        eval_ci_low, eval_ci_high and eval_games to that update's metrics line. Appends every
-        metrics line to metrics.jsonl and saves a checkpoint after each evaluation. `log` gets
-        one human-readable line per update and per evaluation (None: silent)."""
+        eval_ci_low, eval_ci_high and eval_games (evaluate()'s) to that update's metrics line;
+        with opponent "league" also eval_random_win_rate (evaluate("random")),
+        eval_past_win_rate and eval_past_update (evaluate_past(); null while there is no
+        snapshot that old). Appends every metrics line to metrics.jsonl and saves a checkpoint
+        after each evaluation. `log` gets one human-readable line per update and per evaluation
+        (None: silent)."""
         config = self.config
         say = log if log is not None else (lambda line: None)
 
         def evaluate_now() -> dict:
             result = self.evaluate()
-            say(f"eval   update {self.update:>{len(str(config.updates))}}: {result}")
+            at = f"eval   update {self.update:>{len(str(config.updates))}}: "
+            say(at + str(result))
             low, high = result.ci
-            return {"eval_win_rate": result.win_rate, "eval_ci_low": low, "eval_ci_high": high,
-                    "eval_games": result.games}
+            metrics = {"eval_win_rate": result.win_rate, "eval_ci_low": low,
+                       "eval_ci_high": high, "eval_games": result.games}
+            if config.opponent == "league":
+                # Greedy wins come late; these show progress before then. Against the past:
+                # above 25% means the net beats who it was eval_past_offset updates ago.
+                vs_random = self.evaluate("random")
+                say(at + str(vs_random))
+                metrics["eval_random_win_rate"] = vs_random.win_rate
+                past = self.evaluate_past()
+                if past is not None:
+                    say(at + str(past[0]))
+                metrics["eval_past_win_rate"] = math.nan if past is None else past[0].win_rate
+                metrics["eval_past_update"] = None if past is None else past[1]
+            return metrics
 
         if not self.checkpoint_path.exists():  # a fresh run: how good is the untrained net?
             self._append_metrics({"update": self.update, **evaluate_now()})
@@ -425,6 +563,18 @@ class Trainer(abc.ABC):
             raise ValueError(f"{path.parent} holds a {algorithm} run, not {cls.algorithm}; use "
                              "a new run directory")
         return checkpoint
+
+    def _clean_pool(self) -> None:
+        """Deletes the snapshots past self.update that the manifest doesn't list (written by a
+        run that died before its next save: the resumed run writes them again, identical).
+        ValueError if a snapshot the manifest lists is missing."""
+        for update in league.snapshot_updates(self.pool_dir):
+            if update > self.update and update not in self.pool:
+                league.snapshot_path(self.pool_dir, update).unlink()
+        missing = [u for u in self.pool if not league.snapshot_path(self.pool_dir, u).exists()]
+        if missing:
+            raise ValueError(f"the checkpoint in {self.run_dir} lists snapshot(s) {missing}, "
+                             f"missing from {self.pool_dir}")
 
     def _truncate_metrics(self, keep_through: int) -> None:
         """Drops the lines of metrics.jsonl whose update is past keep_through, and any line that

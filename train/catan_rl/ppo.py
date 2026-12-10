@@ -47,7 +47,8 @@ With epochs 1, sgd_minibatches 1, no normalization and a clip too wide to matter
 stage 4's: one step, at ratio 1.
 
 policy_loss and ppo_loss are stage 5's loss; Trainer.optimize is its loop over epochs and
-minibatches. The rest is stage 4's (gae.py) and the shared loop (trainer.Trainer).
+minibatches. The rest is stage 4's (gae.py) and the shared loop (trainer.Trainer), including
+grouping moves by trajectory for the returns and advantages (a league's learner seats).
 """
 
 from dataclasses import dataclass
@@ -192,7 +193,7 @@ class Trainer(gae.Trainer):
         config.minibatch moves (the chunks add up to the whole minibatch's mean), clip the
         gradient's norm to max_grad_norm, take one optimizer step.
 
-        Statistics: reward (mean over games), return (mean G over moves), target and
+        Statistics: reward (mean over trajectories), return (mean G over moves), target and
         advantage_std (the lambda-returns' mean and the advantages' standard deviation, from the
         critic before the update, before normalization), loss, policy_loss, value_loss, entropy
         and log_prob (means over every move of every epoch that ran, each measured in its
@@ -208,8 +209,8 @@ class Trainer(gae.Trainer):
             raise ValueError("the episodes hold no moves: play with record=True")
         game_reward = game_rewards(episodes, config.reward)
         rewards = actor_critic.final_move_rewards(episodes, game_reward)
-        returns = actor_critic.discounted_returns(rewards, episodes.game, episodes.games,
-                                                  config.gamma)
+        returns = actor_critic.discounted_returns(rewards, episodes.trajectory,
+                                                  episodes.trajectories, config.gamma)
         moves = _Moves.of(episodes, self.device)
 
         sums = dict.fromkeys(("loss", "policy_loss", "value_loss", "entropy", "log_prob"), 0.0)
@@ -221,8 +222,9 @@ class Trainer(gae.Trainer):
                 # The critic as it is now: before the update in epoch 0, and after the steps
                 # taken so far in later epochs (it has learned from this batch already).
                 values = gae.value_estimates(self.net, episodes, config.minibatch)
-                advantages = gae.gae_advantages(rewards, values, episodes.game, episodes.games,
-                                                config.gamma, config.gae_lambda)
+                advantages = gae.gae_advantages(rewards, values, episodes.trajectory,
+                                                episodes.trajectories, config.gamma,
+                                                config.gae_lambda)
                 targets = advantages + values
                 targets_t = torch.as_tensor(targets, device=self.device)
                 if epoch == 0:

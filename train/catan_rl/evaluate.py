@@ -1,5 +1,7 @@
 """Measuring an agent: matches against random, greedy or itself (the random bot and the game loop
-are rollout.py's; random_actions is re-exported here)."""
+are rollout.py's; random_actions is re-exported here). The league's evaluation against a past
+version of the net plays a lineup (trainer.Trainer.evaluate_past) and reports a MatchResult too.
+"""
 
 import math
 from dataclasses import dataclass
@@ -7,7 +9,7 @@ from dataclasses import dataclass
 import torch
 
 from catan_rl.policy import Agent
-from catan_rl.rollout import play, random_actions  # noqa: F401  (random_actions: re-exported)
+from catan_rl.rollout import Episodes, play, random_actions  # noqa: F401  (re-exported)
 
 
 def wilson(wins: int, games: int, z: float = 1.96) -> tuple[float, float]:
@@ -34,6 +36,15 @@ class MatchResult:
     mean_turns: float     # over counted games
     agent_decisions: int  # moves the agent chose in counted games (in "self": every seat's)
     seconds: float        # wall time of the whole match
+
+    @classmethod
+    def of(cls, opponent: str, episodes: Episodes) -> "MatchResult":
+        """The result of the games in `episodes` (scored for each game's first learner seat,
+        Episodes.seat), against `opponent` (a name, for printing)."""
+        return cls(opponent=opponent, games=episodes.games, wins=int(episodes.won.sum()),
+                   capped=int(episodes.capped.sum()),
+                   mean_turns=int(episodes.turns.sum()) / episodes.games,
+                   agent_decisions=episodes.decisions, seconds=episodes.seconds)
 
     @property
     def win_rate(self) -> float:
@@ -69,7 +80,4 @@ def play_match(agent: Agent, opponent: str = "random", games: int = 400, first_s
     generator seeds give the same result. ValueError for an unknown opponent or games < 1."""
     # The game loop lives in rollout.play (training records with it; here nothing is kept).
     episodes = play(agent, opponent, games, first_seed, standard_board, generator, record=False)
-    return MatchResult(opponent=opponent, games=episodes.games, wins=int(episodes.won.sum()),
-                       capped=int(episodes.capped.sum()),
-                       mean_turns=int(episodes.turns.sum()) / episodes.games,
-                       agent_decisions=episodes.decisions, seconds=episodes.seconds)
+    return MatchResult.of(opponent, episodes)

@@ -24,7 +24,8 @@ loss: the net still has the weights that gave those values, so the loss's advant
 target - value, is exactly A.
 
 td_errors and gae_advantages are stage 4's two steps; the rest is stage 3's (actor_critic.py)
-and the shared loop (trainer.Trainer).
+and the shared loop (trainer.Trainer). As in stage 3, in a league (league.py) "m's game" is
+m's trajectory: the next move n is the same seat's next move.
 """
 
 from dataclasses import dataclass
@@ -71,7 +72,9 @@ def td_errors(rewards: np.ndarray, values: np.ndarray, game: np.ndarray, games: 
     rewards (M,) float: the reward the agent got right after move m. values (M,) float: the
     critic's value at move m. game (M,) int64: the game, 0 .. games - 1, that move m was made
     in. Moves are in the order they were played, the games' moves interleaved (as in Episodes).
-    M = 0 gives an empty array. Does not modify its inputs."""
+    M = 0 gives an empty array. Does not modify its inputs. (The trainers pass Episodes'
+    trajectories as the games: with several learner seats in one game, each seat's moves are a
+    "game" here.)"""
     deltas = np.zeros(len(rewards), dtype=np.float32)
     # Walk backwards, as in discounted_returns: when we reach move m, its game's next move has
     # been seen already, and next_value[g] holds that move's value (0 until then: after a game's
@@ -109,7 +112,7 @@ class Trainer(actor_critic.Trainer):
     config: Config
 
     def learn(self, episodes: Episodes) -> dict[str, float]:
-        """Statistics: reward (mean over games), return (mean G over moves: what happened),
+        """Statistics: reward (mean over trajectories), return (mean G over moves: what happened),
         target (mean lambda-return: what the critic is trained toward), advantage_std, and
         accumulate_gradients' (its value loss is against the targets), with the explained
         variance measured against G."""
@@ -119,7 +122,8 @@ class Trainer(actor_critic.Trainer):
         # The critic as it is before this update. Its values go into the advantages, which then
         # stay fixed while the gradient is computed, as stage 3's did.
         values = value_estimates(self.net, episodes, config.minibatch)
-        advantages = gae_advantages(rewards, values, episodes.game, episodes.games,
+        # Grouped by trajectory: a move's next move is its own seat's next move.
+        advantages = gae_advantages(rewards, values, episodes.trajectory, episodes.trajectories,
                                     config.gamma, config.gae_lambda)
         # The lambda-return. With these targets stage 3's loss scores each move by
         # target - value = advantage: accumulate_gradients runs the same weights on the same
@@ -127,8 +131,8 @@ class Trainer(actor_critic.Trainer):
         targets = advantages + values
         stats = actor_critic.accumulate_gradients(self.net, episodes, targets, config.minibatch,
                                                   config.value_coef, config.entropy_coef)
-        returns = actor_critic.discounted_returns(rewards, episodes.game, episodes.games,
-                                                  config.gamma)
+        returns = actor_critic.discounted_returns(rewards, episodes.trajectory,
+                                                  episodes.trajectories, config.gamma)
         return {
             "reward": float(game_reward.mean()),
             "return": float(returns.mean()),

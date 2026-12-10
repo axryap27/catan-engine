@@ -59,17 +59,18 @@ envs = ce.VecGames(256)      # batched games for training: observe() / step(type
 
 The API is documented in `bind/python/catan_engine.pyi`.
 
-The trainer (`train/catan_rl/`, PyTorch): the policy network, its masked move distribution, win-rate matches, and one training loop with resumable checkpoints that runs each algorithm: REINFORCE, actor-critic, actor-critic with GAE, and PPO. `train/sweep.py` runs many training runs in parallel from a JSON spec and summarizes them.
+The trainer (`train/catan_rl/`, PyTorch): the policy network, its masked move distribution, win-rate matches, and one training loop with resumable checkpoints that runs each algorithm: REINFORCE, actor-critic, actor-critic with GAE, and PPO, against bots or in a self-play league (past snapshots of the network mixed with bots). `train/sweep.py` runs many training runs in parallel from a JSON spec and summarizes them.
 
 ```bash
 .venv/bin/pip install -r train/requirements.txt
 .venv/bin/python -m pytest train/tests -q
 .venv/bin/python train/train.py reinforce --run runs/reinforce --updates 100   # REINFORCE vs random bots
 .venv/bin/python train/train.py ppo --run runs/ppo --threads 1                 # PPO vs random bots
+.venv/bin/python train/train.py ppo --run runs/league --opponent league --threads 1  # self-play league
 .venv/bin/python train/sweep.py run SPEC.json                                  # 6 runs at a time, 1 thread each
 ```
 
-**RL progress.** Against 3 random bots, the untrained network wins 26.5% of games (chance is 25%), and REINFORCE takes it to 80% in 100 updates, in under 4 minutes on an M-series Mac. The actor-critic (a learned estimate of each position's chance of winning) matches REINFORCE, GAE (scoring each move by how that estimate changed right after it) reaches 86.5%, and PPO, which reuses each batch of games for several clipped gradient steps, reaches 96.5% in 100 updates. Against 3 greedy bots, rewarded by victory points, PPO wins its first games (up to 3% of 200); beating the greedy bot is the job of self-play, next.
+**RL progress.** Against 3 random bots, the untrained network wins 26.5% of games (chance is 25%), and REINFORCE takes it to 80% in 100 updates, in under 4 minutes on an M-series Mac. The actor-critic (a learned estimate of each position's chance of winning) matches REINFORCE, GAE (scoring each move by how that estimate changed right after it) reaches 86.5%, and PPO, which reuses each batch of games for several clipped gradient steps, reaches 96.5% in 100 updates. Against 3 greedy bots, rewarded by victory points, PPO wins its first games (up to 3% of 200), but rewarded only for winning it learns nothing: it never wins. In a self-play league, where each opponent seat is a greedy bot or a past snapshot of the network, PPO learns from wins alone: in 300 updates it reaches 80-91% against random bots and up to 3.5% against greedy bots. Beating the greedy bot is still ahead.
 
 CI runs the tests with GCC and Clang on Linux and macOS, under ASan/UBSan, plus a 10,000-game fuzz that cross-checks every legal move against an independent reference implementation.
 
@@ -89,7 +90,7 @@ search    look-ahead search (evaluation only)
 
 ## What's left
 
-The game engine, hidden-card tracking, baselines, the network's input encoding, the Python bindings, and the policy network are done. REINFORCE, actor-critic, GAE and PPO train against random and greedy bots. TODO: self-play to beat the greedy bot, then the C++ self-play and inference pipeline.
+The game engine, hidden-card tracking, baselines, the network's input encoding, the Python bindings, and the policy network are done. REINFORCE, actor-critic, GAE and PPO train against random and greedy bots, or by self-play in a league. TODO: beat the greedy bot, then the C++ self-play and inference pipeline.
 
 ## Docs
 

@@ -1,10 +1,18 @@
-"""Train the policy against bots.
+"""Train the policy against bots, or against a league of bots and its own past versions.
 
     .venv/bin/python train/train.py reinforce --run runs/reinforce               # stage 2
     .venv/bin/python train/train.py actor-critic --run runs/ac                   # stage 3
     .venv/bin/python train/train.py actor-critic --run runs/ac --updates 400     # resume, go on
     .venv/bin/python train/train.py gae --run runs/gae                           # stage 4
     .venv/bin/python train/train.py ppo --run runs/ppo                           # stage 5
+    .venv/bin/python train/train.py ppo --run runs/league --opponent league      # stage 6
+
+--opponent league (any algorithm; catan_rl/league.py) trains by self-play: the net plays
+--learner-seats seats of each game, every other seat is the greedy bot, a past snapshot of the
+net or the random bot (--league-greedy, --league-past, --league-random), and every
+--snapshot-every updates the weights join the pool (run_dir/pool/). It is evaluated against the
+greedy bot, and also against random bots and its own snapshot from --eval-past-offset updates
+earlier.
 
 Rerunning with the same --run resumes from its checkpoint, with the run's own settings: flags
 you leave out keep them, and a flag that changes one (other than --updates) is an error. Every
@@ -40,11 +48,20 @@ HELP = {
     "minibatch": "moves per forward/backward chunk (memory, not learning)",
     "hidden": "network width",
     "layers": "network depth",
-    "opponent": "the three bots the agent trains and is evaluated against",
+    "opponent": "who the agent trains and is evaluated against: three random or greedy bots, "
+                "or a league (self-play; evaluated against greedy bots)",
     "eval_every": "updates between evaluations",
     "eval_games": "games per evaluation",
     "seed": "network init and every random generator",
     "train_first_seed": "training games use board seeds from here up",
+    "learner_seats": "league: seats per game played by the current net, every one learned from",
+    "league_greedy": "league: weight of the greedy bot in each other seat",
+    "league_past": "league: weight of a past snapshot of the net in each other seat",
+    "league_random": "league: weight of the random bot in each other seat",
+    "snapshot_every": "league: updates between snapshots of the net joining the pool",
+    "pool_window": "league: past seats play snapshots from the newest this many",
+    "max_past": "league: at most this many distinct snapshots play in one batch",
+    "eval_past_offset": "league: also evaluate against the snapshot this many updates old",
     "baseline": "subtract the batch's mean reward from every move's reward, or nothing",
     "gamma": "discount per agent move (1: every move's return is its game's reward)",
     "value_coef": "weight of the critic's loss",

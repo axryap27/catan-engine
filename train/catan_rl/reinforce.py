@@ -10,6 +10,10 @@ R is 1 for a win and 0 otherwise (reward="win"), or the agent's final VP / 10, c
 this loss is the policy gradient (train/learn/LEARN.md section 4): the dice and the bots'
 moves don't depend on the network, so they drop out.
 
+In a league (stage 6, league.py) the agent may play several seats of one game. Each seat is a
+trajectory of its own (rollout.Episodes), and "game of m" above is then m's trajectory: every
+move is rewarded by its own seat's result.
+
 One gradient step per batch of fresh games: the moves were sampled from the current policy,
 and after one step they no longer are. (Reusing a batch safely is what PPO adds, stage 5.)
 """
@@ -37,7 +41,8 @@ class Config(trainer.Config):
 
 
 def move_advantages(episodes: Episodes, rewards: np.ndarray, baseline: str) -> np.ndarray:
-    """(M,) float32: each move's game reward minus the baseline (rewards.mean() for "mean", 0 for
+    """(M,) float32: each move's trajectory reward (rewards (T,), as game_rewards gives; with
+    one learner seat per game, its game's) minus the baseline (rewards.mean() for "mean", 0 for
     "none"). ValueError for an unknown baseline."""
     if baseline == "mean":
         # Subtracting the same number from every move's reward leaves the expected gradient
@@ -50,7 +55,7 @@ def move_advantages(episodes: Episodes, rewards: np.ndarray, baseline: str) -> n
     else:
         raise ValueError(f"unknown baseline {baseline!r}: use one of {BASELINES}")
     # Every move inherits its whole game's reward: REINFORCE does not try to say which move won.
-    return (rewards[episodes.game] - base).astype(np.float32)
+    return (rewards[episodes.trajectory] - base).astype(np.float32)
 
 
 def accumulate_gradients(net: PolicyNet, episodes: Episodes, advantages: np.ndarray,
@@ -104,7 +109,8 @@ class Trainer(trainer.Trainer):
         return PolicyNet(self.config.hidden, self.config.layers)
 
     def learn(self, episodes: Episodes) -> dict[str, float]:
-        """Statistics: reward (mean over games), loss, log_prob and entropy (means over moves)."""
+        """Statistics: reward (mean over trajectories: games, with one learner seat), loss,
+        log_prob and entropy (means over moves)."""
         rewards = game_rewards(episodes, self.config.reward)
         advantages = move_advantages(episodes, rewards, self.config.baseline)
         stats = accumulate_gradients(self.net, episodes, advantages, self.config.minibatch,

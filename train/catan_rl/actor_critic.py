@@ -19,7 +19,9 @@ is left in it (explained_variance measures how much).
     entropy = mean over moves of the move distribution's entropy
 
 ActorCriticNet, discounted_returns and actor_critic_loss are stage 3's three steps; the rest
-is stage 2's loop (trainer.Trainer).
+is stage 2's loop (trainer.Trainer). In a league (stage 6, league.py), where the agent may play
+several seats of a game, a "game" here is one trajectory (rollout.Episodes): one seat's moves,
+with its own reward and its own returns.
 """
 
 from dataclasses import dataclass
@@ -77,12 +79,14 @@ class ActorCriticNet(PolicyNet):
 
 
 def final_move_rewards(episodes: Episodes, rewards: np.ndarray) -> np.ndarray:
-    """(M,) float32 reward after each recorded move: game g's reward rewards[g] after the
-    agent's last move in game g, 0 after every other move."""
+    """(M,) float32 reward after each recorded move: trajectory t's reward rewards[t] after its
+    last move, 0 after every other move. (With one learner seat per game, trajectory g is game
+    g: game g's reward after the agent's last move in game g.)"""
     out = np.zeros(episodes.moves, dtype=np.float32)
-    # The moves are in the order they were played, so a game's last move is its largest index.
-    last = np.full(episodes.games, -1, dtype=np.int64)
-    np.maximum.at(last, episodes.game, np.arange(episodes.moves))
+    # The moves are in the order they were played, so a trajectory's last move is its largest
+    # index.
+    last = np.full(episodes.trajectories, -1, dtype=np.int64)
+    np.maximum.at(last, episodes.trajectory, np.arange(episodes.moves))
     played = last >= 0
     out[last[played]] = rewards[played]
     return out
@@ -100,7 +104,8 @@ def discounted_returns(rewards: np.ndarray, game: np.ndarray, games: int,
     rewards (M,) float: the reward the agent got right after move m. game (M,) int64: the game,
     0 .. games - 1, that move m was made in. Moves are in the order they were played, the games'
     moves interleaved (as in Episodes). M = 0 gives an empty array. Does not modify its
-    inputs."""
+    inputs. (The trainers pass Episodes' trajectories as the games: with several learner seats
+    in one game, each seat's moves are a "game" here.)"""
     returns = np.zeros(len(rewards), dtype=np.float32)
     # Walk backwards through the moves: when we reach move m, its game's next move has been
     # seen already, and later[g] holds that move's return. One running return per game,
@@ -200,11 +205,12 @@ class Trainer(trainer.Trainer):
         return ActorCriticNet(self.config.hidden, self.config.layers)
 
     def learn(self, episodes: Episodes) -> dict[str, float]:
-        """Statistics: reward (mean over games), return (mean G over moves), and
-        accumulate_gradients'."""
+        """Statistics: reward (mean over trajectories: games, with one learner seat), return
+        (mean G over moves), and accumulate_gradients'."""
         rewards = game_rewards(episodes, self.config.reward)
-        returns = discounted_returns(final_move_rewards(episodes, rewards), episodes.game,
-                                     episodes.games, self.config.gamma)
+        # Grouped by trajectory: each learner seat's moves have returns of their own.
+        returns = discounted_returns(final_move_rewards(episodes, rewards), episodes.trajectory,
+                                     episodes.trajectories, self.config.gamma)
         stats = accumulate_gradients(self.net, episodes, returns, self.config.minibatch,
                                      self.config.value_coef, self.config.entropy_coef)
         return {"reward": float(rewards.mean()), "return": float(returns.mean()), **stats}

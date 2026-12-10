@@ -36,11 +36,12 @@ def gen(seed: int) -> torch.Generator:
 # ---- Config.check --------------------------------------------------------------------------------
 
 POSITIVE_INTS = ("updates", "games_per_update", "minibatch", "hidden", "layers", "eval_every",
-                 "eval_games")
+                 "eval_games", "snapshot_every", "pool_window", "eval_past_offset")
 SEEDS = {"seed": 2**32 - 1, "train_first_seed": 2**62}  # the largest each may be
 POSITIVE_NUMBERS = ("lr", "max_grad_norm")
-NONNEGATIVE_NUMBERS = ("entropy_coef",)
+NONNEGATIVE_NUMBERS = ("entropy_coef", "league_greedy", "league_past", "league_random")
 CHOICES = {"reward": base.REWARDS, "opponent": base.OPPONENTS}
+BOUNDED_INTS = ("learner_seats", "max_past")  # checked in test_league.py
 
 NOT_INTS = [1.0, 2.5, True, False, "3", None, math.nan, math.inf]
 NOT_NUMBERS = [math.nan, math.inf, -math.inf, True, False, "0.1", None, [0.1]]
@@ -64,7 +65,8 @@ GOOD = (
 
 def test_every_base_field_is_covered():
     """The lists above name every field of the base Config (a new field needs its checks)."""
-    covered = {*POSITIVE_INTS, *SEEDS, *POSITIVE_NUMBERS, *NONNEGATIVE_NUMBERS, *CHOICES}
+    covered = {*POSITIVE_INTS, *SEEDS, *POSITIVE_NUMBERS, *NONNEGATIVE_NUMBERS, *CHOICES,
+               *BOUNDED_INTS}
     assert covered == {f.name for f in dataclasses.fields(Config)}
 
 
