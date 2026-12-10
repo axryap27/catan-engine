@@ -1,0 +1,8 @@
+{"name": "online-clone-ppo", "algorithm": "ppo",
+ "base": {"opponent": "greedy", "reward": "win", "arch": "tiles", "rollout": "cpp",
+          "init_from": "runs/clones/tiles_online.pt", "eval_every": 25, "eval_games": 400,
+          "lr": 0.0003},
+ "runs": [{"games_per_update": 128, "updates": 600},
+          {"games_per_update": 128, "updates": 600, "entropy_coef": 0.01},
+          {"games_per_update": 512, "updates": 300}],
+ "seeds": [0, 1]}
