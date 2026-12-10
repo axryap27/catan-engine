@@ -337,3 +337,166 @@ def test_cli_errors_are_clean(tmp_path):
     r = run_cli(CLI, "eval", "--weights", "missing.pt", cwd=tmp_path)
     assert r.returncode == 2 and "Traceback" not in r.stderr
     assert run_cli(CLI, cwd=tmp_path).returncode == 2
+
+
+# ---- online fitting ---------------------------------------------------------------------------
+
+def tiny_online(**kw):
+    args = dict(arch="mlp", hidden=16, layers=1, steps=6, batch=64, eval_every=3,
+                games_per_cycle=2, steps_per_cycle=2, buffer_rows=3000, heldout_games=3,
+                slots=3, log=None)
+    args.update(kw)
+    return imitation.fit_online(**args)
+
+
+def test_seed_ranges_are_disjoint_and_documented():
+    assert 1_000_000 + 64 * 100_000 < imitation.DATA_FIRST_SEED < imitation.ONLINE_FIRST_SEED
+    assert imitation.ONLINE_FIRST_SEED < imitation.HELDOUT_FIRST_SEED
+    for name in ("DATA_FIRST_SEED", "ONLINE_FIRST_SEED", "HELDOUT_FIRST_SEED"):
+        assert name in imitation.__doc__
+
+
+def test_game_stream_batches_are_legal_and_consistent():
+    stream = imitation.GameStream(imitation.ONLINE_FIRST_SEED, slots=3)
+    a, b = stream.next(2), stream.next(3)
+    assert len(a["game_seed"]) == 2 and len(b["game_seed"]) == 3
+    assert not set(a["game_seed"].tolist()) & set(b["game_seed"].tolist())
+    for d in (a, b):
+        assert d["game_seed"].min() >= imitation.ONLINE_FIRST_SEED
+        assert d["mask"][np.arange(len(d["types"])), d["types"]].all()
+        assert np.array_equal(d["phases"], actions.phase_of_np(d["obs"]))
+        assert (np.bincount(d["game"]) > 0).all() and (d["won"].sum(1) <= 1).all()
+    game = ce.Game(int(b["game_seed"][0]))  # replaying the greedy moves reproduces the game
+    for r in np.flatnonzero(b["game"] == 0):
+        assert game.greedy_action() == (b["types"][r], b["args"][r])
+        game.step(int(b["types"][r]), int(b["args"][r]))
+    assert game.done and game.vp == b["vp"][0].tolist()
+
+
+def test_game_stream_equals_collect():
+    a = imitation.collect(4, first_seed=imitation.ONLINE_FIRST_SEED, slots=3)
+    b = imitation.GameStream(imitation.ONLINE_FIRST_SEED, slots=3).next(4)
+    assert all(np.array_equal(a[k], b[k]) for k in a)
+
+
+def test_game_stream_dagger_share_of_seats():
+    net = actor_critic.make_net("mlp", 16, 1)
+    agent = imitation.Agent(net, generator=torch.Generator().manual_seed(0))
+    stream = imitation.GameStream(imitation.ONLINE_FIRST_SEED, slots=2, agent=agent, dagger=0.5)
+    d = stream.next(2)
+    assert d["mask"][np.arange(len(d["types"])), d["types"]].all()  # still legal greedy labels
+    none = imitation.GameStream(imitation.ONLINE_FIRST_SEED, slots=2, agent=agent, dagger=0.0)
+    ref = imitation.collect(2, first_seed=imitation.ONLINE_FIRST_SEED, slots=2)
+    assert np.array_equal(none.next(2)["types"], ref["types"])  # dagger 0: all greedy
+    assert len(d["types"]) != len(ref["types"]) or not np.array_equal(d["types"], ref["types"])
+
+
+def test_replay_buffer_keeps_the_newest_rows():
+    buf = imitation.ReplayBuffer(5)
+    for start in (0, 3, 6):
+        n = 3
+        data = {"obs": np.full((n, ce.OBS_SIZE), start, np.uint8),
+                "mask": np.zeros((n, ce.MASK_SIZE), np.uint8),
+                "types": np.arange(start, start + n, dtype=np.uint8),
+                "args": np.zeros(n, np.uint8), "phases": np.zeros(n, np.uint8)}
+        buf.add(data, np.arange(start, start + n, dtype=np.float32))
+    assert buf.size == 5
+    assert sorted(buf.store["types"].tolist()) == [4, 5, 6, 7, 8]
+    s = buf.sample(np.random.default_rng(0), 50)
+    assert set(s["types"].tolist()) <= {4, 5, 6, 7, 8} and len(s["obs"]) == 50
+    buf.add({k: np.zeros((9,) + v.shape[1:], v.dtype) for k, v in buf.store.items()
+             if k != "returns"}, np.zeros(9, np.float32))  # bigger than the capacity
+    assert buf.size == 5
+
+
+def test_online_heldout_set_is_fixed_and_disjoint_from_training(monkeypatch):
+    held_seen, train_seen = [], []
+    real = imitation._split
+
+    def spy(d, rows, returns):
+        held_seen.append(d["game_seed"].copy())
+        return real(d, rows, returns)
+    monkeypatch.setattr(imitation, "_split", spy)
+    real_next = imitation.GameStream.next
+
+    def spy_next(self, games, progress=None):
+        d = real_next(self, games, progress)
+        train_seen.extend(s for s in d["game_seed"].tolist() if s < imitation.HELDOUT_FIRST_SEED)
+        return d
+    monkeypatch.setattr(imitation.GameStream, "next", spy_next)
+    a = tiny_online(seed=0)
+    b = tiny_online(seed=1)
+    assert np.array_equal(held_seen[0], held_seen[1])  # independent of the run's seed
+    assert held_seen[0].min() >= imitation.HELDOUT_FIRST_SEED and len(held_seen[0]) == 3
+    assert train_seen and max(train_seen) < imitation.HELDOUT_FIRST_SEED
+    assert not set(train_seen) & set(held_seen[0].tolist())
+    assert a.history[0]["heldout_policy_loss"] != b.history[0]["heldout_policy_loss"]
+
+
+def test_online_rejects_a_training_board_in_the_heldout_set():
+    with pytest.raises(RuntimeError, match="held-out"):
+        tiny_online(first_seed=imitation.HELDOUT_FIRST_SEED)
+
+
+def test_online_loss_decreases_and_scores_are_reported():
+    result = tiny_online(steps=60, eval_every=20, batch=128, lr=3e-3, patience=100)
+    h = result.history
+    assert [r["step"] for r in h] == [20, 40, 60]
+    assert h[-1]["train_policy_loss"] < h[0]["train_policy_loss"]
+    assert h[-1]["heldout_policy_loss"] < h[0]["heldout_policy_loss"]
+    assert "heldout_match_edge" in h[-1] and "heldout_explained_variance" in h[-1]
+    assert result.best_epoch == h[int(np.argmin([r["heldout_policy_loss"] for r in h]))]["step"]
+    assert result.header["online"] and result.header["best_step"] == result.best_epoch
+    assert "step" in imitation.format_step(h[-1])
+
+
+def test_online_is_deterministic_on_cpu():
+    a, b = tiny_online(), tiny_online()
+    for k, v in a.net.state_dict().items():
+        assert torch.equal(v, b.net.state_dict()[k])
+    assert [r["heldout_policy_loss"] for r in a.history] == \
+           [r["heldout_policy_loss"] for r in b.history]
+
+
+def test_online_stops_early_and_calls_on_best():
+    saved = []
+    result = tiny_online(steps=200, eval_every=2, lr=0.05, patience=1,
+                         on_best=lambda net, header: saved.append(header["best_step"]))
+    assert len(result.history) < 100 and saved and saved[-1] == result.best_epoch
+    assert next(result.net.parameters()).device.type == "cpu"
+
+
+def test_online_dagger_runs_and_trains_a_tiles_net():
+    result = tiny_online(arch="tiles", dagger=0.5, dagger_start=2, agent_sync=1, steps=6)
+    assert result.header["dagger"] == 0.5 and len(result.history) == 2
+
+
+def test_online_device_option_cpu_and_bad_arguments():
+    assert tiny_online(device="cpu", steps=2, eval_every=2).history
+    with pytest.raises(ValueError):
+        tiny_online(steps=0)
+    with pytest.raises(ValueError):
+        tiny_online(dagger=1.5)
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="no mps")
+def test_online_trains_on_mps():
+    result = tiny_online(device="mps", steps=6)
+    assert next(result.net.parameters()).device.type == "cpu"
+    assert result.history[-1]["heldout_policy_loss"] < 10
+
+
+def test_cli_fit_online(tmp_path):
+    out = tmp_path / "o.pt"
+    r = subprocess.run(
+        [sys.executable, str(CLI), "fit", "--online", "--arch", "mlp", "--hidden", "16",
+         "--layers", "1", "--steps", "4", "--eval-every", "2", "--batch", "64",
+         "--buffer-rows", "2000", "--heldout-games", "2", "--games-per-cycle", "2",
+         "--out", str(out)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert "step" in r.stdout and out.exists()
+    header = imitation.read_weights(out)["header"]
+    assert header["online"] and header["arch"] == "mlp"
+    bad = subprocess.run([sys.executable, str(CLI), "fit", "--out", str(out)],
+                         capture_output=True, text=True)
+    assert bad.returncode == 2 and "--data" in bad.stderr

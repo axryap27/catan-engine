@@ -8,7 +8,14 @@
 
 collect plays games with four greedy bots and records every decision; fit trains a network
 (arch, hidden and layers as train.py's flags) to predict the greedy move and the game's return,
-holding out whole boards, and saves the best epoch's weights; eval plays the cloned policy (both
+holding out whole boards, and saves the best epoch's weights. fit --online needs no dataset: it
+plays fresh greedy games while it trains (replay buffer, fixed held-out boards, optional DAgger
+seats, --device mps for the network) and keeps the best held-out weights:
+
+    .venv/bin/python train/imitate.py fit --online --arch tiles --device mps --steps 40000 \\
+        --batch 2048 --out clone.pt
+
+eval plays the cloned policy (both
 sampling and deterministic) against three greedy and three random bots.
 """
 
@@ -45,24 +52,52 @@ def build_parser() -> argparse.ArgumentParser:
     common(c)
 
     f = sub.add_parser("fit", help="train a network on a dataset")
-    f.add_argument("--data", required=True, nargs="+",
-                   help="dataset file(s) from collect (several are merged)")
+    f.add_argument("--data", nargs="+", default=None,
+                   help="dataset file(s) from collect (several are merged); not with --online")
     f.add_argument("--out", required=True, help="weights file to write")
     f.add_argument("--arch", default="mlp", choices=trainer.ARCHS, help="(%(default)s)")
     f.add_argument("--hidden", type=int, default=256, help="network width (%(default)s)")
     f.add_argument("--layers", type=int, default=2, help="network depth (%(default)s)")
     f.add_argument("--epochs", type=int, default=20, help="most epochs (%(default)s)")
-    f.add_argument("--batch", type=int, default=512, help="rows per step (%(default)s)")
+    f.add_argument("--batch", type=int, default=None, help="rows per step (512; 2048 --online)")
     f.add_argument("--lr", type=float, default=1e-3, help="Adam learning rate (%(default)s)")
     f.add_argument("--value-coef", type=float, default=0.5, help="critic loss weight (%(default)s)")
     f.add_argument("--gamma", type=float, default=0.99, help="return discount (%(default)s)")
     f.add_argument("--holdout", type=float, default=0.1,
                    help="share of boards held out (%(default)s)")
-    f.add_argument("--patience", type=int, default=2,
-                   help="stop after this many epochs without a better held-out loss (%(default)s)")
+    f.add_argument("--patience", type=int, default=None,
+                   help="stop after this many epochs (--online: evaluations) without a better "
+                        "held-out loss (2; 10 --online)")
     f.add_argument("--steps-per-epoch", type=int, default=0,
                    help="cap an epoch's steps (0: one pass over the training rows)")
     f.add_argument("--seed", type=int, default=0, help="init, split and shuffling (%(default)s)")
+    f.add_argument("--online", action="store_true",
+                   help="generate fresh greedy games while training instead of reading --data "
+                        "(the options below apply; --batch defaults to 2048, --patience to 10 "
+                        "evaluations)")
+    f.add_argument("--device", default="cpu", help="where the network trains: cpu, mps, cuda "
+                   "(--online; %(default)s)")
+    f.add_argument("--steps", type=int, default=20000, help="--online: optimizer steps "
+                   "(%(default)s)")
+    f.add_argument("--eval-every", type=int, default=500,
+                   help="--online: steps between held-out evaluations (%(default)s)")
+    f.add_argument("--lr-final", type=float, default=0.05,
+                   help="--online: cosine-decay the lr to this share of --lr (%(default)s)")
+    f.add_argument("--value-lr-mult", type=float, default=1.0,
+                   help="--online: the critic head's lr multiplier (%(default)s)")
+    f.add_argument("--games-per-cycle", type=int, default=16,
+                   help="--online: new games per cycle (%(default)s)")
+    f.add_argument("--steps-per-cycle", type=int, default=2,
+                   help="--online: optimizer steps per cycle (%(default)s)")
+    f.add_argument("--buffer-rows", type=int, default=100_000,
+                   help="--online: replay buffer size in decisions (%(default)s)")
+    f.add_argument("--dagger", type=float, default=0.0,
+                   help="--online: share of seats played by the current clone, still labeled by "
+                        "greedy (%(default)s)")
+    f.add_argument("--dagger-start", type=int, default=2000,
+                   help="--online: step the clone starts playing (%(default)s)")
+    f.add_argument("--heldout-games", type=int, default=300,
+                   help="--online: fixed held-out boards (%(default)s)")
     common(f)
 
     e = sub.add_parser("eval", help="play a cloned policy against greedy and random bots")
@@ -112,13 +147,30 @@ def main(argv: list[str] | None = None) -> int:
             imitation.save_dataset(args.out, data)
             print(f"wrote {args.out}: {len(data['types']):,d} decisions in {args.games} games")
         elif args.command == "fit":
-            data = imitation.load_dataset(*args.data)
-            result = imitation.fit(
-                data, args.arch, args.hidden, args.layers, args.epochs, args.batch, args.lr,
-                args.value_coef, args.gamma, args.holdout, args.patience, args.steps_per_epoch,
-                args.seed, log=lambda s: print(s, flush=True))
+            log = lambda s: print(s, flush=True)  # noqa: E731
+            if args.online:
+                if args.data:
+                    raise ValueError("--online generates its own games: drop --data")
+                result = imitation.fit_online(
+                    args.arch, args.hidden, args.layers, args.steps, args.batch or 2048,
+                    args.lr, args.lr_final, args.value_coef, args.value_lr_mult, args.gamma,
+                    args.eval_every, args.patience or 10, args.games_per_cycle,
+                    args.steps_per_cycle, args.buffer_rows, args.dagger, args.dagger_start,
+                    heldout_games=args.heldout_games, device=args.device, seed=args.seed,
+                    log=log, on_best=lambda net, header: imitation.save_weights(
+                        args.out, net, header))
+                what = "step"
+            else:
+                if not args.data:
+                    raise ValueError("fit needs --data (or --online)")
+                data = imitation.load_dataset(*args.data)
+                result = imitation.fit(
+                    data, args.arch, args.hidden, args.layers, args.epochs, args.batch or 512,
+                    args.lr, args.value_coef, args.gamma, args.holdout, args.patience or 2,
+                    args.steps_per_epoch, args.seed, log=log)
+                what = "epoch"
             imitation.save_weights(args.out, result.net, result.header)
-            print(f"wrote {args.out} (epoch {result.best_epoch})")
+            print(f"wrote {args.out} ({what} {result.best_epoch})")
         else:
             for r in evaluate(args.weights, args.games, args.seed):
                 mode = "deterministic" if r["deterministic"] else "sampling"
