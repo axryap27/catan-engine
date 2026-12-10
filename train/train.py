@@ -83,6 +83,8 @@ HELP = {
     "pool_window": "league: past seats play snapshots from the newest this many",
     "max_past": "league: at most this many distinct snapshots play in one batch",
     "eval_past_offset": "league: also evaluate against the snapshot this many updates old",
+    "init_from": "start a fresh run from this weights file (imitate.py fit: a clone of the "
+                 "greedy bot); its arch, hidden and layers must match; ignored on resume",
     "baseline": "subtract the batch's mean reward from every move's reward, or nothing",
     "gamma": "discount per agent move (1: every move's return is its game's reward)",
     "value_coef": "weight of the critic's loss",

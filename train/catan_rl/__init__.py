@@ -18,4 +18,5 @@ against bots or by self-play in a league).
     gae           stage 4: actor-critic with generalized advantage estimation
     ppo           stage 5: PPO, several clipped steps per batch of games
     league        stage 6: self-play, against a pool of past snapshots mixed with bots
+    imitation     stage 7: behavior cloning of the greedy bot (a warm start: --init-from)
 """

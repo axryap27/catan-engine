@@ -43,6 +43,7 @@ NONNEGATIVE_NUMBERS = ("entropy_coef", "league_greedy", "league_past", "league_r
 CHOICES = {"reward": base.REWARDS, "opponent": base.OPPONENTS, "arch": base.ARCHS,
            "rollout": base.ROLLOUTS}
 BOUNDED_INTS = ("learner_seats", "max_past")  # checked in test_league.py
+PATHS = ("init_from",)  # strings; test_imitation.py checks the file's contents
 
 NOT_INTS = [1.0, 2.5, True, False, "3", None, math.nan, math.inf]
 NOT_NUMBERS = [math.nan, math.inf, -math.inf, True, False, "0.1", None, [0.1]]
@@ -56,6 +57,7 @@ BAD = (
     + [("opponent", v) for v in ["self", "Random", "bogus", "", None]]
     + [("arch", v) for v in ["MLP", "tile", "transformer", "", None, 0]]
     + [("rollout", v) for v in ["Python", "c++", "C++", "", None, 1]]
+    + [("init_from", v) for v in [None, 0, True, ["a.pt"]]]
 )
 GOOD = (
     [(name, v) for name in POSITIVE_INTS for v in [1, 3, 10_000]]
@@ -63,13 +65,14 @@ GOOD = (
     + [(name, v) for name in POSITIVE_NUMBERS for v in [1e-12, 1e-3, 1, 2.5]]
     + [(name, v) for name in NONNEGATIVE_NUMBERS for v in [0, 0.0, 0.01, 3]]
     + [(name, v) for name, choices in CHOICES.items() for v in choices]
+    + [("init_from", v) for v in ["", "clone.pt"]]
 )
 
 
 def test_every_base_field_is_covered():
     """The lists above name every field of the base Config (a new field needs its checks)."""
     covered = {*POSITIVE_INTS, *SEEDS, *POSITIVE_NUMBERS, *NONNEGATIVE_NUMBERS, *CHOICES,
-               *BOUNDED_INTS}
+               *BOUNDED_INTS, *PATHS}
     assert covered == {f.name for f in dataclasses.fields(Config)}
 
 

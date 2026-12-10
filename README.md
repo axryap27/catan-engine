@@ -59,7 +59,7 @@ envs = ce.VecGames(256)      # batched games for training: observe() / step(type
 
 The API is documented in `bind/python/catan_engine.pyi`.
 
-The trainer (`train/catan_rl/`, PyTorch): the policy network, its masked move distribution, win-rate matches, and one training loop with resumable checkpoints that runs each algorithm: REINFORCE, actor-critic, actor-critic with GAE, and PPO, against bots or in a self-play league (past snapshots of the network mixed with bots). `train/sweep.py` runs many training runs in parallel from a JSON spec and summarizes them.
+The trainer (`train/catan_rl/`, PyTorch): the policy network, its masked move distribution, win-rate matches, and one training loop with resumable checkpoints that runs each algorithm: REINFORCE, actor-critic, actor-critic with GAE, and PPO, against bots or in a self-play league (past snapshots of the network mixed with bots). `train/imitate.py` clones the greedy bot by behavior cloning (supervised on its recorded decisions, held out by board) so RL can start from a policy that already wins games (`--init-from`). `train/sweep.py` runs many training runs in parallel from a JSON spec and summarizes them.
 
 With `--rollout cpp` the games are played in C++ instead of the Python loop: the engine, belief tracking, encoding, the MLP's forward pass, sampling and the bots all run in `ce.rollout`, which plays whole games on `--rollout-threads` threads (default 6) and hands back the same training data. Only the MLP has a C++ version (`--arch tiles` keeps the Python loop). The games are the same kind (same boards, bots and move distribution) with other random draws, and do not depend on the thread count, so resuming stays exact.
 
@@ -71,6 +71,8 @@ With `--rollout cpp` the games are played in C++ instead of the Python loop: the
 .venv/bin/python train/train.py ppo --run runs/league --opponent league --threads 1  # self-play league
 .venv/bin/python train/train.py ppo --run runs/ppo --threads 1 --learn-device mps  # play on the CPU, learn on an Apple GPU
 .venv/bin/python train/train.py ppo --run runs/ppo-cpp --rollout cpp --threads 1  # games played in C++
+.venv/bin/python train/imitate.py collect --games 2000 --out d.npz             # greedy bots' decisions
+.venv/bin/python train/imitate.py fit --data d.npz --out clone.pt              # clone them; then train.py ... --init-from clone.pt
 .venv/bin/python train/sweep.py run SPEC.json                                  # 6 runs at a time, 1 thread each
 ```
 

@@ -106,6 +106,11 @@ class Config:
     pool_window: int = 10          # past seats play snapshots from the newest this many
     max_past: int = 3              # distinct snapshots per batch (each: a forward pass per step)
     eval_past_offset: int = 50     # also evaluate against the snapshot this many updates old
+    # A fresh run starts from these weights (a file from train/imitate.py fit: behavior cloning
+    # of the greedy bot, imitation.py) instead of the random init; "" starts from scratch. The
+    # file's arch, hidden and layers must match this config's. A resumed run ignores the file's
+    # contents (its checkpoint has the weights) and only checks the setting is unchanged.
+    init_from: str = ""
 
     def check(self) -> None:
         """ValueError for settings no run could use. A subclass with fields of its own extends
@@ -136,6 +141,8 @@ class Config:
         for name in ("snapshot_every", "pool_window", "eval_past_offset"):
             check_int(self, name, low=1)
         check_int(self, "max_past", low=1, high=league.MAX_PAST)
+        if not isinstance(self.init_from, str):
+            raise ValueError(f"init_from must be a path (a string), got {self.init_from!r}")
 
 
 def check_int(config: Config, name: str, low: int | None = None,
@@ -321,6 +328,11 @@ class Trainer(abc.ABC):
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(config.seed)
             self.net = self.make_net()
+        if checkpoint is None and config.init_from:
+            # Before the acting copy is made, so both nets start from the clone.
+            from catan_rl import imitation  # here, not at the top: imitation imports the trainers
+            imitation.load_weights(self.net, config.init_from, config.arch, config.hidden,
+                                   config.layers)
         # The acting copy is made before the learner moves (Module.to moves a net in place).
         self.acting_net = (self.net if self.learn_device == self.device
                            else copy.deepcopy(self.net)).to(self.device)

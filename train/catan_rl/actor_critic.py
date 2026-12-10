@@ -195,6 +195,15 @@ def accumulate_gradients(net: ActorCriticNet, episodes: Episodes, returns: np.nd
             "explained_variance": explained_variance(returns, values)}
 
 
+def make_net(arch: str, hidden: int, layers: int) -> ActorCriticNet:
+    """The untrained actor-critic network of architecture `arch` (trainer.ARCHS): what
+    Trainer.make_net builds, and what imitation.fit trains, so its weights load into any critic
+    algorithm."""
+    if arch == "tiles":
+        return TileActorCriticNet(hidden, layers)
+    return ActorCriticNet(hidden, layers)
+
+
 class Trainer(trainer.Trainer):
     """Actor-critic (see the module docstring) with the shared loop of trainer.Trainer."""
 
@@ -203,9 +212,7 @@ class Trainer(trainer.Trainer):
     config: Config
 
     def make_net(self) -> ActorCriticNet:
-        if self.config.arch == "tiles":
-            return TileActorCriticNet(self.config.hidden, self.config.layers)
-        return ActorCriticNet(self.config.hidden, self.config.layers)
+        return make_net(self.config.arch, self.config.hidden, self.config.layers)
 
     def learn(self, episodes: Episodes) -> dict[str, float]:
         """Statistics: reward (mean over trajectories: games, with one learner seat), return
