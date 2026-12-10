@@ -33,6 +33,7 @@ from torch import nn
 from catan_rl import trainer
 from catan_rl.policy import PolicyNet
 from catan_rl.rollout import Episodes
+from catan_rl.tiles import TileActorCriticNet
 from catan_rl.trainer import game_rewards, minibatches
 
 
@@ -202,6 +203,8 @@ class Trainer(trainer.Trainer):
     config: Config
 
     def make_net(self) -> ActorCriticNet:
+        if self.config.arch == "tiles":
+            return TileActorCriticNet(self.config.hidden, self.config.layers)
         return ActorCriticNet(self.config.hidden, self.config.layers)
 
     def learn(self, episodes: Episodes) -> dict[str, float]:

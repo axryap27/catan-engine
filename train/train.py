@@ -37,7 +37,7 @@ ALGORITHMS: dict[str, type[trainer.Trainer]] = {
     "ppo": ppo.Trainer,
 }
 CHOICES = {"reward": trainer.REWARDS, "baseline": reinforce.BASELINES,
-           "opponent": trainer.OPPONENTS}
+           "opponent": trainer.OPPONENTS, "arch": trainer.ARCHS}
 HELP = {
     "updates": "total updates to train for (raise it and rerun to go on)",
     "games_per_update": "games played (and learned from) per update",
@@ -48,6 +48,8 @@ HELP = {
     "minibatch": "moves per forward/backward chunk (memory, not learning)",
     "hidden": "network width",
     "layers": "network depth",
+    "arch": "network architecture: a plain MLP, or attention over the board's 19 tiles "
+            "followed by an MLP (hidden and layers size that MLP)",
     "opponent": "who the agent trains and is evaluated against: three random or greedy bots, "
                 "or a league (self-play; evaluated against greedy bots)",
     "eval_every": "updates between evaluations",

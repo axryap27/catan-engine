@@ -26,6 +26,7 @@ import torch
 from catan_rl import trainer
 from catan_rl.policy import PolicyNet
 from catan_rl.rollout import Episodes
+from catan_rl.tiles import TileNet
 from catan_rl.trainer import game_rewards, minibatches
 
 BASELINES = ("mean", "none")
@@ -106,6 +107,8 @@ class Trainer(trainer.Trainer):
     config: Config
 
     def make_net(self) -> PolicyNet:
+        if self.config.arch == "tiles":
+            return TileNet(self.config.hidden, self.config.layers)
         return PolicyNet(self.config.hidden, self.config.layers)
 
     def learn(self, episodes: Episodes) -> dict[str, float]:

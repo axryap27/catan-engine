@@ -4,6 +4,8 @@ against bots or by self-play in a league).
     engine        imports the compiled catan_engine module (from build/python/bind if needed)
     actions       the move distribution: a type, then that type's argument, both masked
     policy        PolicyNet (observation -> logits) and Agent (plays games: numpy in, numpy out)
+    tiles         TileNet: attention over the board's tiles, the --arch tiles alternative to
+                  PolicyNet's MLP
     evaluate      play_match: win rate against random, greedy or itself
     rollout       the random bot, and play() / play_lineup(): batches of games, each seat played
                   by a bot or a network, optionally recording the learner's moves (Episodes)

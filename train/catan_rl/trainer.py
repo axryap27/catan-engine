@@ -36,6 +36,7 @@ from catan_rl.rollout import GREEDY, RANDOM, Episodes, play, play_lineup
 
 REWARDS = ("win", "vp")
 OPPONENTS = ("random", "greedy", "league")  # "league": self-play (league.py)
+ARCHS = ("mlp", "tiles")  # policy.PolicyNet, or tiles.TileNet (attention over the board's tiles)
 
 # Evaluation seeds: far from the training generators' (seed and seed + 1) and from each other.
 _EVAL_AGENT_OFFSET = 1_000_000_007
@@ -56,6 +57,7 @@ class Config:
     minibatch: int = 4096          # moves per forward/backward chunk (memory, not learning)
     hidden: int = 256              # network size
     layers: int = 2
+    arch: str = "mlp"              # ARCHS: the network's architecture (see make_net)
     opponent: str = "random"       # OPPONENTS: who it trains and is scored against
     eval_every: int = 10           # updates between evaluations
     eval_games: int = 200          # games per evaluation
@@ -92,6 +94,7 @@ class Config:
         check_number(self, "max_grad_norm", low=0, low_ok=False)
         check_number(self, "entropy_coef", low=0)
         check_choice(self, "reward", REWARDS)
+        check_choice(self, "arch", ARCHS)
         check_choice(self, "opponent", OPPONENTS)
         check_int(self, "learner_seats", low=1, high=ce.NUM_PLAYERS)
         weights = ("league_greedy", "league_past", "league_random")
@@ -275,7 +278,8 @@ class Trainer(abc.ABC):
 
     @abc.abstractmethod
     def make_net(self) -> PolicyNet:
-        """The untrained network for self.config (called once, under a fixed torch seed)."""
+        """The untrained network for self.config (called once, under a fixed torch seed), of
+        architecture config.arch: a PolicyNet for "mlp", a tiles.TileNet for "tiles"."""
 
     @abc.abstractmethod
     def learn(self, episodes: Episodes) -> dict[str, float]:
