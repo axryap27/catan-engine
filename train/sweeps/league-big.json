@@ -1,0 +1,5 @@
+{"name": "league-big", "algorithm": "ppo",
+ "base": {"opponent": "league", "rollout": "cpp", "games_per_update": 256, "updates": 1000,
+          "eval_every": 50, "eval_games": 400, "league_greedy": 0.25, "league_past": 0.75,
+          "pool_window": 20},
+ "seeds": [0]}

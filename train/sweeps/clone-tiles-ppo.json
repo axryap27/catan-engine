@@ -1,0 +1,5 @@
+{"name": "clone-tiles-ppo", "algorithm": "ppo",
+ "base": {"opponent": "greedy", "reward": "win", "arch": "tiles",
+          "init_from": "runs/clones/tiles.pt", "games_per_update": 128, "updates": 1000,
+          "eval_every": 50, "eval_games": 400, "lr": 0.0003},
+ "seeds": [0, 1]}
