@@ -111,6 +111,25 @@ def checkpoint_tensors(path: Path) -> list[torch.Tensor]:
     return found
 
 
+@needs_mps
+def test_learning_on_mps_empties_its_cache_every_update(tmp_path, monkeypatch):
+    """Batches of different sizes would otherwise grow mps's cache (and the process) by tens of
+    MB per update."""
+    calls = []
+    real = torch.mps.empty_cache
+    monkeypatch.setattr(torch.mps, "empty_cache", lambda: (calls.append(1), real())[1])
+    trainer = make("ppo", tmp_path, "cpu", "mps")
+    trainer.step()
+    trainer.step()
+    assert len(calls) == 2
+
+
+def test_learning_on_the_cpu_leaves_mps_alone(tmp_path, monkeypatch):
+    monkeypatch.setattr(torch.mps, "empty_cache", lambda: pytest.fail("emptied mps's cache"))
+    make("ppo", tmp_path / "one").step()
+    make("ppo", tmp_path / "two", "cpu", TWO_NETS).step()
+
+
 # ---- the C++ rollout with a learner of its own ------------------------------------------------------
 
 @pytest.mark.parametrize("name", algorithms("ppo", "ppo-league"))

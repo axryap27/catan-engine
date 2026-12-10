@@ -429,6 +429,12 @@ class Trainer(abc.ABC):
         learn_start = time.perf_counter()
         stats = self.optimize(episodes)
         self.sync_acting_net()
+        if self.learn_device.type == "mps":
+            # Every batch has another number of moves, so its tensors have other shapes, and
+            # mps keeps a buffer of every size it has seen: measured on a PPO tiles run, the
+            # process grew ~25 MB per update (6 GB by update 280, swapping the machine) while
+            # the live tensors stayed at 5 MB. Emptying the cache once per update keeps it flat.
+            torch.mps.empty_cache()
         optimize_seconds = time.perf_counter() - learn_start
 
         self.update += 1
