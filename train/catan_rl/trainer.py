@@ -13,9 +13,20 @@ The base class does everything else, the same way for every algorithm:
     run()       step until config.updates, evaluating every config.eval_every updates and saving
                 a checkpoint after each evaluation; a run directory resumes exactly where it
                 stopped
+
+Two devices, neither a setting of the run (a run may resume on another machine): `device`, where
+the games are played (the agents, evaluation and the league's past networks), and
+`learn_device`, where optimize() runs (by default the same). Playing feeds the net a few rows
+per call, which the CPU does fastest; learning runs it forward and backward over thousands of
+moves at once, which a GPU (Apple's mps) does several times faster. With two devices the trainer
+keeps two copies of the net: self.net, which learns (with the optimizer, on learn_device), and
+self.acting_net, which plays (on device), refreshed from self.net after every optimize(). With
+one device they are the same net. A learn_device other than the CPU rounds differently, so its
+run is not the CPU's bit for bit (see Trainer).
 """
 
 import abc
+import copy
 import dataclasses
 import json
 import math
@@ -158,6 +169,22 @@ def game_rewards(episodes: Episodes, reward: str) -> np.ndarray:
     raise ValueError(f"unknown reward {reward!r}: use one of {REWARDS}")
 
 
+def on_cpu(state):
+    """`state` (a state_dict: dicts, lists and tuples of tensors and plain values, nested) with
+    every tensor on the CPU. A tensor already there is kept, not copied; so are a dict's type
+    and a module state_dict's _metadata."""
+    if isinstance(state, torch.Tensor):
+        return state.cpu()
+    if isinstance(state, dict):
+        out = type(state)((k, on_cpu(v)) for k, v in state.items())
+        if hasattr(state, "_metadata"):  # Module.state_dict's versions, for load_state_dict
+            out._metadata = state._metadata
+        return out
+    if isinstance(state, (list, tuple)):
+        return type(state)(on_cpu(v) for v in state)
+    return state
+
+
 @dataclass(frozen=True)
 class Minibatch:
     """Moves `rows` of an Episodes, as tensors on one device."""
@@ -210,15 +237,27 @@ class Trainer(abc.ABC):
     `updates`, raises ValueError, and so does a snapshot in its manifest that is missing. Lines
     of metrics.jsonl and snapshots past the checkpoint's update (from a run that died after its
     last save) are dropped. Stopping after k updates and resuming gives the same weights as
-    never stopping."""
+    never stopping.
+
+    `device` plays the games and `learn_device` (None: `device`) learns (module docstring). The
+    checkpoint holds CPU tensors only, so a run may resume with any devices. Exactness: on the
+    CPU, as above, bit for bit. On mps the kernels round differently from the CPU's (an update's
+    weights differ by about 1e-6; Adam turns a gradient that nearly cancels into a step of +-lr
+    on the sign of that noise, so a few weights differ by up to lr), and the differences grow
+    from update to update: a run that learns on mps, or resumes on another learn_device than it
+    stopped on, drifts away from the CPU's run like another seed of it, and learns as well. The
+    mps kernels themselves were deterministic where measured (M3 Pro, torch 2.15: reruns and
+    resumes on mps repeated the run bit for bit), but nothing guarantees that."""
 
     algorithm: ClassVar[str]            # its name, saved in (and checked against) checkpoints
     config_type: ClassVar[type[Config]]
 
-    def __init__(self, config: Config, run_dir: str | Path, device: str = "cpu"):
+    def __init__(self, config: Config, run_dir: str | Path, device: str = "cpu",
+                 learn_device: str | None = None):
         self.config: Config
         self.run_dir: Path
-        self.net: PolicyNet
+        self.net: PolicyNet         # the net that learns, on learn_device, with the optimizer
+        self.acting_net: PolicyNet  # the net that plays, on device: self.net if the same device
         self.optimizer: torch.optim.Optimizer
         self.update: int  # completed updates
         if type(config) is not self.config_type:
@@ -229,6 +268,7 @@ class Trainer(abc.ABC):
         self.run_dir = Path(run_dir)
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.device = torch.device(device)
+        self.learn_device = self.device if learn_device is None else torch.device(learn_device)
 
         checkpoint = self._read_checkpoint(self.checkpoint_path)
         if checkpoint is not None:
@@ -250,10 +290,16 @@ class Trainer(abc.ABC):
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(config.seed)
             self.net = self.make_net()
-        self.net.to(self.device)
+        # The acting copy is made before the learner moves (Module.to moves a net in place).
+        self.acting_net = (self.net if self.learn_device == self.device
+                           else copy.deepcopy(self.net)).to(self.device)
+        self.net.to(self.learn_device)
+        # After the move: the optimizer's state (made on its first step, or loaded from the
+        # checkpoint below) goes to its parameters' device, so it is on learn_device too.
         self.optimizer = torch.optim.Adam(self.net.parameters(), lr=config.lr)
         # Two generators, one per job, so neither job's draws depend on the other's. The agent's
-        # lives on the net's device (its logits are there); the random bot works on the CPU.
+        # lives on the acting net's device; the random bot works on the CPU. Learning draws
+        # from neither.
         self.agent_gen = torch.Generator(device=self.device).manual_seed(config.seed)
         self.bot_gen = torch.Generator().manual_seed(config.seed + 1)
         self.update = 0
@@ -262,8 +308,10 @@ class Trainer(abc.ABC):
         self._past_nets: list[PolicyNet] = []  # reused for the past networks' weights
 
         if checkpoint is not None:
+            # Both hold CPU tensors (save()); loading copies them to the learner's device.
             self.net.load_state_dict(checkpoint["net"])
             self.optimizer.load_state_dict(checkpoint["optimizer"])
+            self.sync_acting_net()
             self.update = checkpoint["update"]
             self.next_seed = checkpoint["next_seed"]
             self.agent_gen.set_state(checkpoint["agent_gen"])
@@ -286,7 +334,8 @@ class Trainer(abc.ABC):
         """Adds to the net's (zeroed) .grad the gradient of the algorithm's loss on `episodes`,
         games just played by the current net, and returns that batch's statistics for the
         metrics line: at least "reward" (the mean game reward), "loss" and "entropy". The
-        default optimize() calls it once per update."""
+        default optimize() calls it once per update. self.net, and so the tensors it runs on,
+        are on self.learn_device."""
 
     def log_line(self, metrics: dict) -> str:
         """The line run() logs after each update. A subclass may append its own statistics."""
@@ -318,19 +367,23 @@ class Trainer(abc.ABC):
         mean_turns, capped, with "league" trajectories, pool (snapshots before this update),
         snapshots (the past networks' snapshot updates; null for the frozen current net),
         greedy_seats, past_seats and random_seats (in the batch's lineups), optimize()'s
-        statistics (by default learn()'s and grad_norm), rollout_seconds, update_seconds."""
+        statistics (by default learn()'s and grad_norm), rollout_seconds, optimize_seconds
+        (optimize() and sync_acting_net()), update_seconds."""
         config = self.config
         start = time.perf_counter()
 
         if config.opponent == "league":
             episodes, league_stats = self._play_league()
         else:
-            # The Agent shares self.net, so it plays with the weights as they are right now.
-            agent = Agent(self.net, self.device, generator=self.agent_gen)
+            # The Agent shares self.acting_net, so it plays with the weights as they are now.
+            agent = Agent(self.acting_net, self.device, generator=self.agent_gen)
             episodes = play(agent, config.opponent, config.games_per_update,
                             first_seed=self.next_seed, generator=self.bot_gen, record=True)
             league_stats = {}
+        learn_start = time.perf_counter()
         stats = self.optimize(episodes)
+        self.sync_acting_net()
+        optimize_seconds = time.perf_counter() - learn_start
 
         self.update += 1
         # Advance by the batch size: this batch's counted games used seeds next_seed ..
@@ -340,7 +393,7 @@ class Trainer(abc.ABC):
         if config.opponent == "league" and self.update % config.snapshot_every == 0:
             # Written before the checkpoint that lists it: a crash in between leaves a file the
             # resumed run deletes (and writes again, identical), never a listed file missing.
-            league.save_snapshot(self.pool_dir, self.update, self.net)
+            league.save_snapshot(self.pool_dir, self.update, self.acting_net)
             self.pool.append(self.update)
         return {
             "update": self.update,
@@ -353,6 +406,7 @@ class Trainer(abc.ABC):
             **league_stats,
             **stats,
             "rollout_seconds": episodes.seconds,
+            "optimize_seconds": optimize_seconds,
             "update_seconds": time.perf_counter() - start,
         }
 
@@ -362,9 +416,9 @@ class Trainer(abc.ABC):
         lineups = league.draw_lineups(config, self.update, self.pool)
         # The learner samples with the training generator, as against bots; each past network
         # with a generator of its own, seeded from (seed, update, k): nothing to save.
-        agents = [Agent(self.net, self.device, generator=self.agent_gen)]
+        agents = [Agent(self.acting_net, self.device, generator=self.agent_gen)]
         for k, snapshot in enumerate(lineups.snapshots):
-            weights = (self.net.state_dict() if snapshot is None  # frozen: a copy, not shared
+            weights = (self.acting_net.state_dict() if snapshot is None  # frozen: a copy
                        else league.load_snapshot(self.pool_dir, snapshot))
             generator = torch.Generator(device=self.device).manual_seed(
                 league.past_agent_seed(config.seed, self.update, k))
@@ -400,7 +454,8 @@ class Trainer(abc.ABC):
         config.max_grad_norm, take one optimizer step; the statistics are learn()'s plus
         grad_norm (the norm before clipping). An algorithm that updates differently (PPO: many
         steps per batch) overrides this; it must draw nothing from the training generators, so
-        that resuming stays exact."""
+        that resuming stays exact. It updates self.net, on self.learn_device; step() then
+        copies the weights to the acting net (sync_acting_net)."""
         # One gradient step per batch. The moves were sampled from the policy as it was; after
         # this step it is a different policy, so the same moves would give a biased gradient.
         self.optimizer.zero_grad()
@@ -411,6 +466,14 @@ class Trainer(abc.ABC):
                                                    self.config.max_grad_norm)
         self.optimizer.step()
         return {**stats, "grad_norm": float(grad_norm)}
+
+    def sync_acting_net(self) -> None:
+        """Copies the learner's weights (self.net) into the acting net, if they are two nets (a
+        learn_device other than device). step() does it after every optimize(); code that
+        changes self.net's weights some other way must call it before playing."""
+        if self.acting_net is not self.net:
+            # One copy of every weight (about 0.7M floats): negligible next to an update.
+            self.acting_net.load_state_dict(self.net.state_dict())
 
     def evaluate(self, opponent: str | None = None) -> MatchResult:
         """play_match against `opponent` (by default config.opponent; for "league", "greedy":
@@ -424,7 +487,7 @@ class Trainer(abc.ABC):
         # (which is what lets a resumed run match an uninterrupted one), and the same net at
         # the same update always evaluates the same way. The offsets keep these seeds away from
         # the training generators' (seed and seed + 1) and from each other's.
-        agent = self._eval_agent(self.net, _EVAL_AGENT_OFFSET)
+        agent = self._eval_agent(self.acting_net, _EVAL_AGENT_OFFSET)
         bot_gen = torch.Generator().manual_seed(self._eval_seed(_EVAL_BOT_OFFSET))
         # The default first_seed: the same evaluation boards every time, so differences between
         # evaluations come from the net, not from easier or harder boards.
@@ -440,7 +503,7 @@ class Trainer(abc.ABC):
             return None
         snapshot = old[-1]
         past = self._past_net(0, league.load_snapshot(self.pool_dir, snapshot))
-        agents = [self._eval_agent(self.net, _EVAL_AGENT_OFFSET),
+        agents = [self._eval_agent(self.acting_net, _EVAL_AGENT_OFFSET),
                   self._eval_agent(past, _EVAL_PAST_OFFSET)]
         games = self.config.eval_games
         lineup = np.ones((games, ce.NUM_PLAYERS), dtype=np.int64)  # the snapshot (agent 1) ...
@@ -467,8 +530,9 @@ class Trainer(abc.ABC):
         state = {
             "algorithm": self.algorithm,
             "config": dataclasses.asdict(self.config),
-            "net": self.net.state_dict(),
-            "optimizer": self.optimizer.state_dict(),
+            # On the CPU whatever the learner's device, so any machine can resume the run.
+            "net": on_cpu(self.net.state_dict()),
+            "optimizer": on_cpu(self.optimizer.state_dict()),
             "update": self.update,
             "next_seed": self.next_seed,
             "agent_gen": self.agent_gen.get_state(),

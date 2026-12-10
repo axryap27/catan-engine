@@ -67,6 +67,7 @@ The trainer (`train/catan_rl/`, PyTorch): the policy network, its masked move di
 .venv/bin/python train/train.py reinforce --run runs/reinforce --updates 100   # REINFORCE vs random bots
 .venv/bin/python train/train.py ppo --run runs/ppo --threads 1                 # PPO vs random bots
 .venv/bin/python train/train.py ppo --run runs/league --opponent league --threads 1  # self-play league
+.venv/bin/python train/train.py ppo --run runs/ppo --threads 1 --learn-device mps  # play on the CPU, learn on an Apple GPU
 .venv/bin/python train/sweep.py run SPEC.json                                  # 6 runs at a time, 1 thread each
 ```
 

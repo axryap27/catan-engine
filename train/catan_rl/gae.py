@@ -35,7 +35,7 @@ import torch
 
 from catan_rl import actor_critic, trainer
 from catan_rl.rollout import Episodes
-from catan_rl.trainer import game_rewards, minibatches
+from catan_rl.trainer import game_rewards
 
 
 @dataclass(frozen=True)
@@ -53,11 +53,24 @@ def value_estimates(net: actor_critic.ActorCriticNet, episodes: Episodes,
     computed without gradient, at most `minibatch` moves at a time. Runs on the net's device.
     ValueError if minibatch < 1."""
     device = next(net.parameters()).device
-    values = np.empty(episodes.moves, dtype=np.float32)
+    return critic_values(net, torch.as_tensor(episodes.obs, device=device), minibatch)
+
+
+def critic_values(net: actor_critic.ActorCriticNet, obs: torch.Tensor,
+                  minibatch: int = 4096) -> np.ndarray:
+    """(B,) float32: the critic's value of each observation in obs (B, OBS_SIZE), on the net's
+    device, computed without gradient, at most `minibatch` rows at a time (value_estimates, for
+    observations already on the device). ValueError if minibatch < 1."""
+    if minibatch < 1:
+        raise ValueError(f"minibatch must be at least 1, got {minibatch}")
     with torch.no_grad():
-        for batch in minibatches(episodes, minibatch, device):
-            values[batch.rows] = net.logits_and_value(batch.obs)[1].cpu().numpy()
-    return values
+        chunks = [net.logits_and_value(obs[start:start + minibatch])[1]
+                  for start in range(0, len(obs), minibatch)]
+    if not chunks:
+        return np.empty(0, dtype=np.float32)
+    # One copy to the CPU, at the end: on a GPU each copy waits for all the work queued before
+    # it, so copying chunk by chunk would leave the GPU idle between chunks.
+    return torch.cat(chunks).cpu().numpy().astype(np.float32, copy=False)
 
 
 def td_errors(rewards: np.ndarray, values: np.ndarray, game: np.ndarray, games: int,

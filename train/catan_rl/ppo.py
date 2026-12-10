@@ -180,7 +180,9 @@ class _Moves:
 class Trainer(gae.Trainer):
     """PPO (see the module docstring) on the shared loop: optimize() takes epochs *
     sgd_minibatches steps per batch. (learn() is still stage 4's one full-batch gradient;
-    optimize() does not call it.)"""
+    optimize() does not call it.) optimize() runs on self.learn_device: the batch goes there
+    once per update, each epoch's order and advantages once per epoch, and the statistics come
+    back once per step, since on a GPU every copy waits for the work queued before it."""
 
     algorithm = "ppo"
     config_type = Config
@@ -211,7 +213,7 @@ class Trainer(gae.Trainer):
         rewards = actor_critic.final_move_rewards(episodes, game_reward)
         returns = actor_critic.discounted_returns(rewards, episodes.trajectory,
                                                   episodes.trajectories, config.gamma)
-        moves = _Moves.of(episodes, self.device)
+        moves = _Moves.of(episodes, self.learn_device)
 
         sums = dict.fromkeys(("loss", "policy_loss", "value_loss", "entropy", "log_prob"), 0.0)
         grad_norms: list[float] = []
@@ -221,23 +223,32 @@ class Trainer(gae.Trainer):
             if epoch == 0 or config.recompute_advantages:
                 # The critic as it is now: before the update in epoch 0, and after the steps
                 # taken so far in later epochs (it has learned from this batch already).
-                values = gae.value_estimates(self.net, episodes, config.minibatch)
+                values = gae.critic_values(self.net, moves.obs, config.minibatch)
                 advantages = gae.gae_advantages(rewards, values, episodes.trajectory,
                                                 episodes.trajectories, config.gamma,
                                                 config.gae_lambda)
                 targets = advantages + values
-                targets_t = torch.as_tensor(targets, device=self.device)
+                targets_t = torch.as_tensor(targets, device=self.learn_device)
                 if epoch == 0:
                     first_values, first_advantages, first_targets = values, advantages, targets
 
             kl_sum = 0.0
             clipped = 0
             order = epoch_order(config.seed, self.update, epoch, total)
-            for rows in np.array_split(order, config.sgd_minibatches):
-                if len(rows) == 0:  # more minibatches than moves
-                    continue
-                kl, n_clipped = self._sgd_step(moves, rows, advantages, targets_t, sums,
-                                               grad_norms)
+            # Skipping the empty ones (more minibatches than moves), they still cover `order`.
+            parts = [rows for rows in np.array_split(order, config.sgd_minibatches) if len(rows)]
+            # The epoch's moves and advantages go to the device in one copy each: on a GPU
+            # every copy waits for the work queued before it.
+            order_t = torch.as_tensor(order, device=self.learn_device)
+            adv_t = torch.as_tensor(
+                np.concatenate([self._minibatch_advantages(advantages[rows]) for rows in parts]),
+                dtype=torch.float32, device=self.learn_device)
+            start = 0
+            for rows in parts:
+                part = slice(start, start + len(rows))
+                start += len(rows)
+                kl, n_clipped = self._sgd_step(moves, order_t[part], adv_t[part], targets_t,
+                                               sums, grad_norms)
                 kl_sum += kl
                 clipped += n_clipped
             epochs_run += 1
@@ -263,26 +274,34 @@ class Trainer(gae.Trainer):
             "grad_norm": float(np.mean(grad_norms)),
         }
 
-    def _sgd_step(self, moves: _Moves, rows: np.ndarray, advantages: np.ndarray,
-                  targets: torch.Tensor, sums: dict[str, float],
-                  grad_norms: list[float]) -> tuple[float, int]:
-        """One optimizer step on the moves `rows` (one minibatch): adds each statistic's sum
-        over these moves to `sums` and the gradient's norm to `grad_norms`; returns the sum of
-        (ratio - 1) - log(ratio) and the number of moves whose ratio left the clip band."""
-        config = self.config
-        adv = advantages[rows].astype(np.float64)
-        if config.normalize_advantages:
+    def _minibatch_advantages(self, advantages: np.ndarray) -> np.ndarray:
+        """One minibatch's advantages as its step uses them, float64: normalized to mean 0
+        and standard deviation 1 if config.normalize_advantages."""
+        adv = advantages.astype(np.float64)
+        if self.config.normalize_advantages:
             # Population std: a one-move minibatch gets advantage 0 rather than NaN.
             adv = (adv - adv.mean()) / (adv.std() + _NORMALIZE_EPS)
-        adv_t = torch.as_tensor(adv, dtype=torch.float32, device=self.device)
+        return adv
+
+    def _sgd_step(self, moves: _Moves, rows: torch.Tensor, adv_t: torch.Tensor,
+                  targets: torch.Tensor, sums: dict[str, float],
+                  grad_norms: list[float]) -> tuple[float, int]:
+        """One optimizer step on the moves `rows` (one minibatch, int64 indices on the learn
+        device), whose advantages are adv_t (_minibatch_advantages', float32, on the device):
+        adds each statistic's sum over these moves to `sums` and the gradient's norm to
+        `grad_norms`; returns the sum of (ratio - 1) - log(ratio) and the number of moves whose
+        ratio left the clip band."""
+        config = self.config
         size = len(rows)
 
         self.optimizer.zero_grad()
-        kl_sum = 0.0
-        clipped = 0
+        # Each chunk's moves and statistics, the latter tensors read after the step.
+        sizes: list[int] = []
+        floats: list[torch.Tensor] = []
+        counts: list[torch.Tensor] = []
         for start in range(0, size, config.minibatch):
             chunk = slice(start, start + config.minibatch)
-            idx = torch.as_tensor(rows[chunk], device=self.device)
+            idx = rows[chunk]
             logits, value = self.net.logits_and_value(moves.obs[idx])
             log_prob, entropy = actions.log_prob_entropy(
                 logits, moves.mask[idx], moves.phases[idx], moves.types[idx], moves.args[idx])
@@ -294,18 +313,30 @@ class Trainer(gae.Trainer):
             n = len(idx)
             (n / size * losses.total).backward()
 
-            sums["loss"] += n * losses.total.item()
-            sums["policy_loss"] += n * losses.policy.item()
-            sums["value_loss"] += n * losses.value.item()
-            sums["entropy"] += n * losses.entropy.item()
-            sums["log_prob"] += log_prob.detach().sum().item()
             log_ratio = log_prob.detach() - old
-            kl_sum += ((losses.ratio - 1) - log_ratio).sum().item()
-            clipped += int(((losses.ratio - 1).abs() > config.clip).sum())
+            sizes.append(n)
+            floats.append(torch.stack([
+                losses.total.detach(), losses.policy.detach(), losses.value.detach(),
+                losses.entropy.detach(), log_prob.detach().sum(),
+                ((losses.ratio - 1) - log_ratio).sum()]))
+            counts.append(((losses.ratio - 1).abs() > config.clip).sum())
         grad_norm = torch.nn.utils.clip_grad_norm_(self.net.parameters(), config.max_grad_norm)
         self.optimizer.step()
+
+        # Reading a number off a GPU waits for all the work queued before it, so the statistics
+        # are read here, once the step is queued, in one copy each, not number by number in the
+        # loop (each read there would leave the GPU idle until the next chunk's work arrived).
         grad_norms.append(float(grad_norm))
-        return kl_sum, clipped
+        kl_sum = 0.0
+        for n, (total, policy, value_loss, entropy, log_prob_sum, kl) in zip(
+                sizes, torch.stack(floats).tolist()):
+            sums["loss"] += n * total
+            sums["policy_loss"] += n * policy
+            sums["value_loss"] += n * value_loss
+            sums["entropy"] += n * entropy
+            sums["log_prob"] += log_prob_sum
+            kl_sum += kl
+        return kl_sum, sum(torch.stack(counts).tolist())
 
     def log_line(self, metrics: dict) -> str:
         line = (f"{super().log_line(metrics)}  kl {metrics['approx_kl']:.4f}  "

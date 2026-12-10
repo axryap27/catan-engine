@@ -18,8 +18,21 @@ Rerunning with the same --run resumes from its checkpoint, with the run's own se
 you leave out keep them, and a flag that changes one (other than --updates) is an error. Every
 Config field has a flag (--games-per-update, --lr, --reward win|vp, --entropy-coef, ...; a
 true/false setting takes true or false, 1 or 0, yes or no); see
-`train/train.py ALGORITHM --help` and catan_rl/trainer.py. --device and --threads (torch's CPU
-threads) are not settings of the run: they are not saved, and may differ on every resume.
+`train/train.py ALGORITHM --help` and catan_rl/trainer.py. --device, --learn-device and --threads
+(torch's CPU threads) are not settings of the run: they are not saved, and may differ on every
+resume.
+
+--device is where the games are played and --learn-device where the net learns from them (by
+default --device). Playing runs the net on a few rows at a time, which the CPU does fastest
+(keep --device cpu); learning runs it on thousands of moves at once, which a GPU does several
+times faster. On an Apple silicon Mac:
+
+    .venv/bin/python train/train.py ppo --run runs/ppo --threads 1 --learn-device mps
+
+Learning on the CPU is bit-for-bit reproducible, and so is resuming. mps rounds differently from
+the CPU, so a run learning there drifts away from the CPU's run like another seed of it, and
+learns as well; resuming on another --learn-device than the run stopped on does the same
+(catan_rl/trainer.py's Trainer).
 """
 
 import argparse
@@ -91,6 +104,18 @@ def parse_bool(text: str) -> bool:
     raise argparse.ArgumentTypeError(f"expected true or false (or 1/0, yes/no), got {text!r}")
 
 
+def device_problem(device: str | None) -> str | None:
+    """Why torch can't put a tensor on `device` (an unknown name, or a device this machine
+    lacks), in one line; None if it can, or if device is None."""
+    if device is None:
+        return None
+    try:
+        torch.empty(0, device=device)
+    except (RuntimeError, AssertionError) as e:  # AssertionError: torch built without CUDA
+        return str(e).strip().splitlines()[0] if str(e).strip() else type(e).__name__
+    return None
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -102,9 +127,13 @@ def build_parser() -> argparse.ArgumentParser:
                                     formatter_class=argparse.RawDescriptionHelpFormatter)
         sub.add_argument("--run", required=True, help="run directory (checkpoint.pt, "
                          "metrics.jsonl); if it holds a checkpoint, training resumes from it")
-        sub.add_argument("--device", default="cpu", help="torch device (default %(default)s)")
+        sub.add_argument("--device", default="cpu", help="torch device that plays the games "
+                         "(default %(default)s)")
+        sub.add_argument("--learn-device", default=None, help="torch device that learns from "
+                         "them (default: --device), e.g. mps or cuda")
         sub.add_argument("--threads", type=int, default=None, help="torch CPU threads (default: "
-                         "torch's own); like --device, not a setting of the run")
+                         "torch's own); like --device and --learn-device, not a setting of the "
+                         "run")
         # One flag per Config field, typed from the dataclass (a bool through parse_bool).
         # SUPPRESS leaves a flag that wasn't given out of the parsed args, so main() can tell
         # "not given" from "given the default".
@@ -125,6 +154,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: --threads must be at least 1, got {args.threads}", file=sys.stderr)
             return 2
         torch.set_num_threads(args.threads)
+    for name in ("device", "learn_device"):
+        problem = device_problem(getattr(args, name))
+        if problem is not None:
+            print(f"error: --{name.replace('_', '-')} {getattr(args, name)}: {problem}",
+                  file=sys.stderr)
+            return 2
     fields = dataclasses.fields(trainer_type.config_type)
     given = {f.name: getattr(args, f.name) for f in fields if hasattr(args, f.name)}
     try:
@@ -132,7 +167,7 @@ def main(argv: list[str] | None = None) -> int:
         # (and the Trainer rejects any difference but --updates). A new run starts from defaults.
         saved = trainer_type.saved_config(args.run)
         config = dataclasses.replace(saved or trainer_type.config_type(), **given)
-        run = trainer_type(config, args.run, args.device)
+        run = trainer_type(config, args.run, args.device, args.learn_device)
     except ValueError as e:  # a bad setting, or a run directory these settings don't fit
         print(f"error: {e}", file=sys.stderr)
         return 2
