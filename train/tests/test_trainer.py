@@ -40,7 +40,8 @@ POSITIVE_INTS = ("updates", "games_per_update", "minibatch", "hidden", "layers",
 SEEDS = {"seed": 2**32 - 1, "train_first_seed": 2**62}  # the largest each may be
 POSITIVE_NUMBERS = ("lr", "max_grad_norm")
 NONNEGATIVE_NUMBERS = ("entropy_coef", "league_greedy", "league_past", "league_random")
-CHOICES = {"reward": base.REWARDS, "opponent": base.OPPONENTS, "arch": base.ARCHS}
+CHOICES = {"reward": base.REWARDS, "opponent": base.OPPONENTS, "arch": base.ARCHS,
+           "rollout": base.ROLLOUTS}
 BOUNDED_INTS = ("learner_seats", "max_past")  # checked in test_league.py
 
 NOT_INTS = [1.0, 2.5, True, False, "3", None, math.nan, math.inf]
@@ -54,6 +55,7 @@ BAD = (
     + [("reward", v) for v in ["", "Win", "points", "loss", None, 1]]
     + [("opponent", v) for v in ["self", "Random", "bogus", "", None]]
     + [("arch", v) for v in ["MLP", "tile", "transformer", "", None, 0]]
+    + [("rollout", v) for v in ["Python", "c++", "C++", "", None, 1]]
 )
 GOOD = (
     [(name, v) for name in POSITIVE_INTS for v in [1, 3, 10_000]]

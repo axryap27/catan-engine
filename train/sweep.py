@@ -21,9 +21,10 @@ Keys in base, grid and runs are Config field names (as in catan_rl/trainer.py: l
 ...), checked against the run's algorithm before anything launches; "seed" is not allowed there,
 use "seeds" (default [0]). Every grid cell and every explicit run is one configuration.
 
-Each run is `train.py ALGORITHM --run <root>/<name>/DIR --threads T --flags...` as its own
-process, at most --parallel at a time, with OMP_NUM_THREADS and MKL_NUM_THREADS set to T so a
-child never uses more cores than it was given. DIR is `<algorithm>__<key>=<value>,...__seed<s>`,
+Each run is `train.py ALGORITHM --run <root>/<name>/DIR --threads T --rollout-threads T
+--flags...` as its own process, at most --parallel at a time, with OMP_NUM_THREADS and
+MKL_NUM_THREADS set to T so a child never uses more cores than it was given (--rollout-threads:
+the C++ rollout's, with "rollout": "cpp"). DIR is `<algorithm>__<key>=<value>,...__seed<s>`,
 naming only the keys that vary (the grid's keys, or an explicit run's own). A child's output
 goes to DIR/log.txt. Rerunning a sweep skips the finished runs and resumes the partial ones
 (train.py resumes from checkpoint.pt); Ctrl-C or SIGTERM stops the children, which resume the
@@ -80,7 +81,7 @@ class Plan:
         """The argv that trains this run (sys.executable, so the same venv). learn_device, like
         threads, is how the run is computed, not a setting of it (train.py --learn-device)."""
         argv = [sys.executable, str(TRAIN_SCRIPT), self.algorithm, "--run", str(run_dir),
-                "--threads", str(threads)]
+                "--threads", str(threads), "--rollout-threads", str(threads)]
         if learn_device:
             argv += ["--learn-device", learn_device]
         for key, value in self.flags.items():
@@ -609,8 +610,8 @@ def build_parser() -> argparse.ArgumentParser:
                      help="runs at once (default %(default)s, the best measured on a 6P+6E Mac "
                           "with --threads 1)")
     run.add_argument("--threads", type=int, default=1,
-                     help="torch/OpenMP threads per run (default %(default)s); parallel x "
-                          "threads is the number of cores used")
+                     help="torch/OpenMP threads, and C++ rollout threads, per run (default "
+                          "%(default)s); parallel x threads is the number of cores used")
     run.add_argument("--learn-device", default=None,
                      help="passed to every run's train.py --learn-device (e.g. mps: learn on the "
                           "Mac's GPU, play on the CPU); default: train.py's own")

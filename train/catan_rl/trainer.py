@@ -6,7 +6,8 @@ The base class does everything else, the same way for every algorithm:
 
     step()      play config.games_per_update recorded games against config.opponent (bots,
                 or with "league" a mix of bots and past versions of the net: league.py), then
-                optimize() on them
+                optimize() on them; with config.rollout "cpp" the games are played in C++
+                (cpp_rollout.py), many at once on rollout_threads threads
     optimize()  turn those games into weight updates: by default learn(), clip the gradient,
                 take one Adam step; an algorithm that takes several steps per batch (PPO)
                 overrides it
@@ -39,20 +40,33 @@ from typing import Callable, ClassVar, Iterator
 import numpy as np
 import torch
 
-from catan_rl import actions, league
+from catan_rl import actions, cpp_rollout, export, league
 from catan_rl.engine import ce
 from catan_rl.evaluate import MatchResult, play_match
 from catan_rl.policy import Agent, PolicyNet
-from catan_rl.rollout import GREEDY, RANDOM, Episodes, play, play_lineup
+from catan_rl.rollout import GREEDY, RANDOM, Episodes, opponent_lineup, play, play_lineup
 
 REWARDS = ("win", "vp")
 OPPONENTS = ("random", "greedy", "league")  # "league": self-play (league.py)
 ARCHS = ("mlp", "tiles")  # policy.PolicyNet, or tiles.TileNet (attention over the board's tiles)
+# Where the games are played: the Python loop (rollout.py), or C++ (cpp_rollout.py: MLP only).
+ROLLOUTS = ("python", "cpp")
+# Threads the C++ rollout plays on, unless the Trainer is given another number. Not a setting of
+# the run: the games come out the same on any number of threads.
+DEFAULT_ROLLOUT_THREADS = 6
 
 # Evaluation seeds: far from the training generators' (seed and seed + 1) and from each other.
 _EVAL_AGENT_OFFSET = 1_000_000_007
 _EVAL_BOT_OFFSET = 2_000_000_011
 _EVAL_PAST_OFFSET = 6_000_000_013  # the past snapshot's sampling, in a league's evaluation
+_CPP_ROLLOUT_OFFSET = 7_000_000_019  # the C++ rollout's sampling seed of each update
+
+
+def cpp_rollout_seed(seed: int, update: int) -> int:
+    """The seed every sampled move of update `update` (the updates completed before it) is drawn
+    from, with config.rollout "cpp": plain arithmetic on (seed, update), so a resumed run needs
+    nothing saved to play the same games."""
+    return seed * 1_000_003 + update + _CPP_ROLLOUT_OFFSET
 
 
 @dataclass(frozen=True)
@@ -69,6 +83,8 @@ class Config:
     hidden: int = 256              # network size
     layers: int = 2
     arch: str = "mlp"              # ARCHS: the network's architecture (see make_net)
+    rollout: str = "python"        # ROLLOUTS: play the games in Python (rollout.py) or in C++
+                                   # (cpp_rollout.py, arch "mlp" only; same games, other draws)
     opponent: str = "random"       # OPPONENTS: who it trains and is scored against
     eval_every: int = 10           # updates between evaluations
     eval_games: int = 200          # games per evaluation
@@ -106,6 +122,10 @@ class Config:
         check_number(self, "entropy_coef", low=0)
         check_choice(self, "reward", REWARDS)
         check_choice(self, "arch", ARCHS)
+        check_choice(self, "rollout", ROLLOUTS)
+        if self.rollout == "cpp" and self.arch != "mlp":
+            raise ValueError(f"rollout 'cpp' runs only arch 'mlp' (the C++ inference code has no "
+                             f"{self.arch!r} network); use rollout 'python'")
         check_choice(self, "opponent", OPPONENTS)
         check_int(self, "learner_seats", low=1, high=ce.NUM_PLAYERS)
         weights = ("league_greedy", "league_past", "league_random")
@@ -247,13 +267,19 @@ class Trainer(abc.ABC):
     from update to update: a run that learns on mps, or resumes on another learn_device than it
     stopped on, drifts away from the CPU's run like another seed of it, and learns as well. The
     mps kernels themselves were deterministic where measured (M3 Pro, torch 2.15: reruns and
-    resumes on mps repeated the run bit for bit), but nothing guarantees that."""
+    resumes on mps repeated the run bit for bit), but nothing guarantees that.
+
+    rollout_threads is how many threads the C++ rollout (config.rollout "cpp") plays on; like
+    `device`, it changes the speed, not the results, and is not saved (ValueError unless it is
+    an int >= 1). The C++ rollout always plays the acting net's weights (exported from the CPU
+    copy)."""
 
     algorithm: ClassVar[str]            # its name, saved in (and checked against) checkpoints
     config_type: ClassVar[type[Config]]
 
     def __init__(self, config: Config, run_dir: str | Path, device: str = "cpu",
-                 learn_device: str | None = None):
+                 learn_device: str | None = None,
+                 rollout_threads: int = DEFAULT_ROLLOUT_THREADS):
         self.config: Config
         self.run_dir: Path
         self.net: PolicyNet         # the net that learns, on learn_device, with the optimizer
@@ -264,7 +290,12 @@ class Trainer(abc.ABC):
             raise TypeError(f"{type(self).__name__} needs a {self.config_type.__qualname__}, "
                             f"got a {type(config).__qualname__}")
         config.check()
+        if (not isinstance(rollout_threads, int) or isinstance(rollout_threads, bool)
+                or rollout_threads < 1):
+            raise ValueError(f"rollout_threads must be an integer of at least 1, got "
+                             f"{rollout_threads!r}")
         self.config = config
+        self.rollout_threads = rollout_threads
         self.run_dir = Path(run_dir)
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.device = torch.device(device)
@@ -306,6 +337,7 @@ class Trainer(abc.ABC):
         self.next_seed = config.train_first_seed  # board seed of the next batch's first game
         self.pool: list[int] = []  # the league's snapshots (their updates), oldest first
         self._past_nets: list[PolicyNet] = []  # reused for the past networks' weights
+        self._cpp_snapshots: dict[int, ce.MlpNet] = {}  # rollout "cpp": exported snapshots
 
         if checkpoint is not None:
             # Both hold CPU tensors (save()); loading copies them to the learner's device.
@@ -372,7 +404,9 @@ class Trainer(abc.ABC):
         config = self.config
         start = time.perf_counter()
 
-        if config.opponent == "league":
+        if config.rollout == "cpp":
+            episodes, league_stats = self._play_cpp()
+        elif config.opponent == "league":
             episodes, league_stats = self._play_league()
         else:
             # The Agent shares self.acting_net, so it plays with the weights as they are now.
@@ -425,8 +459,12 @@ class Trainer(abc.ABC):
             agents.append(Agent(self._past_net(k, weights), self.device, generator=generator))
         episodes = play_lineup(agents, lineups.lineup, first_seed=self.next_seed,
                                generator=self.bot_gen, record=True)
+        return episodes, self._league_stats(episodes, lineups)
+
+    def _league_stats(self, episodes: Episodes, lineups: league.Lineups) -> dict:
+        """A league batch's statistics for step()."""
         lineup = lineups.lineup
-        return episodes, {
+        return {
             "trajectories": episodes.trajectories,
             "pool": len(self.pool),
             "snapshots": list(lineups.snapshots),
@@ -434,6 +472,40 @@ class Trainer(abc.ABC):
             "past_seats": int((lineup >= 1).sum()),
             "random_seats": int((lineup == RANDOM).sum()),
         }
+
+    def _play_cpp(self) -> tuple[Episodes, dict]:
+        """This update's games in C++ (cpp_rollout.py), recorded, and their statistics for step():
+        the same lineups as the Python loop plays (against bots, or the league's), the current
+        net exported as the learner. Every sampled move is drawn from cpp_rollout_seed(seed,
+        update): nothing is drawn from the training generators."""
+        config = self.config
+        learner = export.to_cpp(self.acting_net)
+        seed = cpp_rollout_seed(config.seed, self.update)
+        if config.opponent != "league":
+            lineup = opponent_lineup(config.opponent, config.games_per_update)
+            episodes = cpp_rollout.play_lineup([learner], lineup, first_seed=self.next_seed,
+                                               seed=seed, threads=self.rollout_threads,
+                                               record=True)
+            return episodes, {}
+        lineups = league.draw_lineups(config, self.update, self.pool)
+        # The frozen copy of the current net (no snapshots yet) has the learner's weights, and
+        # the exported learner is a copy already: it serves as both.
+        nets = [learner] + [learner if snapshot is None else self._cpp_snapshot(snapshot)
+                            for snapshot in lineups.snapshots]
+        episodes = cpp_rollout.play_lineup(nets, lineups.lineup, first_seed=self.next_seed,
+                                           seed=seed, threads=self.rollout_threads, record=True)
+        return episodes, self._league_stats(episodes, lineups)
+
+    def _cpp_snapshot(self, update: int) -> "ce.MlpNet":
+        """Snapshot `update` of the pool, exported for C++. Snapshots never change, so each is
+        exported once and kept while it is in the pool's window (or is the one asked for)."""
+        if update not in self._cpp_snapshots:
+            net = self._past_net(0, league.load_snapshot(self.pool_dir, update))
+            self._cpp_snapshots[update] = export.to_cpp(net)
+        window = set(self.pool[-self.config.pool_window:]) | {update}
+        for old in [u for u in self._cpp_snapshots if u not in window]:
+            del self._cpp_snapshots[old]
+        return self._cpp_snapshots[update]
 
     def _past_net(self, k: int, weights: dict[str, torch.Tensor]) -> PolicyNet:
         """Network k of the ones kept for past (and frozen) weights, holding `weights` (copied
@@ -479,7 +551,8 @@ class Trainer(abc.ABC):
         """play_match against `opponent` (by default config.opponent; for "league", "greedy":
         beating the greedy bot is the goal) with config.eval_games games on its default seeds,
         sampling from the current net with a generator seeded from (config.seed, self.update),
-        so evaluation never disturbs the training generators."""
+        so evaluation never disturbs the training generators. With config.rollout "cpp" the
+        same games are played in C++, every draw from that seed."""
         if opponent is None:
             opponent = "greedy" if self.config.opponent == "league" else self.config.opponent
         # Own generators, seeded by plain arithmetic from (seed, update): evaluation draws
@@ -487,27 +560,40 @@ class Trainer(abc.ABC):
         # (which is what lets a resumed run match an uninterrupted one), and the same net at
         # the same update always evaluates the same way. The offsets keep these seeds away from
         # the training generators' (seed and seed + 1) and from each other's.
-        agent = self._eval_agent(self.acting_net, _EVAL_AGENT_OFFSET)
-        bot_gen = torch.Generator().manual_seed(self._eval_seed(_EVAL_BOT_OFFSET))
         # The default first_seed: the same evaluation boards every time, so differences between
         # evaluations come from the net, not from easier or harder boards.
+        if self.config.rollout == "cpp":  # one seed for all the draws, from (seed, update) too
+            episodes = cpp_rollout.play(export.to_cpp(self.acting_net), opponent,
+                                        self.config.eval_games,
+                                        seed=self._eval_seed(_EVAL_AGENT_OFFSET),
+                                        threads=self.rollout_threads)
+            return MatchResult.of(opponent, episodes)
+        agent = self._eval_agent(self.acting_net, _EVAL_AGENT_OFFSET)
+        bot_gen = torch.Generator().manual_seed(self._eval_seed(_EVAL_BOT_OFFSET))
         return play_match(agent, opponent, games=self.config.eval_games, generator=bot_gen)
 
     def evaluate_past(self) -> tuple[MatchResult, int] | None:
         """The current net against three copies of the newest snapshot in the pool that is at
         least config.eval_past_offset updates old, on evaluate()'s boards and seats (seat i % 4
-        of game i) with evaluate()'s generators' seeds (the snapshot samples with its own):
-        (the result, the snapshot's update), or None if the pool has no snapshot that old."""
+        of game i) with evaluate()'s generators' seeds (the snapshot samples with its own; in
+        C++, evaluate()'s one seed drives both): (the result, the snapshot's update), or None if
+        the pool has no snapshot that old."""
         old = [u for u in self.pool if u <= self.update - self.config.eval_past_offset]
         if not old:
             return None
         snapshot = old[-1]
-        past = self._past_net(0, league.load_snapshot(self.pool_dir, snapshot))
-        agents = [self._eval_agent(self.acting_net, _EVAL_AGENT_OFFSET),
-                  self._eval_agent(past, _EVAL_PAST_OFFSET)]
         games = self.config.eval_games
         lineup = np.ones((games, ce.NUM_PLAYERS), dtype=np.int64)  # the snapshot (agent 1) ...
         lineup[np.arange(games), np.arange(games) % ce.NUM_PLAYERS] = 0  # ... but seat i % 4
+        if self.config.rollout == "cpp":
+            nets = [export.to_cpp(self.acting_net), self._cpp_snapshot(snapshot)]
+            episodes = cpp_rollout.play_lineup(nets, lineup,
+                                               seed=self._eval_seed(_EVAL_AGENT_OFFSET),
+                                               threads=self.rollout_threads)
+            return MatchResult.of(f"update {snapshot}", episodes), snapshot
+        past = self._past_net(0, league.load_snapshot(self.pool_dir, snapshot))
+        agents = [self._eval_agent(self.acting_net, _EVAL_AGENT_OFFSET),
+                  self._eval_agent(past, _EVAL_PAST_OFFSET)]
         bot_gen = torch.Generator().manual_seed(self._eval_seed(_EVAL_BOT_OFFSET))
         episodes = play_lineup(agents, lineup, generator=bot_gen)
         return MatchResult.of(f"update {snapshot}", episodes), snapshot

@@ -84,8 +84,8 @@ def final_move_rewards(episodes: Episodes, rewards: np.ndarray) -> np.ndarray:
     last move, 0 after every other move. (With one learner seat per game, trajectory g is game
     g: game g's reward after the agent's last move in game g.)"""
     out = np.zeros(episodes.moves, dtype=np.float32)
-    # The moves are in the order they were played, so a trajectory's last move is its largest
-    # index.
+    # Each trajectory's moves are in the order they were played, so its last move is its
+    # largest index.
     last = np.full(episodes.trajectories, -1, dtype=np.int64)
     np.maximum.at(last, episodes.trajectory, np.arange(episodes.moves))
     played = last >= 0
@@ -103,14 +103,14 @@ def discounted_returns(rewards: np.ndarray, game: np.ndarray, games: int,
                                                 (G[m] = rewards[m] if there are none)
 
     rewards (M,) float: the reward the agent got right after move m. game (M,) int64: the game,
-    0 .. games - 1, that move m was made in. Moves are in the order they were played, the games'
-    moves interleaved (as in Episodes). M = 0 gives an empty array. Does not modify its
-    inputs. (The trainers pass Episodes' trajectories as the games: with several learner seats
-    in one game, each seat's moves are a "game" here.)"""
+    0 .. games - 1, that move m was made in. Each game's moves are in the order they were played;
+    the games' moves may be interleaved in any way (as in Episodes). M = 0 gives an empty array.
+    Does not modify its inputs. (The trainers pass Episodes' trajectories as the games: with
+    several learner seats in one game, each seat's moves are a "game" here.)"""
     returns = np.zeros(len(rewards), dtype=np.float32)
     # Walk backwards through the moves: when we reach move m, its game's next move has been
     # seen already, and later[g] holds that move's return. One running return per game,
-    # because the games' moves are interleaved.
+    # because the games' moves may be interleaved.
     later = np.zeros(games, dtype=np.float64)
     for m in range(len(rewards) - 1, -1, -1):
         g = game[m]

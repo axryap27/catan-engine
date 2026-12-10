@@ -1,0 +1,5 @@
+add_executable(test_infer test_infer.cpp)
+target_include_directories(test_infer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(test_infer PRIVATE catan::infer catan::belief Catch2::Catch2WithMain)
+target_compile_options(test_infer PRIVATE -Wall -Wextra -Wpedantic -Werror)
+catch_discover_tests(test_infer)

@@ -84,10 +84,10 @@ def td_errors(rewards: np.ndarray, values: np.ndarray, game: np.ndarray, games: 
 
     rewards (M,) float: the reward the agent got right after move m. values (M,) float: the
     critic's value at move m. game (M,) int64: the game, 0 .. games - 1, that move m was made
-    in. Moves are in the order they were played, the games' moves interleaved (as in Episodes).
-    M = 0 gives an empty array. Does not modify its inputs. (The trainers pass Episodes'
-    trajectories as the games: with several learner seats in one game, each seat's moves are a
-    "game" here.)"""
+    in. Each game's moves are in the order they were played, the games' moves interleaved in any
+    way (as in Episodes). M = 0 gives an empty array. Does not modify its inputs. (The trainers
+    pass Episodes' trajectories as the games: with several learner seats in one game, each
+    seat's moves are a "game" here.)"""
     deltas = np.zeros(len(rewards), dtype=np.float32)
     # Walk backwards, as in discounted_returns: when we reach move m, its game's next move has
     # been seen already, and next_value[g] holds that move's value (0 until then: after a game's

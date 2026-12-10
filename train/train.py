@@ -14,13 +14,16 @@ net or the random bot (--league-greedy, --league-past, --league-random), and eve
 greedy bot, and also against random bots and its own snapshot from --eval-past-offset updates
 earlier.
 
+--rollout cpp plays the games in C++ (catan_rl/cpp_rollout.py: the engine, the network and the
+bots on --rollout-threads threads, several times faster; MLP only), instead of the Python loop.
+
 Rerunning with the same --run resumes from its checkpoint, with the run's own settings: flags
 you leave out keep them, and a flag that changes one (other than --updates) is an error. Every
 Config field has a flag (--games-per-update, --lr, --reward win|vp, --entropy-coef, ...; a
 true/false setting takes true or false, 1 or 0, yes or no); see
-`train/train.py ALGORITHM --help` and catan_rl/trainer.py. --device, --learn-device and --threads
-(torch's CPU threads) are not settings of the run: they are not saved, and may differ on every
-resume.
+`train/train.py ALGORITHM --help` and catan_rl/trainer.py. --device, --learn-device, --threads
+(torch's CPU threads) and --rollout-threads (the C++ rollout's) are not settings of the run: they
+are not saved, and may differ on every resume.
 
 --device is where the games are played and --learn-device where the net learns from them (by
 default --device). Playing runs the net on a few rows at a time, which the CPU does fastest
@@ -32,7 +35,8 @@ times faster. On an Apple silicon Mac:
 Learning on the CPU is bit-for-bit reproducible, and so is resuming. mps rounds differently from
 the CPU, so a run learning there drifts away from the CPU's run like another seed of it, and
 learns as well; resuming on another --learn-device than the run stopped on does the same
-(catan_rl/trainer.py's Trainer).
+(catan_rl/trainer.py's Trainer). --rollout-threads changes only the speed: the C++ rollout plays
+the same games on any number of threads.
 """
 
 import argparse
@@ -50,7 +54,7 @@ ALGORITHMS: dict[str, type[trainer.Trainer]] = {
     "ppo": ppo.Trainer,
 }
 CHOICES = {"reward": trainer.REWARDS, "baseline": reinforce.BASELINES,
-           "opponent": trainer.OPPONENTS, "arch": trainer.ARCHS}
+           "opponent": trainer.OPPONENTS, "arch": trainer.ARCHS, "rollout": trainer.ROLLOUTS}
 HELP = {
     "updates": "total updates to train for (raise it and rerun to go on)",
     "games_per_update": "games played (and learned from) per update",
@@ -65,6 +69,8 @@ HELP = {
             "followed by an MLP (hidden and layers size that MLP)",
     "opponent": "who the agent trains and is evaluated against: three random or greedy bots, "
                 "or a league (self-play; evaluated against greedy bots)",
+    "rollout": "where the games are played: the Python loop, or C++ (arch mlp only; the same "
+               "games with other random draws, on --rollout-threads threads)",
     "eval_every": "updates between evaluations",
     "eval_games": "games per evaluation",
     "seed": "network init and every random generator",
@@ -134,6 +140,11 @@ def build_parser() -> argparse.ArgumentParser:
         sub.add_argument("--threads", type=int, default=None, help="torch CPU threads (default: "
                          "torch's own); like --device and --learn-device, not a setting of the "
                          "run")
+        sub.add_argument("--rollout-threads", type=int,
+                         default=trainer.DEFAULT_ROLLOUT_THREADS,
+                         help="threads the C++ rollout (--rollout cpp) plays on (default "
+                              "%(default)s); the games are the same on any number, so like "
+                              "--threads not a setting of the run")
         # One flag per Config field, typed from the dataclass (a bool through parse_bool).
         # SUPPRESS leaves a flag that wasn't given out of the parsed args, so main() can tell
         # "not given" from "given the default".
@@ -160,6 +171,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: --{name.replace('_', '-')} {getattr(args, name)}: {problem}",
                   file=sys.stderr)
             return 2
+    if args.rollout_threads < 1:
+        print(f"error: --rollout-threads must be at least 1, got {args.rollout_threads}",
+              file=sys.stderr)
+        return 2
     fields = dataclasses.fields(trainer_type.config_type)
     given = {f.name: getattr(args, f.name) for f in fields if hasattr(args, f.name)}
     try:
@@ -167,7 +182,8 @@ def main(argv: list[str] | None = None) -> int:
         # (and the Trainer rejects any difference but --updates). A new run starts from defaults.
         saved = trainer_type.saved_config(args.run)
         config = dataclasses.replace(saved or trainer_type.config_type(), **given)
-        run = trainer_type(config, args.run, args.device, args.learn_device)
+        run = trainer_type(config, args.run, args.device, args.learn_device,
+                           rollout_threads=args.rollout_threads)
     except ValueError as e:  # a bad setting, or a run directory these settings don't fit
         print(f"error: {e}", file=sys.stderr)
         return 2

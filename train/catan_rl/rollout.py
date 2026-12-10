@@ -1,9 +1,11 @@
 """Playing batches of games against bots and other networks, optionally recording every move the
 learner makes.
 
-play_lineup() is the one game loop: play_match (evaluate.py) measures with it and training
-learns from what it records. A lineup says who plays each seat of each game: a (games, 4) int64
-array of controller ids, RANDOM (random_actions), GREEDY (the C++ greedy bot,
+play_lineup() is the Python game loop: play_match (evaluate.py) measures with it and training
+learns from what it records. (cpp_rollout.py plays the same lineups in C++, for the MLP, and
+gives the same Episodes; the trainer uses it with config.rollout "cpp". check_lineup and
+lineup_trajectories are shared by both.) A lineup says who plays each seat of each game: a
+(games, 4) int64 array of controller ids, RANDOM (random_actions), GREEDY (the C++ greedy bot,
 VecGames.greedy_actions) or k >= 0: agents[k]. agents[0] is the learner, the network being
 measured or trained: its seats are the ones scored (and recorded, with record=True); every game
 has at least one. play() is the common lineup: the learner in seat i % 4 of slot i, so every
@@ -50,9 +52,14 @@ def random_actions(obs: np.ndarray, mask: np.ndarray,
 
 @dataclass(frozen=True)
 class Episodes:
-    """What happened in one batch of games: every move the learner made (M rows, in the order
-    they were played), how each game ended (G = games rows, by slot), and its trajectories (T
-    rows). All numpy arrays.
+    """What happened in one batch of games: every move the learner made (M rows), how each game
+    ended (G = games rows, by slot), and its trajectories (T rows). All numpy arrays.
+
+    Move order: each trajectory's moves are in the order they were played. How the games are
+    interleaved is up to whoever played them: play_lineup lists the moves step by step (moves
+    made in the same step: by slot), the C++ rollout (cpp_rollout.py) game by game. Nothing that
+    learns from Episodes depends on the interleaving: returns and advantages run along each
+    trajectory, and minibatches are shuffled.
 
     A trajectory is one learner seat in one game: that seat's moves, rewarded by that seat's own
     result. Game i's trajectories are its learner seats in turn order from seat i % 4, numbered
@@ -118,6 +125,53 @@ def opponent_lineup(opponent: str, games: int) -> np.ndarray:
     return lineup
 
 
+def check_lineup(lineup: np.ndarray, agents: int) -> np.ndarray:
+    """`lineup` as a new (games, 4) int64 array, checked for play_lineup with `agents` agents.
+    ValueError for no agents, a lineup that is not a (games >= 1, 4) integer array of controller
+    ids (RANDOM, GREEDY or 0 .. agents - 1), or a game with no learner seat (id 0)."""
+    lineup = np.asarray(lineup)
+    if agents == 0:
+        raise ValueError("need at least one agent (agents[0] is the learner)")
+    if (lineup.ndim != 2 or lineup.shape[0] < 1 or lineup.shape[1] != ce.NUM_PLAYERS
+            or not np.issubdtype(lineup.dtype, np.integer)):
+        raise ValueError(f"lineup must be a (games >= 1, {ce.NUM_PLAYERS}) integer array, got "
+                         f"shape {lineup.shape}, dtype {lineup.dtype}")
+    if lineup.min() < GREEDY or lineup.max() >= agents:
+        raise ValueError(f"lineup ids must be RANDOM ({RANDOM}), GREEDY ({GREEDY}) or an agent, "
+                         f"0 .. {agents - 1}; got {lineup.min()} .. {lineup.max()}")
+    learner = lineup == 0
+    if not learner.any(axis=1).all():
+        raise ValueError("every game needs a learner seat (id 0); slot(s) "
+                         f"{np.flatnonzero(~learner.any(axis=1)).tolist()} have none")
+    return lineup.astype(np.int64)
+
+
+@dataclass(frozen=True)
+class LineupTrajectories:
+    """How a lineup's learner seats are numbered as trajectories (Episodes): each game's
+    learner seats in turn order from seat i % 4, game by game."""
+
+    seat: np.ndarray   # (T,) int64: trajectory t's seat
+    game: np.ndarray   # (T,) int64: its game
+    index: np.ndarray  # (games, 4) int64: the trajectory of seat s in game i (-1: not the learner)
+    first: np.ndarray  # (games,) int64: each game's first trajectory
+
+
+def lineup_trajectories(lineup: np.ndarray) -> LineupTrajectories:
+    """The trajectories of a checked lineup (check_lineup): every game has a learner seat."""
+    games = len(lineup)
+    slots = np.arange(games, dtype=np.int64)
+    learner = lineup == 0
+    in_turn_order = (slots[:, None] + np.arange(ce.NUM_PLAYERS)) % ce.NUM_PLAYERS  # (G, 4)
+    learner_in_order = np.take_along_axis(learner, in_turn_order, axis=1)
+    seat = in_turn_order[learner_in_order]  # row by row: game by game
+    game = np.repeat(slots, learner_in_order.sum(axis=1))
+    index = np.full((games, ce.NUM_PLAYERS), -1, dtype=np.int64)
+    index[game, seat] = np.arange(len(seat))
+    first = np.flatnonzero(np.r_[True, game[1:] != game[:-1]])
+    return LineupTrajectories(seat=seat, game=game, index=index, first=first)
+
+
 def play(agent: Agent, opponent: str = "random", games: int = 64, first_seed: int = 1,
          standard_board: bool = False, generator: torch.Generator | None = None,
          record: bool = False) -> Episodes:
@@ -154,34 +208,13 @@ def play_lineup(agents: Sequence[Agent], lineup: np.ndarray, first_seed: int = 1
     order. The same arguments, agents and generator seeds give the same result. ValueError for
     no agents, a lineup that is not a (games >= 1, 4) integer array of controller ids, or a game
     with no learner seat."""
-    lineup = np.asarray(lineup)
-    if len(agents) == 0:
-        raise ValueError("need at least one agent (agents[0] is the learner)")
-    if (lineup.ndim != 2 or lineup.shape[0] < 1 or lineup.shape[1] != ce.NUM_PLAYERS
-            or not np.issubdtype(lineup.dtype, np.integer)):
-        raise ValueError(f"lineup must be a (games >= 1, {ce.NUM_PLAYERS}) integer array, got "
-                         f"shape {lineup.shape}, dtype {lineup.dtype}")
-    if lineup.min() < GREEDY or lineup.max() >= len(agents):
-        raise ValueError(f"lineup ids must be RANDOM ({RANDOM}), GREEDY ({GREEDY}) or an agent, "
-                         f"0 .. {len(agents) - 1}; got {lineup.min()} .. {lineup.max()}")
-    learner = lineup == 0
-    if not learner.any(axis=1).all():
-        raise ValueError("every game needs a learner seat (id 0); slot(s) "
-                         f"{np.flatnonzero(~learner.any(axis=1)).tolist()} have none")
+    lineup = check_lineup(lineup, len(agents))  # a copy: the caller's array is never touched
     start = time.perf_counter()
-    lineup = lineup.astype(np.int64)  # a copy: the caller's array is never touched
     games = len(lineup)
     slots = np.arange(games, dtype=np.int64)
-
-    # The trajectories: each game's learner seats in turn order from seat i % 4, game by game.
-    # traj[i, s] is the trajectory of seat s in slot i (-1: not a learner seat).
-    in_turn_order = (slots[:, None] + np.arange(ce.NUM_PLAYERS)) % ce.NUM_PLAYERS  # (G, 4)
-    learner_in_order = np.take_along_axis(learner, in_turn_order, axis=1)
-    trajectory_seat = in_turn_order[learner_in_order]  # row by row: game by game
-    trajectory_game = np.repeat(slots, learner_in_order.sum(axis=1))
-    traj = np.full((games, ce.NUM_PLAYERS), -1, dtype=np.int64)
-    traj[trajectory_game, trajectory_seat] = np.arange(len(trajectory_seat))
-    first = np.flatnonzero(np.r_[True, trajectory_game[1:] != trajectory_game[:-1]])
+    trajectories = lineup_trajectories(lineup)
+    trajectory_seat, trajectory_game = trajectories.seat, trajectories.game
+    traj, first = trajectories.index, trajectories.first
     seat = trajectory_seat[first]  # each game's first learner seat
 
     env = ce.VecGames(games, first_seed, standard_board)

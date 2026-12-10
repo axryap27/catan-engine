@@ -240,3 +240,48 @@ class VecGames:
         """(types (n,), args (n,)): the greedy baseline's choice for every game's decider."""
     def game(self, i: int) -> Game:
         """A copy of game i as a Game (auto_chance on), for inspection or rendering."""
+
+# ---- the network and the C++ rollout (infer/, selfplay/) ----
+
+MLP_FORMAT_VERSION: int  # 1: the weights file format of infer/include/catan/mlp.h
+
+class MlpNet:
+    """A policy network run in C++ (infer/mlp.h): the MLP of train/catan_rl/policy.py
+    (log1p, layers x [Linear, LayerNorm, ReLU], a Linear head to MASK_SIZE logits; with a value
+    head if the file has one), read from the bytes train/catan_rl/export.py writes. It holds
+    its own copy of the weights. Raises ValueError, saying why, for a file of another format
+    version, encode version, OBS_SIZE or MASK_SIZE, of the wrong length for its shape, or with
+    a weight that is not finite."""
+
+    def __init__(self, weights: bytes) -> None: ...
+    @property
+    def hidden(self) -> int: ...
+    @property
+    def layers(self) -> int: ...
+    @property
+    def has_value(self) -> bool: ...
+    def forward(self, obs: npt.NDArray[np.uint8]) -> tuple[
+            npt.NDArray[np.float32], npt.NDArray[np.float32] | None]:
+        """(logits (B, MASK_SIZE), value (B,) or None without a value head) for obs, a uint8
+        array (B, OBS_SIZE). Equal to torch's forward pass to float rounding (about 1e-6)."""
+
+def rollout(nets: list[MlpNet], lineup: npt.ArrayLike, first_seed: int = 1,
+            standard_board: bool = False, seed: int = 0, threads: int = 1,
+            record: bool = True, trace: bool = False) -> dict:
+    """Plays len(lineup) games to the end in C++ (selfplay/rollout.h), on `threads` threads,
+    with the GIL released. Seat s of game i is played by controller lineup[i, s]: -2 the greedy
+    bot, -1 the random bot (a uniformly random legal type, then argument), k >= 0 nets[k],
+    sampling from actions.py's move distribution; nets[0] is the learner. Game i is a Game on
+    board seed first_seed + i, observed and resolved exactly as Game and VecGames do. Every
+    sampled move is drawn from (seed, i, decision number) with the engine's counter-based RNG,
+    so the result does not depend on `threads`.
+
+    Returns a dict of numpy arrays. The learner's moves (M rows, only with record; game by
+    game, each game's in play order): "obs" (M, OBS_SIZE) uint8, "mask" (M, MASK_SIZE) uint8,
+    "types", "args", "game", "seat" (M,) int64, "log_prob" (M,) float32 (log P(move) under
+    nets[0]). Per game: "winner" (G,) int8 (-1: the turn cap ended it), "vp" (G, 4) int64 (true
+    final VP), "turns" (G,) int64. "decisions": the learner's moves (an int, recorded or not).
+    With trace, every player decision of every game (game by game, in play order):
+    "trace_game", "trace_seat", "trace_controller", "trace_type", "trace_arg" int64 and
+    "trace_log_prob" float32 (under the controller's net; NaN for a bot). ValueError for no
+    nets, a lineup that is not a (games >= 1, 4) integer array of known ids, or threads < 1."""

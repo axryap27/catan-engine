@@ -1,0 +1,6 @@
+add_executable(test_rollout test_rollout.cpp)
+# mlp_testing.h: the weights-file writer and random nets, shared with infer/tests.
+target_include_directories(test_rollout PRIVATE ${PROJECT_SOURCE_DIR}/infer/tests)
+target_link_libraries(test_rollout PRIVATE catan::selfplay Catch2::Catch2WithMain)
+target_compile_options(test_rollout PRIVATE -Wall -Wextra -Wpedantic -Werror)
+catch_discover_tests(test_rollout)

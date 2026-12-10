@@ -3,7 +3,8 @@
 // Game wraps one game: board, full state, every observer's belief and the seed that resolves
 // chance. VecGames is a vector of the same struct with batched stepping and encoding. All
 // rules, masks, belief tracking, encoding, text and the greedy baseline are the C++ libraries;
-// this file converts types and validates arguments (ValueError for anything bad).
+// this file converts types and validates arguments (ValueError for anything bad). The network
+// and the C++ rollout (MlpNet, rollout) are bound in rollout.cpp.
 #include <pybind11/native_enum.h>
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
@@ -32,6 +33,10 @@
 namespace py = pybind11;
 using namespace std;
 using namespace catan;
+
+namespace catan_bind {
+void bind_rollout(py::module_& m);  // rollout.cpp: MlpNet and rollout()
+}
 
 namespace {
 
@@ -696,6 +701,7 @@ PYBIND11_MODULE(catan_engine, m) {
     bind_event(m);
     bind_game(m);
     bind_vec_games(m);
+    catan_bind::bind_rollout(m);
 
     m.def("random_below", random_below_arg, py::arg("seed"), py::arg("stream"), py::arg("index"),
           py::arg("bound"), "The engine's counter-based RNG: uniform in [0, bound).");

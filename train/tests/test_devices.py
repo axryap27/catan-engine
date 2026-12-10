@@ -111,6 +111,31 @@ def checkpoint_tensors(path: Path) -> list[torch.Tensor]:
     return found
 
 
+# ---- the C++ rollout with a learner of its own ------------------------------------------------------
+
+@pytest.mark.parametrize("name", algorithms("ppo", "ppo-league"))
+def test_cpp_rollout_with_two_nets_is_the_one_net_run(tmp_path, name):
+    """rollout "cpp" plays (and evaluates) the acting net, exported each update: with a learner
+    on another device the whole run is still the one-net run, bit for bit."""
+    one = make(name, tmp_path / "one", rollout="cpp")
+    two = make(name, tmp_path / "two", "cpu", TWO_NETS, rollout="cpp")
+    one.run(log=None)
+    two.run(log=None)
+    assert [untimed(m) for m in read_metrics(two.run_dir)] == [
+        untimed(m) for m in read_metrics(one.run_dir)]
+    assert_same_weights(two.net, one.net)
+    assert_same_weights(two.acting_net, one.net)
+
+
+@needs_mps
+@pytest.mark.parametrize("name", algorithms("ppo", "ppo-league"))
+def test_cpp_rollout_learning_on_mps_trains_and_keeps_the_nets_in_step(tmp_path, name):
+    trainer = make(name, tmp_path, "cpu", "mps", rollout="cpp")
+    trainer.run(log=None)
+    assert trainer.update == SMALL["updates"]
+    assert_acting_net_is_the_learners(trainer)
+
+
 # ---- one device: one net -------------------------------------------------------------------------
 
 def test_by_default_one_device_plays_and_learns_with_one_net(tmp_path):

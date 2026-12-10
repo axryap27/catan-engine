@@ -19,8 +19,9 @@ if(CATAN_BUILD_PYTHON)
     )
     FetchContent_MakeAvailable(pybind11)
 
-    pybind11_add_module(catan_engine python/module.cpp)
-    target_link_libraries(catan_engine PRIVATE catan::text catan::encode catan::eval)
+    pybind11_add_module(catan_engine python/module.cpp python/rollout.cpp)
+    target_link_libraries(catan_engine PRIVATE catan::text catan::encode catan::eval
+                          catan::selfplay)
     target_compile_options(catan_engine PRIVATE -Wall -Wextra -Wpedantic -Werror)
 
     # Type stubs next to the built module, so editors and type checkers find them.
