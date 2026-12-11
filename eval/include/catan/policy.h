@@ -3,6 +3,7 @@
 #include <memory>
 
 #include "catan/action.h"
+#include "catan/belief.h"
 #include "catan/board.h"
 #include "catan/decision.h"
 #include "catan/state.h"
@@ -26,6 +27,18 @@ public:
     // and randomization, so choices are deterministic given the game seed.
     virtual Action choose(const Board& board, const GameState& state, const Decision& d,
                           uint64_t rng) = 0;
+
+    // The same choice, given what the seats have observed of the cards they cannot see:
+    // `belief` is tracked from every event of the game so far (play_game does), and may be read
+    // only in the deciding seat's row of `hand` and in its public counters, like `state`.
+    // Policies that need it (search/'s network and search players, which encode it) override
+    // this; the others ignore it, which is the default.
+    virtual Action choose_with_belief(const Board& board, const GameState& state,
+                                      const BeliefState& belief, const Decision& d,
+                                      uint64_t rng) {
+        (void)belief;
+        return choose(board, state, d, rng);
+    }
 };
 
 // Uniform over legal actions (nth_legal with rng % n_legal).

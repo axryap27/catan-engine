@@ -153,6 +153,52 @@ double move_log_prob(const float* logits, const uint8_t* mask, Phase phase, int 
     return log_prob + arg_part;
 }
 
+Action top_move(const float* logits, const uint8_t* mask, Phase phase) {
+    // First maximum over the legal entries of a stretch, -1 if none is legal.
+    const auto argmax = [](const float* l, const uint8_t* m, int n) {
+        int best = -1;
+        for (int i = 0; i < n; ++i) {
+            if (m[i] && (best < 0 || l[i] > l[best])) best = i;
+        }
+        return best;
+    };
+    const int type = argmax(logits + MASK_TYPE, mask + MASK_TYPE, NUM_ACTION_TYPES);
+    if (type < 0) throw logic_error("top_move: no legal type");
+    Action a{static_cast<ActionType>(type), 0};
+    const ArgSection section = arg_section(phase, type);
+    if (section.size == 0) return a;
+    const int arg = argmax(logits + section.offset, mask + section.offset, section.size);
+    if (arg < 0) throw logic_error("top_move: a legal type with no legal argument");
+    a.arg = static_cast<uint8_t>(arg);
+    return a;
+}
+
+int legal_move_probs(const float* logits, const uint8_t* mask, Phase phase, Action* moves,
+                     double* probs) {
+    double p_type[NUM_ACTION_TYPES];
+    const Softmax types = softmax(logits + MASK_TYPE, mask + MASK_TYPE, NUM_ACTION_TYPES, p_type);
+    int n = 0;
+    for (int t = 0; t < NUM_ACTION_TYPES; ++t) {
+        if (!mask[MASK_TYPE + t]) continue;
+        const double pt = p_type[t] / types.total;
+        const ArgSection section = arg_section(phase, t);
+        if (section.size == 0) {
+            moves[n] = {static_cast<ActionType>(t), 0};
+            probs[n++] = pt;
+            continue;
+        }
+        double p_arg[MAX_ENTRIES];
+        const Softmax args =
+            softmax(logits + section.offset, mask + section.offset, section.size, p_arg);
+        for (int i = 0; i < section.size; ++i) {
+            if (!mask[section.offset + i]) continue;
+            moves[n] = {static_cast<ActionType>(t), static_cast<uint8_t>(i)};
+            probs[n++] = pt * (p_arg[i] / args.total);
+        }
+    }
+    return n;
+}
+
 Action uniform_legal_move(const uint8_t* mask, Phase phase, uint64_t r_type, uint64_t r_arg) {
     const int types = count_set(mask + MASK_TYPE, NUM_ACTION_TYPES);
     if (types == 0) throw logic_error("uniform_legal_move: no legal type");

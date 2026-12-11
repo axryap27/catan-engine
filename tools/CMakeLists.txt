@@ -9,5 +9,5 @@ target_link_libraries(catan_bench PRIVATE catan::eval catan::encode Threads::Thr
 target_compile_options(catan_bench PRIVATE -Wall -Wextra -Wpedantic -Werror)
 
 add_executable(catan_match catan_match.cpp)
-target_link_libraries(catan_match PRIVATE catan::eval)
+target_link_libraries(catan_match PRIVATE catan::search catan::eval)
 target_compile_options(catan_match PRIVATE -Wall -Wextra -Wpedantic -Werror)

@@ -49,6 +49,21 @@ SampledMove sample_move(const float* logits, const uint8_t* mask, Phase phase, d
 // log P(type, arg) of a legal move (what actions.log_prob_entropy gives it), in double.
 double move_log_prob(const float* logits, const uint8_t* mask, Phase phase, int type, int arg);
 
+// The network's top move, actions.mode: the legal type with the largest logit, then that type's
+// legal argument with the largest logit (arg 0 for a type without one); ties go to the lower
+// index, as torch's argmax gives them. Not always the single most likely move: a type whose
+// probability is spread over many arguments can win the first choice.
+Action top_move(const float* logits, const uint8_t* mask, Phase phase);
+
+// The most legal moves a decision can have: every head entry at once (225, MASK_SIZE) bounds it.
+inline constexpr int MAX_LEGAL_MOVES = 256;
+
+// Every legal move with its probability P(type, arg), in nth_legal's order (by type, then arg
+// ascending), into moves[] and probs[] (room for MAX_LEGAL_MOVES each). Returns their number.
+// The probabilities are those of move_log_prob, computed once per softmax.
+int legal_move_probs(const float* logits, const uint8_t* mask, Phase phase, Action* moves,
+                     double* probs);
+
 // The random bot of train/catan_rl/rollout.py (actions.uniform_legal_np): a uniformly random
 // legal type (r_type % the number of legal types), then a uniformly random legal argument of its
 // section (r_arg % their number); arg 0 for a type without one. Not the C++ random policy of

@@ -507,3 +507,60 @@ TEST_CASE("uniform_legal_move: a uniform legal type, then a uniform legal argume
         }
     }
 }
+
+TEST_CASE("legal_move_probs lists nth_legal's moves with move_log_prob's probabilities") {
+    const Mlp net = parse_tensors(random_tensors(13, 16, 1, false, 3.0f));
+    Mlp::Scratch scratch;
+    Action moves[MAX_LEGAL_MOVES];
+    double probs[MAX_LEGAL_MOVES];
+    for (const Position& p : some_positions()) {
+        float logits[MASK_SIZE];
+        net.forward(p.obs.data(), logits, nullptr, scratch);
+        const int n = legal_move_probs(logits, p.mask.data(), p.phase, moves, probs);
+        REQUIRE(n == count_legal(p.decision.mask, p.decision.phase));
+        double total = 0;
+        for (int i = 0; i < n; ++i) {
+            const Action a = nth_legal(p.decision.mask, p.decision.phase, i);
+            REQUIRE(moves[i].type == a.type);
+            REQUIRE(moves[i].arg == a.arg);
+            const double lp = move_log_prob(logits, p.mask.data(), p.phase, idx(a.type), a.arg);
+            REQUIRE(fabs(probs[i] - exp(lp)) < 1e-12);
+            total += probs[i];
+        }
+        REQUIRE(fabs(total - 1) < 1e-9);
+    }
+}
+
+TEST_CASE("top_move takes the largest legal type logit, then its largest legal argument") {
+    // Fixed: types ROAD 0.5, CITY -0.25, BUY_DEV 1.0, END_TURN 0 (illegal entries 50).
+    Fixed f;
+    Action a = top_move(f.logits, f.mask.data(), Phase::MAIN);
+    CHECK((a.type == ActionType::BUY_DEV && a.arg == 0));
+    f.logits[MASK_TYPE + idx(ActionType::BUY_DEV)] = -1.0f;
+    a = top_move(f.logits, f.mask.data(), Phase::MAIN);
+    CHECK((a.type == ActionType::BUILD_ROAD && a.arg == 10));  // edges 3: 0, 10: 1.5, 40: -1
+    // A tie between ROAD and CITY goes to the lower type, although CITY's best move is now the
+    // single most likely one (0.35 * 0.88 against 0.35 * 0.77): the type is chosen first.
+    f.logits[MASK_TYPE + idx(ActionType::BUILD_CITY)] = 0.5f;
+    a = top_move(f.logits, f.mask.data(), Phase::MAIN);
+    CHECK((a.type == ActionType::BUILD_ROAD && a.arg == 10));
+
+    const Mlp net = parse_tensors(random_tensors(14, 16, 1, false, 3.0f));
+    Mlp::Scratch scratch;
+    for (const Position& p : some_positions()) {
+        float logits[MASK_SIZE];
+        net.forward(p.obs.data(), logits, nullptr, scratch);
+        const Action m = top_move(logits, p.mask.data(), p.phase);
+        REQUIRE(is_legal(p.decision.mask, p.decision.phase, m));
+        // No legal type has a larger logit, nor any legal argument of the type's section.
+        for (int t = 0; t < NUM_ACTION_TYPES; ++t) {
+            if (p.mask[MASK_TYPE + t]) {
+                REQUIRE(logits[MASK_TYPE + t] <= logits[MASK_TYPE + idx(m.type)]);
+            }
+        }
+        const ArgSection s = arg_section(p.phase, idx(m.type));
+        for (int i = 0; i < s.size; ++i) {
+            if (p.mask[s.offset + i]) REQUIRE(logits[s.offset + i] <= logits[s.offset + m.arg]);
+        }
+    }
+}

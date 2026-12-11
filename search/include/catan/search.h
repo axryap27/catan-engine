@@ -1,0 +1,169 @@
+#pragma once
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+#include "catan/action.h"
+#include "catan/belief.h"
+#include "catan/board.h"
+#include "catan/decision.h"
+#include "catan/network.h"
+#include "catan/state.h"
+
+// Look-ahead search for one decision, guided by a policy-value network (infer's Network):
+// single-observer information-set Monte Carlo tree search (SO-ISMCTS; Cowling, Powley and
+// Whitehouse 2012) over determinizations, with AlphaZero's PUCT selection, the network's move
+// probabilities as priors and its value head at the leaves.
+//
+// Why one information-set tree rather than PIMC (one tree per determinization). Every player
+// action in this engine is public; what is hidden is only the hands, the deck, and two chance
+// outcomes (the card of a development draw, the resource of a steal). So the searcher's
+// information sets after any sequence of public moves and outcomes it sees are exactly the nodes
+// of one tree keyed by those moves and outcomes, the same tree for every determinization; only
+// which opponent moves are legal varies with the dealt hands. One tree pools every simulation's
+// statistics, where PIMC splits the budget (512 simulations over 8 determinizations is 64 per
+// tree). And the searcher's own nodes, where its choices are made, have the same observation in
+// every determinization, so their priors and its own value are exact; a PIMC tree's searcher
+// instead plays every move below the root knowing the dealt hands (strategy fusion), choosing a
+// robber hex or a steal victim it could not have chosen.
+//
+// The tree. A node is a point where the searcher sees something branch: a decision (any seat's;
+// its edges are moves) or a chance event whose outcome the searcher observes: dice, its own
+// development draws, steals it takes part in (edges are outcomes). Chance it cannot observe (an
+// opponent's draw, a steal between two opponents) is sampled from the determinization and passed
+// through without a node: the searcher cannot tell those outcomes apart, so they are one
+// information set. The same path of edges can reach different kinds of point in different
+// determinizations (a hidden VP card ends the game in one, a monopoly takes more cards in
+// another), so a node is keyed by its path and its (kind, seat, phase).
+//
+// A simulation takes determinization i % determinizations (resample_hidden from the searcher's
+// belief, seeds counter-based), and descends from the root. At a decision of seat p with at least
+// two legal moves it picks, among the moves legal in this determinization,
+//
+//     argmax_a  Q_p(a) + c_puct P(a) sqrt(A(a)) / (1 + N(a))
+//
+// where Q_p(a) is p's mean backed-up value through a (unvisited: the node's mean for p, first-play
+// urgency), N(a) its visits, and A(a) the node's visits in which a was legal: the parent's visit
+// count when every determinization allows a, the subset-armed bandit's count when they disagree
+// (opponents' legal moves depend on their dealt hands). P is the network's two-part move
+// probability (sample.h) from p's own observation, renormalized over the moves legal now; it is
+// computed the first time the node is reached with a choice, so at an opponent's node it comes
+// from that first determinization's deal (an approximation; at the searcher's nodes it is exact).
+// Forced decisions are passed through; chance outcomes are sampled from the determinization's
+// true distribution (dice, its deck, the victim's dealt hand).
+//
+// The simulation ends at the first decision with a choice whose node has no network output yet
+// (only the searcher's, unless opponents are searched too), or at the end of the game, and backs
+// up one value per seat:
+//   * at the end of the game: 1 for the winner, 0 for the others (all 0 at the turn cap);
+//   * Leaf::VALUE: each seat's value head from its own observation of the determinized state
+//     (seat q's belief there is the searcher's, with q's own dealt hand exact:
+//     resampled_belief), clamped to [0, 1]; with value_share, divided by their sum. The value
+//     head estimates the seat's (discounted) chance of winning. One forward pass is the
+//     decider's, which also gives the node's priors; the other seats' cost one each, and are
+//     computed only when opponents are searched (or value_share asks for them);
+//   * Leaf::GREEDY_ROLLOUT / NETWORK_ROLLOUT: the game played out to its end by the greedy bot,
+//     or by the network sampling its moves, in every seat (the decider's forward pass still
+//     gives the node's priors).
+//
+// Opponents.
+//   * OpponentModel::POLICY: an opponent's move is drawn from the network's priors at its node
+//     (one forward pass from its observation, the first time the node is reached with a
+//     choice), so only the searcher searches, and leaves are always the searcher's own
+//     decisions. That matters for the value head, which was trained only on positions where its
+//     observer is the one to move: read there, it is in its training distribution.
+//   * OpponentModel::NETWORK: opponents searched like the searcher, each maximizing its own
+//     value (max^n), so every leaf needs all four values, three of them (and at an opponent's
+//     leaf, the searcher's own) read where the observer is not the one to move.
+//   * OpponentModel::GREEDY: eval's greedy bot plays the opponents (no node): opponent-model
+//     exploitation, sound only against that bot, and reported apart.
+//
+// The choice: the root move with the most visits (ties: the larger prior, then nth_legal's
+// order), or with temperature T > 0 one drawn with probability proportional to N^(1/T). With at
+// most 1 simulation nothing below the root is visited, so the search is skipped and the result
+// is the network's top move (top_move): the plain network player. A forced decision is returned
+// without a forward pass.
+//
+// No cheating. run() is handed the true state (the driver's), but first copies out of it what
+// the searcher may know, the public state and its own cards, and out of the belief only the
+// searcher's row; everything after reads those copies. A different deal of the hidden cards
+// consistent with the searcher's observations therefore gives bit-for-bit the same search
+// (test_search checks this).
+//
+// Determinism. A search runs on one thread; every random draw is random_u64(seed, stream, n)
+// with a counter n: determinization k resamples with random_u64(seed, 7, k), simulation i draws
+// its chance outcomes and rollout moves from key random_u64(seed, 8, i), and the temperature
+// draw is random_u64(seed, 9, 0). The same inputs and seed give the same result on any thread
+// (streams 7..9 follow rng.h's 1..5 and selfplay's 6).
+
+namespace catan {
+
+enum class OpponentModel : uint8_t {
+    NETWORK,  // opponents searched with the network's priors and their own values (max^n)
+    POLICY,   // opponents' moves drawn from the network's priors; only the searcher searches
+    GREEDY,   // opponents play the greedy bot: opponent-model exploitation
+};
+
+enum class Leaf : uint8_t {
+    VALUE,            // the value head, from every seat's own observation
+    GREEDY_ROLLOUT,   // play the determinized game to its end with the greedy bot in every seat
+    NETWORK_ROLLOUT,  // ... with the network sampling its moves in every seat
+};
+
+// The defaults are the best of a sweep against 3 greedy bots with the PPO network of
+// clone-tiles-ppo (README: Search). c_puct is small because the value head's numbers are: a
+// discounted chance of winning, mostly 0.05 to 0.5, so moves differ by hundredths. Rollout
+// leaves (0 or 1 per simulation) want a larger one, about 0.5.
+struct SearchConfig {
+    int simulations = 128;      // per searched decision; 0 or 1: the network's top move
+    int determinizations = 8;   // hidden deals; simulation i uses deal i % determinizations
+    double c_puct = 0.05;       // exploration weight
+    double temperature = 0;     // 0: most visited root move; else sample by N^(1/T)
+    OpponentModel opponents = OpponentModel::NETWORK;
+    Leaf leaf = Leaf::VALUE;
+    bool value_share = false;   // leaf values divided by their sum over the seats
+};
+
+// One root move after a search.
+struct RootMove {
+    Action action{};
+    double prior = 0;      // P(move) from the searcher's observation
+    uint32_t visits = 0;
+    // Every seat's mean backed-up value through it (0 if unvisited); the searcher's is
+    // value[d.player].
+    std::array<double, NUM_PLAYERS> value{};
+};
+
+struct SearchResult {
+    Action action{};
+    bool forced = false;   // one legal move: returned without a forward pass
+    int simulations = 0;   // simulations run (0 when forced or with simulations <= 1)
+    int evaluations = 0;   // network forward passes (rollouts' included)
+    int nodes = 0;         // tree nodes built
+    int max_depth = 0;     // most nodes on one simulation's path, the leaf included
+    std::vector<RootMove> root;  // the root's legal moves in nth_legal's order (searched only)
+};
+
+class Search {
+public:
+    // std::invalid_argument for a negative budget, determinizations < 1, a negative c_puct or
+    // temperature, or value leaves with a net that has no value head. `net` must outlive this.
+    Search(const Network& net, const SearchConfig& config);
+    ~Search();
+    Search(const Search&) = delete;
+    Search& operator=(const Search&) = delete;
+
+    const SearchConfig& config() const;
+
+    // Chooses d.player's move in `state` (d = next_decision(board, state), a PLAYER decision).
+    // Reads only what d.player may know (see above). The result's action is legal in d.mask.
+    SearchResult run(const Board& board, const GameState& state, const BeliefState& belief,
+                     const Decision& d, uint64_t seed);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace catan

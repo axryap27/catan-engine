@@ -27,6 +27,8 @@ cmake --preset release && cmake --build --preset release
 
 build/release/tools/catan_sim 42 --board                # play one random game, print events + final board
 build/release/tools/catan_match greedy random 250       # match over 250 seeds, win rates with 95% CIs
+build/release/tools/catan_match net:w.tiles greedy 1000 --threads 4 --1v3      # a network's top move
+build/release/tools/catan_match search:w.tiles:128 greedy 250 --threads 4 --1v3   # look-ahead search
 build/release/tools/catan_bench 50000 --sweep           # throughput and scaling across threads
 build/release/tools/catan_bench 20000 --policy greedy --latency   # per-decision latency percentiles
 build/release/tools/catan_bench 20000 --encode --latency          # adds belief tracking + encoding
@@ -81,6 +83,32 @@ With `--rollout cpp` the games are played in C++ instead of the Python loop: the
 
 **RL progress.** Every training number below comes from a spec in `train/sweeps/` (200-game evaluations unless noted; a 95% interval is about ±6 points at 75%, ±1.5 at 2%). Against 3 random bots, the untrained network wins about 26% (chance is 25%). After 100 updates, over 3 seeds: REINFORCE 76.0% ± 4.0, actor-critic (a learned estimate of each position's chance of winning) 77.5% ± 1.0, GAE (scoring each move by how that estimate changed right after it) 79.7% ± 2.4, and PPO, which reuses each batch for several clipped gradient steps, 95.7% ± 0.8, past 80% by update 20-30. Against 3 greedy bots, PPO rewarded only for winning never wins, so it learns nothing; rewarded by victory points it climbs from 2.4 to 4.8 VP but wins only 1-2% (best of a 2-seed sweep over learning rate and batch size; an entropy bonus didn't help). In a self-play league, where each opponent seat is a greedy bot or a past snapshot of the network, PPO learns from wins alone: in 300 updates it reaches 80-91% against random bots and about 3x the greedy wins of training against greedy bots alone, still only 1-4%. An attention-over-tiles network (`--arch tiles`, 270k weights against the MLP's 728k) learns as fast per update and generalizes better to unseen boards, at about 2.4x the CPU cost per update (in C++ its games cost about 1.8x the MLP's per decision). Starting from a clone of the greedy bot gets past it. Behavior cloning (`train/imitate.py`) gives a tiles network that picks greedy's move on 84.6% of held-out decisions and wins 9.2% against 3 greedy bots (14.3% playing its top move; 2000 games each). PPO from that clone, rewarded only for winning, rises to about 24% by update 350 and holds there through update 1000, over 2 seeds (`clone-tiles-ppo.json`; 25% is parity, since the network plays every seat equally often). On 2000 fresh boards per seed, the final networks win 26.9% and 25.2% sampling their moves, and 28.6% and 27.1% playing their top move: 27.9% [26.5, 29.3] pooled, a small but clear edge over greedy. Online cloning (`fit --online`: fresh greedy games streamed while training on the GPU) raises the clone itself to 89.6% match and 14.1% / 20.2% wins; PPO from it (`online-clone-ppo.json`, 2 seeds per setting, scored by `train/evaluate.py` on 2000 paired boards): with 128 games per update it ends at 29.4-29.5% playing its top move (an entropy bonus: 29.6-30.6%, no clear gain), but with 512 games per update it reaches **37.8% and 38.3% top move** (35.4% and 34.4% sampling) in 300 updates: +9 to +10 points over the previous best on the same boards, with each greedy bot down to about 21%. Bigger batches matter once the start is competent: the win-only signal is noisy, and averaging 4x the games per step finds edges 128 games can't. A self-play league started from that net (`league-from-ppo.json`: 25% or 50% greedy seats, the rest past snapshots, 300 updates, 2 seeds) did not improve it: 35.6-38.0% top move against greedy, 0 to 3.5 points below its start, and about 25% against its own snapshot from 50 updates earlier.
 
+**Search.** `search/` adds look-ahead at evaluation time: information-set MCTS (one tree over what the searcher can tell apart, its simulations spread over deals of the hidden cards drawn from its belief), PUCT with the network's move probabilities as priors and its value head at the leaves, opponents searched with their own values (max^n). `search/include/catan/search.h` explains the design and why one tree beats one tree per deal here. The searcher copies out only the public state, its own cards and its own belief row before doing anything else; a test redeals every hidden card consistently with its observations and requires the same search, bit for bit. `catan_match` plays `net:<weights>` and `search:<weights>:<sims>` players. Against 3 greedy bots, with the network of `runs/clones/ppo512_s1_u600` exported by `export.py`, on boards 1.. in every seat (Wilson 95% intervals; "paired" is the difference from the top move on the same boards and seats, its interval clustered by board; time per move with a choice on 4 threads of an M3 Pro):
+
+| player | games | win % | vs top move, paired | ms / move | forward passes / move |
+|---|---|---|---|---|---|
+| network, sampled move | 4000 | 37.2 [35.7, 38.7] | -0.7 ± 1.7 | 0.03 | 1 |
+| network, top move | 4000 | 37.9 [36.4, 39.4] | | 0.03 | 1 |
+| search, 32 simulations | 4000 | 42.6 [41.1, 44.1] | +4.7 ± 1.7 | 4.7 | 125 |
+| search, 128 | 2000 | 44.8 [42.6, 46.9] | +6.5 ± 2.5 | 17.0 | 496 |
+| search, 512 (time on 8 threads; 54.5 ms on 2) | 1000 | 45.5 [42.4, 48.6] | +8.0 ± 3.7 | 66.5 | 1972 |
+| search, 128, opponents drawn from the network's policy | 1000 | 45.5 [42.4, 48.6] | +8.0 ± 3.4 | 37.1 | 994 |
+| search, 128, opponents played by the greedy bot (exploits the opponent) | 1000 | 47.0 [43.9, 50.1] | +9.5 ± 3.6 | 5.9 | 121 |
+
+What helped, at 32 simulations on boards 100001-100250 (1000 games each, chosen there so the table above is not tuned on its own boards), with the earlier `clone-tiles-ppo` seed-0 network (top move 30.5%; on the stronger network c = 0.05, 0.1 and 0.25 give +2.6, +1.8, +2.7):
+
+| change | win % | vs top move, paired |
+|---|---|---|
+| c_puct 2 / 1 / 0.5 / 0.25 | 31.8 / 31.7 / 32.9 / 33.2 | +1.3 / +1.2 / +2.4 / +2.7 |
+| c_puct 0.1 / **0.05** / 0.02 / 0.01 | 34.5 / **36.0** / 32.6 / 27.4 | +4.0 / **+5.5** / +2.1 / -3.1 (± 3.5) |
+| determinizations 1 / 8 / 32 (c 0.05) | 36.5 / 36.0 / 35.3 | +6.0 / +5.5 / +4.8 |
+| greedy-rollout leaves instead of the value head, c 0.5 / 0.05 | 34.6 / 22.6 | +4.1 / -7.9 |
+| leaf values shared out (divided by their sum), c 0.5 | 32.7 | +2.2 (value head alone +2.4) |
+| opponents drawn from the policy, c 0.1 / 0.05; at 128 simulations | 35.0 / 34.9; 36.8 | +4.5 / +4.4; +6.3 (max^n at 128: +5.3) |
+| opponents played by the greedy bot (exploitation), c 0.05 | 36.5 | +6.0, at 1.2 ms a move |
+
+The value head is what search adds: the exploration constant must be small (0.05), because the head's numbers are a discounted chance of winning, mostly 0.05 to 0.5, so good and bad moves differ by hundredths; at the usual 1-2 search barely leaves the network's priors, and below 0.02 it trusts single noisy evaluations. Playouts to the end of the game by the greedy bot score 0 or 1 and need the larger constant. Determinizations do not matter at these budgets: the searcher's own observation, priors and value are the same in every deal, which only changes what opponents hold. Searching more than about 32-128 simulations adds little (512 wins 45.5%, within noise of 128 at 3-4x the time), modelling the opponents exactly (they are the greedy bot; exploitation, not strength) adds at most a few points, within noise, and is faster since greedy moves cost no forward pass, and drawing opponents' moves from the policy (which reads the value head only where the searcher is the one to move, the positions it was trained on) is as good as max^n at twice the cost. Search turns a network that wins 37.9% into one that wins about 43-45% against the same bots.
+
 CI runs the tests with GCC and Clang on Linux and macOS, under ASan/UBSan, plus a 10,000-game fuzz that cross-checks every legal move against an independent reference implementation.
 
 ## Architecture
@@ -94,12 +122,12 @@ bind      Python bindings and a text view of the board           done
 train     RL trainer (REINFORCE ... PPO), sweeps (Python)        in progress
 infer     runs the trained model from C++                       MLP, tiles net, sampling done
 selfplay  plays many games in parallel, writes training data    batched rollout done (in memory)
-search    look-ahead search (evaluation only)
+search    look-ahead search (evaluation only)                   ISMCTS, network and search players done
 ```
 
 ## What's left
 
-The game engine, hidden-card tracking, baselines, the network's input encoding, the Python bindings, and the policy network are done. REINFORCE, actor-critic, GAE and PPO train against random and greedy bots, or by self-play in a league, with games played from Python or in C++ (`--rollout cpp`, either network). The network now beats the greedy bot (38% against 25% parity). TODO: widen that margin; then the rest of the C++ pipeline (batched inference, self-play writing training data to files).
+The game engine, hidden-card tracking, baselines, the network's input encoding, the Python bindings, and the policy network are done. REINFORCE, actor-critic, GAE and PPO train against random and greedy bots, or by self-play in a league, with games played from Python or in C++ (`--rollout cpp`, either network). The network now beats the greedy bot (39% against 25% parity), and look-ahead search (ISMCTS guided by the network) lifts it to about 45%. TODO: widen that margin; then the rest of the C++ pipeline (batched inference, self-play writing training data to files).
 
 ## Docs
 

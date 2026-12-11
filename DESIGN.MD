@@ -71,9 +71,9 @@ In the planned pipeline the only link between C++ and Python is files: game data
 | `belief` | Tracks, per player, which opponents' cards are known; samples plausible hidden hands |
 | `encode` | Turns a state, from one player's point of view, into a network input |
 | `infer` | Runs the exported model; other modules see only an `Evaluator` interface. Built so far: the CPU forward passes of both policy networks behind one `Network` interface (`network.h`): the MLP (`mlp.h`) and the attention-over-tiles network (`tilenet.h`), weights from `train/catan_rl/export.py`; and the two-part move distribution (`sample.h`); no `Evaluator` interface or GPU yet |
-| `search` | Look-ahead search (ISMCTS) used at evaluation time |
+| `search` | Look-ahead search (ISMCTS) used at evaluation time. Built (`search.h`): single-observer information-set MCTS over determinizations of the searcher's belief, one tree for all of them, with PUCT on the network's move probabilities and its value head (or rollouts) at the leaves; opponents searched with their own values (max^n, the default), drawn from the network's policy, or played by the greedy bot (opponent-model exploitation, reported apart). About +5 to +8 points against 3 greedy bots at 32-512 simulations (README: Search). It copies out the public state, its own cards and its own belief row before anything else, so it never reads the true hidden state. Also the network and search players for eval's matches (`players.h`, used by `catan_match`) |
 | `selfplay` | Runs many games in parallel and writes training data. Built so far: a multithreaded rollout (`rollout.h`) that plays a batch of games with networks and bots and returns the learner's moves in memory, through `bind`; no files yet |
-| `eval` | Plays matches and measures strength |
+| `eval` | Plays matches and measures strength. Matches track every seat's belief for the players that encode it, and can run on several threads with the same results |
 | `bind` | Thin Python bindings for notebooks, debugging, and comparisons with other engines; also how the learning-stage trainer plays its games (and calls `selfplay`'s rollout) until the file-based pipeline exists |
 
 ## The decision loop

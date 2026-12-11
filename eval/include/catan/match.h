@@ -1,6 +1,8 @@
 #pragma once
 #include <array>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <vector>
 
 #include "catan/policy.h"
@@ -20,6 +22,7 @@ struct GameResult {
 
 // Plays one game on random_board(seed) (or standard_board() if `standard`). Chance outcomes
 // come from sample_chance(..., seed); seat s's policy gets rng = random_u64(seed, 100 + s, ply).
+// Every seat's belief is tracked from the events and handed to Policy::choose_with_belief.
 GameResult play_game(uint64_t seed, const std::array<Policy*, NUM_PLAYERS>& seats,
                      bool standard = false);
 
@@ -47,5 +50,16 @@ struct MatchResult {
 // rotations (entrant i sits in seat (i + k) % 4 in rotation k), so 4 * n_seeds games.
 MatchResult run_match(const std::array<Policy*, NUM_PLAYERS>& lineup, int n_seeds,
                       uint64_t first_seed = 1);
+
+// Builds a lineup's policies. Called once per worker thread, so a policy is only ever used by one
+// thread (a slot may share its object with another slot of the same lineup).
+using LineupFactory = std::function<std::array<std::shared_ptr<Policy>, NUM_PLAYERS>()>;
+
+// run_match on `threads` worker threads, each with its own lineup from `make`. The 4 * n_seeds
+// games are dealt to the workers one at a time; each is played exactly as run_match plays it, so
+// with deterministic policies the result (results in run_match's order, names from the first
+// lineup built) is the same for any thread count. Names must outlive the policies (literals).
+// A policy's exception stops the match and is rethrown here.
+MatchResult run_match(const LineupFactory& make, int n_seeds, uint64_t first_seed, int threads);
 
 }  // namespace catan

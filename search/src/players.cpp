@@ -1,0 +1,92 @@
+// The network and search players (see players.h).
+
+#include "catan/players.h"
+
+#include <chrono>
+#include <stdexcept>
+
+#include "catan/encode.h"
+#include "catan/mask.h"
+#include "catan/rng.h"
+#include "catan/sample.h"
+
+using namespace std;
+
+namespace catan {
+
+namespace {
+
+double since(chrono::steady_clock::time_point t0) {
+    return chrono::duration<double>(chrono::steady_clock::now() - t0).count();
+}
+
+[[noreturn]] void needs_belief(const char* who) {
+    throw logic_error(string(who) + " needs the seat's belief: call choose_with_belief");
+}
+
+}  // namespace
+
+PlayerStats& PlayerStats::operator+=(const PlayerStats& o) {
+    decisions += o.decisions;
+    searched += o.searched;
+    simulations += o.simulations;
+    evaluations += o.evaluations;
+    seconds += o.seconds;
+    return *this;
+}
+
+NetworkPlayer::NetworkPlayer(const Network& net, bool sample) : net_(net), sample_(sample) {}
+
+Action NetworkPlayer::choose(const Board&, const GameState&, const Decision&, uint64_t) {
+    needs_belief("NetworkPlayer");
+}
+
+Action NetworkPlayer::choose_with_belief(const Board& board, const GameState& state,
+                                         const BeliefState& belief, const Decision& d,
+                                         uint64_t rng) {
+    ++stats_.decisions;
+    if (d.n_legal == 1) return nth_legal(d.mask, d.phase, 0);
+    const auto t0 = chrono::steady_clock::now();
+    Observation obs;
+    MaskBuffer mask;
+    float logits[MASK_SIZE];
+    encode(board, state, belief, d.player, obs);
+    encode_mask(d, mask);
+    net_.forward(obs.data(), logits, nullptr, scratch_);
+    Action a;
+    if (sample_) {
+        const SampledMove m = sample_move(logits, mask.data(), d.phase,
+                                          unit_interval(random_u64(rng, 0, 0)),
+                                          unit_interval(random_u64(rng, 0, 1)));
+        a = {static_cast<ActionType>(m.type), m.arg};
+    } else {
+        a = top_move(logits, mask.data(), d.phase);
+    }
+    ++stats_.searched;
+    ++stats_.evaluations;
+    stats_.seconds += since(t0);
+    return a;
+}
+
+SearchPlayer::SearchPlayer(const Network& net, const SearchConfig& config)
+    : search_(net, config) {}
+
+Action SearchPlayer::choose(const Board&, const GameState&, const Decision&, uint64_t) {
+    needs_belief("SearchPlayer");
+}
+
+Action SearchPlayer::choose_with_belief(const Board& board, const GameState& state,
+                                        const BeliefState& belief, const Decision& d,
+                                        uint64_t rng) {
+    ++stats_.decisions;
+    if (d.n_legal == 1) return nth_legal(d.mask, d.phase, 0);
+    const auto t0 = chrono::steady_clock::now();
+    last_ = search_.run(board, state, belief, d, rng);
+    ++stats_.searched;
+    stats_.simulations += last_.simulations;
+    stats_.evaluations += last_.evaluations;
+    stats_.seconds += since(t0);
+    return last_.action;
+}
+
+}  // namespace catan
