@@ -316,3 +316,25 @@ def rollout(nets: list[Network], lineup: npt.ArrayLike, first_seed: int = 1,
     "trace_game", "trace_seat", "trace_controller", "trace_type", "trace_arg" int64 and
     "trace_log_prob" float32 (under the controller's net; NaN for a bot). ValueError for no
     nets, a lineup that is not a (games >= 1, 4) integer array of known ids, or threads < 1."""
+
+def expert_games(net: Network, games: int, first_seed: int = 1_000_000, seed: int = 0,
+                 threads: int = 1, simulations: int = 32, determinizations: int = 8,
+                 c_puct: float = 0.05, temperature: float = 0.0,
+                 opponents: str = "net") -> dict:
+    """Expert-iteration games in C++ (selfplay/expert.h), on `threads` threads with the GIL
+    released: search (search/search.h, `simulations` >= 2 per decision, the other arguments its
+    SearchConfig; opponents "net" (max^n), "policy" or "greedy") with `net` in seat i % 4 of game
+    i, greedy bots in the others, on board seed first_seed + i. The searcher's forced moves are
+    played without a search and not recorded. Every search is seeded from (seed, i, decision
+    number), so the result does not depend on `threads`.
+
+    Returns a dict of numpy arrays. One row per searched decision (M rows, game by game, each
+    game's in play order): "obs" (M, OBS_SIZE) uint8, "mask" (M, MASK_SIZE) uint8, "target"
+    (M, MASK_SIZE) float32 (the root visit distribution as the two-part move distribution:
+    pi(type) in the type columns, pi(arg | type) in the type's argument section), "types",
+    "args" (M,) int64 (the move played), "game" (M,) int64, "index" (M,) int64 (the searcher's
+    decision number in its game, forced moves counted), "root_value" (M,) float32 (the
+    searcher's visit-weighted root value). Per game: "seat", "decisions" (the searcher's, forced
+    included), "turns", "simulations", "evaluations" (G,) int64, "winner" (G,) int8 (-1: the turn
+    cap ended it), "vp" (G, 4) int64. ValueError for games < 1, threads < 1, simulations < 2,
+    determinizations < 1, an unknown opponent model or a bad search setting."""

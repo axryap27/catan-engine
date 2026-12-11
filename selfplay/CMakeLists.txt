@@ -1,8 +1,9 @@
 find_package(Threads REQUIRED)
 
-add_library(catan_selfplay src/rollout.cpp)
+add_library(catan_selfplay src/rollout.cpp src/expert.cpp)
 target_include_directories(catan_selfplay PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(catan_selfplay PUBLIC catan::infer catan::encode catan::eval
+# search: the expert-iteration games (expert.h) are played by search.
+target_link_libraries(catan_selfplay PUBLIC catan::infer catan::encode catan::eval catan::search
                       PRIVATE Threads::Threads)
 target_compile_options(catan_selfplay PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_library(catan::selfplay ALIAS catan_selfplay)

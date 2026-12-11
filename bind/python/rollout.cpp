@@ -5,6 +5,8 @@
 
 #include "catan/rollout.h"
 
+#include "catan/expert.h"
+
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -213,6 +215,124 @@ py::dict rollout(const vector<shared_ptr<const Network>>& nets, const py::handle
     return out;
 }
 
+py::dict expert_games(const shared_ptr<const Network>& net, int64_t games, uint64_t first_seed,
+                      uint64_t seed, int64_t threads, int64_t simulations,
+                      int64_t determinizations, double c_puct, double temperature,
+                      const string& opponents) {
+    if (!net) throw py::value_error("expert_games: net is None");
+    if (games < 1 || games > (int64_t{1} << 30)) {
+        throw py::value_error("expert_games: games must be in 1 .. 2^30, got " + to_string(games));
+    }
+    if (threads < 1) {
+        throw py::value_error("expert_games: threads must be at least 1, got " +
+                              to_string(threads));
+    }
+    if (simulations < 2 || simulations > (int64_t{1} << 20)) {
+        throw py::value_error("expert_games: simulations must be in 2 .. 2^20, got " +
+                              to_string(simulations));
+    }
+    if (determinizations < 1 || determinizations > (int64_t{1} << 20)) {
+        throw py::value_error("expert_games: determinizations must be in 1 .. 2^20");
+    }
+    ExpertOptions options;
+    options.first_seed = first_seed;
+    options.seed = seed;
+    options.threads = static_cast<int>(min<int64_t>(threads, 1024));
+    options.search.simulations = static_cast<int>(simulations);
+    options.search.determinizations = static_cast<int>(determinizations);
+    options.search.c_puct = c_puct;
+    options.search.temperature = temperature;
+    if (opponents == "net") {
+        options.search.opponents = OpponentModel::NETWORK;
+    } else if (opponents == "policy") {
+        options.search.opponents = OpponentModel::POLICY;
+    } else if (opponents == "greedy") {
+        options.search.opponents = OpponentModel::GREEDY;
+    } else {
+        throw py::value_error("expert_games: opponents must be net, policy or greedy, got " +
+                              opponents);
+    }
+
+    vector<ExpertGame> records;
+    string bad;  // an invalid_argument's message, raised as ValueError once the GIL is back
+    {
+        py::gil_scoped_release nogil;
+        try {
+            records = run_expert(*net, static_cast<int>(games), options);
+        } catch (const invalid_argument& e) {
+            bad = e.what();
+        }
+    }
+    if (!bad.empty()) throw py::value_error(bad);
+
+    size_t rows = 0;
+    for (const ExpertGame& r : records) rows += r.type.size();
+    const auto m = static_cast<py::ssize_t>(rows);
+    const auto g = static_cast<py::ssize_t>(records.size());
+    py::array_t<uint8_t> obs(vector<py::ssize_t>{m, OBS_SIZE});
+    py::array_t<uint8_t> mask(vector<py::ssize_t>{m, MASK_SIZE});
+    py::array_t<float> target(vector<py::ssize_t>{m, MASK_SIZE});
+    py::array_t<int64_t> types(m), args(m), game(m), index(m);
+    py::array_t<float> root_value(m);
+    py::array_t<int64_t> seat(g), decisions(g), turns(g), sims(g), evals(g);
+    py::array_t<int8_t> winner(g);
+    py::array_t<int64_t> vp(vector<py::ssize_t>{g, NUM_PLAYERS});
+    {
+        uint8_t* op = obs.mutable_data();
+        uint8_t* mp = mask.mutable_data();
+        float* tp = target.mutable_data();
+        int64_t *ty = types.mutable_data(), *ar = args.mutable_data(), *gm = game.mutable_data(),
+                *ix = index.mutable_data();
+        float* rv = root_value.mutable_data();
+        int64_t *st = seat.mutable_data(), *dc = decisions.mutable_data(),
+                *tu = turns.mutable_data(), *sm = sims.mutable_data(), *ev = evals.mutable_data();
+        int8_t* wn = winner.mutable_data();
+        int64_t* vpp = vp.mutable_data();
+        py::gil_scoped_release nogil;
+        size_t at = 0;
+        for (size_t i = 0; i < records.size(); ++i) {
+            const ExpertGame& r = records[i];
+            const size_t n = r.type.size();
+            if (n) {
+                memcpy(op + at * OBS_SIZE, r.obs.data(), n * OBS_SIZE);
+                memcpy(mp + at * MASK_SIZE, r.mask.data(), n * MASK_SIZE);
+                memcpy(tp + at * MASK_SIZE, r.target.data(), n * MASK_SIZE * sizeof(float));
+            }
+            for (size_t k = 0; k < n; ++k, ++at) {
+                ty[at] = r.type[k];
+                ar[at] = r.arg[k];
+                gm[at] = static_cast<int64_t>(i);
+                ix[at] = r.index[k];
+                rv[at] = r.root_value[k];
+            }
+            st[i] = r.seat;
+            dc[i] = r.decisions;
+            tu[i] = r.turns;
+            sm[i] = r.simulations;
+            ev[i] = r.evaluations;
+            wn[i] = r.winner;
+            for (int p = 0; p < NUM_PLAYERS; ++p) vpp[i * NUM_PLAYERS + p] = r.vp[p];
+        }
+    }
+    py::dict out;
+    out["obs"] = obs;
+    out["mask"] = mask;
+    out["target"] = target;
+    out["types"] = types;
+    out["args"] = args;
+    out["game"] = game;
+    out["index"] = index;
+    out["root_value"] = root_value;
+    out["seat"] = seat;
+    out["decisions"] = decisions;
+    out["turns"] = turns;
+    out["simulations"] = sims;
+    out["evaluations"] = evals;
+    out["winner"] = winner;
+    out["vp"] = vp;
+    return out;
+}
+
 }  // namespace
 
 namespace catan_bind {
@@ -266,6 +386,18 @@ void bind_rollout(py::module_& m) {
         py::arg("standard_board") = false, py::arg("seed") = 0, py::arg("threads") = 1,
         py::arg("record") = true, py::arg("trace") = false,
         "Plays every game of the lineup to the end in C++ (see catan_engine.pyi).");
+    m.def(
+        "expert_games",
+        [](const shared_ptr<Network>& net, int64_t games, uint64_t first_seed, uint64_t seed,
+           int64_t threads, int64_t simulations, int64_t determinizations, double c_puct,
+           double temperature, const string& opponents) {
+            return expert_games(net, games, first_seed, seed, threads, simulations,
+                                determinizations, c_puct, temperature, opponents);
+        },
+        py::arg("net"), py::arg("games"), py::arg("first_seed") = 1'000'000, py::arg("seed") = 0,
+        py::arg("threads") = 1, py::arg("simulations") = 32, py::arg("determinizations") = 8,
+        py::arg("c_puct") = 0.05, py::arg("temperature") = 0.0, py::arg("opponents") = "net",
+        "Expert-iteration games: search with `net` vs 3 greedy bots (see catan_engine.pyi).");
 }
 
 }  // namespace catan_bind

@@ -27,51 +27,15 @@
 #include "catan/rng.h"
 #include "catan/rules.h"
 #include "catan/sample.h"
+#include "game.h"
 
 using namespace std;
 
 namespace catan {
 
+using selfplay_detail::Game;
+
 namespace {
-
-// One game: board, true state, every observer's belief, the pending decision.
-struct Game {
-    uint64_t seed;
-    Board board;
-    GameState state;
-    BeliefState belief;
-    Decision decision;
-    uint8_t winner = NONE;  // from the GAME_OVER event; NONE if the turn cap ended the game
-
-    Game(uint64_t seed_, bool standard)
-        : seed(seed_),
-          board(standard ? standard_board() : random_board(seed_)),
-          state(initial_state(board)),
-          belief(initial_belief()),
-          decision(next_decision(board, state)) {
-        resolve_chance();
-    }
-
-    void absorb(const EventList& events) {
-        observe(belief, state.pub, events);
-        for (const Event& e : events) {
-            if (e.type == EventType::GAME_OVER) winner = e.player;
-        }
-    }
-
-    void resolve_chance() {
-        while (decision.kind == DecisionKind::CHANCE) {
-            absorb(apply_chance(board, state, sample_chance(decision.chance, state, seed)));
-            decision = next_decision(board, state);
-        }
-    }
-
-    void act(Action a) {
-        absorb(apply(board, state, a));
-        decision = next_decision(board, state);
-        resolve_chance();
-    }
-};
 
 // What one worker thread reuses from game to game.
 struct Worker {
