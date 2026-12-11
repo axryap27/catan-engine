@@ -1,0 +1,8 @@
+{"name": "league-from-ppo", "algorithm": "ppo",
+ "base": {"opponent": "league", "arch": "tiles", "rollout": "cpp", "reward": "win",
+          "init_from": "runs/clones/ppo512_s1_u600", "games_per_update": 512, "updates": 300,
+          "eval_every": 25, "eval_games": 400, "eval_deterministic": true, "lr": 0.0003,
+          "snapshot_every": 10, "pool_window": 20, "eval_past_offset": 50},
+ "runs": [{"league_greedy": 0.25, "league_past": 0.75},
+          {"league_greedy": 0.5, "league_past": 0.5}],
+ "seeds": [0, 1]}
