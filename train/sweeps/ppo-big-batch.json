@@ -1,0 +1,7 @@
+{"name": "ppo-big-batch", "algorithm": "ppo",
+ "base": {"opponent": "greedy", "reward": "win", "arch": "tiles", "rollout": "cpp",
+          "init_from": "runs/clones/ppo512_s1_u600", "updates": 300, "eval_every": 25,
+          "eval_games": 400, "eval_deterministic": true},
+ "runs": [{"games_per_update": 1024, "lr": 0.00015},
+          {"games_per_update": 2048, "lr": 0.00015}],
+ "seeds": [0, 1]}
