@@ -24,6 +24,7 @@
 #include "catan/board.h"
 #include "catan/chance.h"
 #include "catan/encode.h"
+#include "catan/graph_encode.h"
 #include "catan/policy.h"
 #include "catan/rng.h"
 #include "catan/rules.h"
@@ -36,6 +37,7 @@ using namespace catan;
 
 namespace catan_bind {
 void bind_rollout(py::module_& m);  // rollout.cpp: MlpNet and rollout()
+void bind_graph(py::module_& m);    // graph.cpp: GraphNet and graph_rollout()
 }
 
 namespace {
@@ -305,6 +307,24 @@ py::array_t<uint8_t> game_observation(const Game& g, optional<int64_t> observer)
     }
     py::array_t<uint8_t> out(OBS_SIZE);
     g.encode_obs(who, out.mutable_data());
+    return out;
+}
+
+py::array_t<float> game_graph_observation(const Game& g, optional<int64_t> observer) {
+    uint8_t who = observer_arg(observer);
+    if (who == NONE) {
+        if (!g.player_to_act()) {
+            throw py::value_error(string("graph_observation: no player to act, ") +
+                                  kind_text(g.decision.kind) + "; pass an observer");
+        }
+        who = g.decision.player;
+    }
+    if (g.board.rules.num_players != 2 || who >= 2) {
+        throw py::value_error("graph_observation: the graph encoder is for 2-player games "
+                              "(variant dcog1v1) and seats 0, 1");
+    }
+    py::array_t<float> out(GRAPH_INPUT_SIZE);
+    encode_graph(g.board, g.state, g.belief, who, out.mutable_data());
     return out;
 }
 
@@ -851,6 +871,7 @@ void bind_game(py::module_& m) {
         // network input
         .def("observation", game_observation, py::arg("observer") = py::none())
         .def("rules_observation", game_rules_observation, py::arg("observer") = py::none())
+        .def("graph_observation", game_graph_observation, py::arg("observer") = py::none())
         .def("mask", game_mask)
         // text
         .def("describe", game_describe, py::arg("type"), py::arg("arg") = 0)
@@ -912,6 +933,7 @@ PYBIND11_MODULE(catan_engine, m) {
     bind_game(m);
     bind_vec_games(m);
     catan_bind::bind_rollout(m);
+    catan_bind::bind_graph(m);
 
     m.def("random_below", random_below_arg, py::arg("seed"), py::arg("stream"), py::arg("index"),
           py::arg("bound"), "The engine's counter-based RNG: uniform in [0, bound).");

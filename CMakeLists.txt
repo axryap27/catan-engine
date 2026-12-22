@@ -45,6 +45,7 @@ add_subdirectory(belief)
 add_subdirectory(encode)
 add_subdirectory(eval)
 add_subdirectory(infer)
+add_subdirectory(evaluator)  # after infer and encode
 add_subdirectory(search)
 add_subdirectory(selfplay)  # after search: the expert games are searched
 add_subdirectory(bind)

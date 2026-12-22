@@ -35,7 +35,11 @@ PlayerStats& PlayerStats::operator+=(const PlayerStats& o) {
     return *this;
 }
 
-NetworkPlayer::NetworkPlayer(const Network& net, bool sample) : net_(net), sample_(sample) {}
+NetworkPlayer::NetworkPlayer(const Network& net, bool sample)
+    : owned_(make_unique<ObsEvaluator>(net)), eval_(*owned_), sample_(sample) {}
+
+NetworkPlayer::NetworkPlayer(const PositionEvaluator& evaluator, bool sample)
+    : eval_(evaluator), sample_(sample) {}
 
 Action NetworkPlayer::choose(const Board&, const GameState&, const Decision&, uint64_t) {
     needs_belief("NetworkPlayer");
@@ -47,12 +51,11 @@ Action NetworkPlayer::choose_with_belief(const Board& board, const GameState& st
     ++stats_.decisions;
     if (d.n_legal == 1) return nth_legal(d.mask, d.phase, 0);
     const auto t0 = chrono::steady_clock::now();
-    Observation obs;
     MaskBuffer mask;
     float logits[MASK_SIZE];
-    encode(board, state, belief, d.player, obs);
     encode_mask(d, mask);
-    net_.forward(obs.data(), logits, nullptr, scratch_);
+    const EvalPosition p{&board, &state, &belief, d.player};
+    eval_.evaluate(&p, 1, mask.data(), logits, nullptr, scratch_);
     Action a;
     if (sample_) {
         const SampledMove m = sample_move(logits, mask.data(), d.phase,
@@ -70,6 +73,9 @@ Action NetworkPlayer::choose_with_belief(const Board& board, const GameState& st
 
 SearchPlayer::SearchPlayer(const Network& net, const SearchConfig& config)
     : search_(net, config) {}
+
+SearchPlayer::SearchPlayer(const PositionEvaluator& evaluator, const SearchConfig& config)
+    : search_(evaluator, config) {}
 
 Action SearchPlayer::choose(const Board&, const GameState&, const Decision&, uint64_t) {
     needs_belief("SearchPlayer");

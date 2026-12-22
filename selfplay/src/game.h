@@ -20,11 +20,13 @@ struct Game {
     GameState state;
     BeliefState belief;
     Decision decision;
-    uint8_t winner = NONE;  // from the GAME_OVER event; NONE if the turn cap ended the game
+    uint8_t winner = NONE;  // from the GAME_OVER event; NONE if a turn or action cap ended it
 
-    Game(uint64_t seed_, bool standard)
+    Game(uint64_t seed_, bool standard, Variant variant = Variant::STANDARD)
         : seed(seed_),
-          board(standard ? standard_board() : random_board(seed_)),
+          board(variant == Variant::STANDARD
+                    ? (standard ? standard_board() : random_board(seed_))
+                    : (standard ? standard_board(variant) : random_board(seed_, variant))),
           state(initial_state(board)),
           belief(initial_belief()),
           decision(next_decision(board, state)) {

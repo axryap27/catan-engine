@@ -246,6 +246,11 @@ class Game:
         odds); public only."""
     def mask(self) -> npt.NDArray[np.uint8]:
         """encode_mask() of the current decision, shape (MASK_SIZE,); all zero unless PLAYER."""
+    def graph_observation(self, observer: int | None = None) -> npt.NDArray[np.float32]:
+        """encode_graph() (encode/graph_encode.h) for `observer` (default: the decider), shape
+        (GRAPH_INPUT_SIZE,): the board-graph network's flat input (corners, edges, tiles,
+        global). Uses only what that seat may know. ValueError unless the game has 2 players
+        (dcog1v1) and observer is 0 or 1, or if observer is None and no player is to act."""
 
     # ---- text ----
     def describe(self, type: int, arg: int = 0) -> str:
@@ -396,3 +401,84 @@ def expert_games(net: Network, games: int, first_seed: int = 1_000_000, seed: in
     included), "turns", "simulations", "evaluations" (G,) int64, "winner" (G,) int8 (-1: the turn
     cap ended it), "vp" (G, 4) int64. ValueError for games < 1, threads < 1, simulations < 2,
     determinizations < 1, an unknown opponent model or a bad search setting."""
+
+# ---- the board-graph network and its self-play (encode/graph_encode.h, infer/graphnet.h,
+# selfplay/batch_rollout.h) ----
+
+GRAPH_FEATURE_VERSION: int  # version of encode_graph's features (graphnet_export feature_version)
+GRAPH_CORNER_FEATURES: int  # 38
+GRAPH_EDGE_FEATURES: int  # 8
+GRAPH_TILE_FEATURES: int  # 28
+GRAPH_GLOBAL_FEATURES: int  # 242
+GRAPH_INPUT_SIZE: int  # 54 * 38 + 72 * 8 + 19 * 28 + 242 = 3402
+# The four sizes as graphnet.GraphConfig keywords: GraphConfig(**GRAPH_SIZES, ...).
+GRAPH_SIZES: dict[str, int]
+# "corner" | "edge" | "tile" | "global" -> [(group name, offset in the row, width)], in order.
+GRAPH_FEATURE_GROUPS: dict[str, list[tuple[str, int, int]]]
+# The 2-player mask layout: (name, start, size), as GraphConfig.mask_sections; "player" has one
+# entry (the only steal target), so GRAPH_MASK_SIZE = MASK_SIZE - 2 = 223.
+GRAPH_MASK_SECTIONS: list[tuple[str, int, int]]
+GRAPH_MASK_SIZE: int
+
+class GraphNet:
+    """The board-graph network run in C++ (infer/graphnet.h): graphnet.GraphNet read from the
+    bytes graphnet_export.to_bytes writes (magic b"CATANGRF"). Holds its own copy of the
+    weights. ValueError, saying why, for bytes that are not a valid GraphNet file."""
+
+    def __init__(self, weights: bytes) -> None: ...
+    @property
+    def input_size(self) -> int: ...
+    @property
+    def mask_size(self) -> int: ...
+    @property
+    def mask_sections(self) -> list[tuple[str, int, int]]: ...
+    @property
+    def feature_version(self) -> int: ...
+    @property
+    def config(self) -> dict[str, int]: ...
+    @property
+    def backend(self) -> str: ...  # "portable" or "blas"
+    def set_backend(self, backend: str) -> None:
+        """"portable" (default; bit-identical in any batch) or "blas" (Accelerate; ValueError
+        if this build has none). Set before using the net from several threads."""
+    @staticmethod
+    def blas_available() -> bool: ...
+    @staticmethod
+    def blas_single_threaded() -> None:
+        """Keeps Accelerate from splitting a product over its own threads (process-wide)."""
+    def forward(self, x: npt.ArrayLike, mask: npt.ArrayLike | None = None) -> tuple[
+            npt.NDArray[np.float32], npt.NDArray[np.float32]]:
+        """(logits (B, mask_size), value_logit (B,)) of x (B, input_size) float32, with the
+        GIL released; P(win) = sigmoid(value_logit). With mask (B, mask_size) uint8 the net may
+        skip illegal entries (their logits are -inf); legal ones are unchanged. Equal to torch's
+        forward pass to float rounding."""
+    def mask_from_engine(self, masks: npt.ArrayLike) -> npt.NDArray[np.uint8]:
+        """Engine masks (B, MASK_SIZE) -> this net's layout (B, mask_size). ValueError if a
+        legal entry has no column in the net's layout."""
+
+def graph_rollout(nets: list[GraphNet], lineup: npt.ArrayLike, first_seed: int = 1,
+                  standard_board: bool = False, seed: int = 0, threads: int = 1,
+                  batch: int = 8, group: int = 0, half: bool = False,
+                  variant: str = "dcog1v1", record: bool = True) -> dict:
+    """Plays len(lineup) games of `variant` (2 seats for dcog1v1) to the end in C++
+    (selfplay/batch_rollout.h), on `threads` threads with the GIL released, each thread stepping
+    `batch` games together (one forward pass per net per round). Seat s of game i is played by
+    lineup[i, s]: -2 the greedy bot, -1 the random bot, k >= 0 nets[k] (encode_graph + the net,
+    sampling the two-part move distribution); nets[0] is the learner, recorded. Game i is on
+    board seed first_seed + i. Forced decisions (one legal move) are played, not recorded.
+    Moves are drawn from (seed, i, decision number); games are dealt to threads in groups of
+    `group` (0: 4 x batch), so the result depends on batch and group but never on threads.
+
+    Returns a dict. Per recorded learner decision (N rows, game by game, in play order): "x"
+    (N, GRAPH_INPUT_SIZE) float32 (float16 with half), "mask" (N, nets[0].mask_size) uint8 (the
+    learner's layout), "phase", "type", "arg", "seat" (N,) uint8, "logp" (N,) float32 (log
+    P(type, arg) under nets[0]), "value" (N,) float32 (nets[0]'s P(win) for the decider),
+    "game", "step" (the seat's recorded decisions before this one), "turn" (N,) int32. Per game:
+    "winner" (G,) int32 (-1: the action or turn cap ended it), "capped" (G,) bool, "vp" (G, 2)
+    int32 (true final VP), "turns", "actions", "decisions" (learner decisions with a choice),
+    "forced" (G,) int32, "final_corner" (G, 54) uint8 (0 empty, else 1 + 2 * seat + city),
+    "final_edge" (G, 72) uint8 (0 empty, else 1 + seat). "n_seats": 2. "stats": thread
+    seconds encoding, in forward passes and in total, positions and forward calls. ValueError
+    for no nets, a lineup that is not a (G >= 1, seats) array of known ids, a net that does not
+    read encode_graph's features (sizes, or a feature_version other than 0 and
+    GRAPH_FEATURE_VERSION), threads or batch < 1."""

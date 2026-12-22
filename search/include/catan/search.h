@@ -8,10 +8,13 @@
 #include "catan/belief.h"
 #include "catan/board.h"
 #include "catan/decision.h"
+#include "catan/evaluator.h"
 #include "catan/network.h"
 #include "catan/state.h"
 
-// Look-ahead search for one decision, guided by a policy-value network (infer's Network):
+// Look-ahead search for one decision, guided by a policy-value network behind evaluator.h's
+// PositionEvaluator (an MLP or tiles Network through ObsEvaluator, or a GraphNet through
+// GraphEvaluator):
 // single-observer information-set Monte Carlo tree search (SO-ISMCTS; Cowling, Powley and
 // Whitehouse 2012) over determinizations, with AlphaZero's PUCT selection, the network's move
 // probabilities as priors and its value head at the leaves.
@@ -91,6 +94,12 @@
 // consistent with the searcher's observations therefore gives bit-for-bit the same search
 // (test_search checks this).
 //
+// Players and chance. Seats are those of the board's rules (rules.num_players: 4, or 2 in the
+// dcog 1v1 game; values of empty seats stay 0). Every chance outcome is drawn from the pending
+// CHANCE decision's distribution, which for dice is dice_distribution(board, pub, current
+// player): under balanced dice (dcog1v1) the exact deck-and-history weights, which the
+// determinizations share since the dice state is public.
+//
 // Determinism. A search runs on one thread; every random draw is random_u64(seed, stream, n)
 // with a counter n: determinization k resamples with random_u64(seed, 7, k), simulation i draws
 // its chance outcomes and rollout moves from key random_u64(seed, 8, i), and the temperature
@@ -148,7 +157,10 @@ struct SearchResult {
 class Search {
 public:
     // std::invalid_argument for a negative budget, determinizations < 1, a negative c_puct or
-    // temperature, or value leaves with a net that has no value head. `net` must outlive this.
+    // temperature, or value leaves with a net that has no value head. `evaluator` must outlive
+    // this.
+    Search(const PositionEvaluator& evaluator, const SearchConfig& config);
+    // The same with a Network read through encode() (ObsEvaluator); `net` must outlive this.
     Search(const Network& net, const SearchConfig& config);
     ~Search();
     Search(const Search&) = delete;
@@ -162,6 +174,8 @@ public:
                      const Decision& d, uint64_t seed);
 
 private:
+    Search(std::unique_ptr<ObsEvaluator> owned, const PositionEvaluator* evaluator,
+           const SearchConfig& config);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

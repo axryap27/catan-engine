@@ -1,6 +1,8 @@
 #pragma once
 #include <cstdint>
+#include <memory>
 
+#include "catan/evaluator.h"
 #include "catan/network.h"
 #include "catan/policy.h"
 #include "catan/search.h"
@@ -30,6 +32,9 @@ struct PlayerStats {
 class NetworkPlayer final : public Policy {
 public:
     NetworkPlayer(const Network& net, bool sample);
+    // Any network behind a PositionEvaluator (a GraphNet: GraphEvaluator), which must outlive
+    // the player.
+    NetworkPlayer(const PositionEvaluator& evaluator, bool sample);
     const char* name() const override { return sample_ ? "net-sample" : "net"; }
     Action choose(const Board& board, const GameState& state, const Decision& d,
                   uint64_t rng) override;
@@ -39,9 +44,10 @@ public:
     const PlayerStats& stats() const { return stats_; }
 
 private:
-    const Network& net_;
+    std::unique_ptr<ObsEvaluator> owned_;
+    const PositionEvaluator& eval_;
     bool sample_;
-    Network::Scratch scratch_;
+    EvalScratch scratch_;
     PlayerStats stats_;
 };
 
@@ -49,6 +55,7 @@ private:
 class SearchPlayer final : public Policy {
 public:
     SearchPlayer(const Network& net, const SearchConfig& config);
+    SearchPlayer(const PositionEvaluator& evaluator, const SearchConfig& config);
     const char* name() const override { return "search"; }
     Action choose(const Board& board, const GameState& state, const Decision& d,
                   uint64_t rng) override;

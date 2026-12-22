@@ -96,12 +96,12 @@ struct Deal {
 }  // namespace
 
 struct Search::Impl {
-    const Network& net;
+    unique_ptr<ObsEvaluator> owned;  // when built from a Network
+    const PositionEvaluator& eval;
     SearchConfig config;
     unique_ptr<Policy> greedy = make_greedy_policy();
 
-    Network::Scratch scratch;
-    Observation obs{};
+    EvalScratch scratch;
     MaskBuffer mask{};
     array<float, MASK_SIZE> logits{};
     array<Action, MAX_LEGAL_MOVES> moves{};
@@ -122,7 +122,10 @@ struct Search::Impl {
     uint64_t sim_key = 0;
     uint64_t draws = 0;
 
-    Impl(const Network& n, const SearchConfig& c) : net(n), config(c) {}
+    Impl(unique_ptr<ObsEvaluator> o, const PositionEvaluator& e, const SearchConfig& c)
+        : owned(std::move(o)), eval(e), config(c) {}
+
+    int seats() const { return board->rules.num_players; }
 
     // The simulation's next random value: chance outcomes, opponent-model and rollout moves.
     uint64_t draw() { return random_u64(sim_key, 0, draws++); }
@@ -131,9 +134,9 @@ struct Search::Impl {
     // (clamped to [0, 1]) if asked.
     void forward(const GameState& s, const BeliefState& b, uint8_t q, float* out,
                  double* value) {
-        encode(*board, s, b, q, obs);
+        const EvalPosition p{board, &s, &b, q};
         float v = 0;
-        net.forward(obs.data(), out, value ? &v : nullptr, scratch);
+        eval.evaluate(&p, 1, nullptr, out, value ? &v : nullptr, scratch);
         ++evaluations;
         if (value) *value = clamp(static_cast<double>(v), 0.0, 1.0);
     }
@@ -260,14 +263,14 @@ struct Search::Impl {
         // Only the searcher chooses against the greedy and policy models (the leaf is then its
         // own decision), so only its value is read, unless the values are shared out.
         const bool all = config.opponents == OpponentModel::NETWORK || config.value_share;
-        for (uint8_t q = 0; q < NUM_PLAYERS; ++q) {
+        for (uint8_t q = 0; q < seats(); ++q) {
             if (q == p || (!all && q != me)) continue;
             forward(s, b, q, logits.data(), &v[q]);
         }
         if (config.value_share) {
             double total = 0;
             for (const double x : v) total += x;
-            for (double& x : v) x = total > 1e-9 ? x / total : 1.0 / NUM_PLAYERS;
+            for (int q = 0; q < seats(); ++q) v[q] = total > 1e-9 ? v[q] / total : 1.0 / seats();
         }
         return v;
     }
@@ -409,14 +412,22 @@ struct Search::Impl {
 };
 
 Search::Search(const Network& net, const SearchConfig& config)
-    : impl_(make_unique<Impl>(net, config)) {
+    : Search(make_unique<ObsEvaluator>(net), nullptr, config) {}
+
+Search::Search(const PositionEvaluator& evaluator, const SearchConfig& config)
+    : Search(nullptr, &evaluator, config) {}
+
+Search::Search(unique_ptr<ObsEvaluator> owned, const PositionEvaluator* evaluator,
+               const SearchConfig& config) {
+    const PositionEvaluator& e = owned ? *owned : *evaluator;
+    impl_ = make_unique<Impl>(std::move(owned), e, config);
     if (config.simulations < 0) throw invalid_argument("Search: simulations must be >= 0");
     if (config.determinizations < 1) {
         throw invalid_argument("Search: determinizations must be >= 1");
     }
     if (!(config.c_puct >= 0)) throw invalid_argument("Search: c_puct must be >= 0");
     if (!(config.temperature >= 0)) throw invalid_argument("Search: temperature must be >= 0");
-    if (config.leaf == Leaf::VALUE && !net.has_value()) {
+    if (config.leaf == Leaf::VALUE && !e.has_value()) {
         throw invalid_argument("Search: value leaves need a network with a value head");
     }
 }
