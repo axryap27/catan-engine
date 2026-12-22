@@ -104,7 +104,7 @@
 // with a counter n: determinization k resamples with random_u64(seed, 7, k), simulation i draws
 // its chance outcomes and rollout moves from key random_u64(seed, 8, i), and the temperature
 // draw is random_u64(seed, 9, 0). The same inputs and seed give the same result on any thread
-// (streams 7..9 follow rng.h's 1..5 and selfplay's 6).
+// (streams 7..9 follow rng.h's 1..5 and selfplay's 6). Root noise draws from stream 11.
 
 namespace catan {
 
@@ -132,6 +132,11 @@ struct SearchConfig {
     OpponentModel opponents = OpponentModel::NETWORK;
     Leaf leaf = Leaf::VALUE;
     bool value_share = false;   // leaf values divided by their sum over the seats
+    // Exploration noise at the root (AlphaZero): the root's priors become
+    // (1 - root_noise) P + root_noise Dir(root_alpha) over its legal moves, the Dirichlet drawn
+    // from random_u64(seed, 11, n). 0: none (play); self-play for training uses about 0.25.
+    double root_noise = 0;
+    double root_alpha = 0.3;
 };
 
 // One root move after a search.
@@ -172,6 +177,33 @@ public:
     // Reads only what d.player may know (see above). The result's action is legal in d.mask.
     SearchResult run(const Board& board, const GameState& state, const BeliefState& belief,
                      const Decision& d, uint64_t seed);
+
+    // The same search in steps, so that a caller running many searches (selfplay's az.h) can
+    // evaluate their positions together in one batched forward pass:
+    //
+    //     search.start(board, state, belief, d, seed);
+    //     while (!search.done()) {
+    //         const auto& r = search.requests();   // positions waiting on the network
+    //         ... logits (r.size() x MASK_SIZE, encode.h's layout) and P(win) (r.size()) of
+    //             each r[k] from r[k].seat's view (PositionEvaluator::forward)
+    //         search.answer(logits, win_prob);
+    //     }
+    //     const SearchResult& result = search.result();
+    //
+    // run() is exactly this with each request evaluated alone, so the steps give run()'s result
+    // whenever the network gives the same numbers in a batch as alone (GraphNet's portable
+    // backend). A simulation asks at most once per node: at its leaf (the decider's logits and
+    // value first, then the other seats' values when they are read; win_prob may be null only
+    // for rollout leaves), or at an opponent's node under OpponentModel::POLICY (logits only).
+    // The requests point into the search and the board must outlive it; they stay valid until
+    // the next answer() or start(). std::logic_error for an answer() with nothing pending, or a
+    // result() before done().
+    void start(const Board& board, const GameState& state, const BeliefState& belief,
+               const Decision& d, uint64_t seed);
+    bool done() const;
+    const std::vector<EvalPosition>& requests() const;
+    void answer(const float* logits, const float* win_prob);
+    const SearchResult& result() const;
 
 private:
     Search(std::unique_ptr<ObsEvaluator> owned, const PositionEvaluator* evaluator,

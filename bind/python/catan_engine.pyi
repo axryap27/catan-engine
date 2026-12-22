@@ -502,3 +502,35 @@ def graph_rollout(nets: list[GraphNet], lineup: npt.ArrayLike, first_seed: int =
     for no nets, a lineup that is not a (G >= 1, seats) array of known ids, a net that does not
     read encode_graph's features (sizes, or a feature_version other than 0 and
     GRAPH_FEATURE_VERSION), threads or batch < 1."""
+
+
+def graph_az_selfplay(net: GraphNet, games: int, first_seed: int = 1,
+                      standard_board: bool = False, seed: int = 0, threads: int = 1,
+                      batch: int = 8, simulations: int = 64, fast_simulations: int = 0,
+                      full_fraction: float = 1.0, determinizations: int = 8,
+                      c_puct: float = 0.05, root_noise: float = 0.0, root_alpha: float = 0.3,
+                      fast_noise: bool = False, temperature: float = 1.0,
+                      temperature_turns: int = 0, opponents: str = "network",
+                      half: bool = False, variant: str = "dcog1v1", record: bool = True,
+                      record_fast: bool = True) -> dict:
+    """Search self-play of `net` in every seat for expert iteration (selfplay/az.h), on
+    `threads` threads with the GIL released, each thread searching `batch` games together (the
+    positions all its searches wait on evaluated in one forward pass). Game i is on board seed
+    first_seed + i. Each decision with a choice is searched (search.h, SO-ISMCTS with value
+    leaves; `opponents` "network" or "policy"): a full search of `simulations` with root
+    Dirichlet noise (root_noise, root_alpha), or with fast_simulations > 0 and probability
+    1 - full_fraction a fast one without noise (playout cap randomization). While the turn is
+    below temperature_turns the move is drawn from the root visits ** (1 / temperature), else it
+    is the most visited. A pure function of (net, options, seed, first_seed), up to BLAS rounding.
+
+    Returns a dict. Per searched decision (N rows; with record_fast False only full searches),
+    game by game in play order: "x" (N, GRAPH_INPUT_SIZE) float32 (float16 with half), "mask"
+    (N, net.mask_size) uint8, "target" (N, net.mask_size) float32 (the root visit distribution
+    in the two-part layout: type shares in the type columns, each type's argument shares in its
+    section, as expert.visit_target, in the net's layout), "phase", "type", "arg" (the move
+    played), "seat", "full" (1: a full search, a policy target) (N,) uint8, "root_value" (N,)
+    float32 (the decider's visit-weighted root value), "game", "step" (the seat's rows before
+    this one), "turn" (N,) int32. Per game: "winner" (-1: a cap ended it), "capped", "vp" (G, 2),
+    "turns", "actions", "searches", "full_searches", "forced" (G,) int32, "simulations",
+    "evaluations" (G,) int64. "n_seats", and "stats" as graph_rollout's. ValueError for bad
+    options (simulations < 2, fast_simulations 1, full_fraction outside [0, 1], ...)."""

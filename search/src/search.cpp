@@ -31,6 +31,7 @@ namespace {
 constexpr uint64_t DETERMINIZE_STREAM = 7;
 constexpr uint64_t SIMULATE_STREAM = 8;
 constexpr uint64_t CHOOSE_STREAM = 9;
+constexpr uint64_t NOISE_STREAM = 11;  // root noise (selfplay's expert.h uses 10)
 
 using Values = array<double, NUM_PLAYERS>;
 
@@ -130,17 +131,6 @@ struct Search::Impl {
     // The simulation's next random value: chance outcomes, opponent-model and rollout moves.
     uint64_t draw() { return random_u64(sim_key, 0, draws++); }
 
-    // Forward pass from seat q's observation of (s, b): logits into `out`, and q's value
-    // (clamped to [0, 1]) if asked.
-    void forward(const GameState& s, const BeliefState& b, uint8_t q, float* out,
-                 double* value) {
-        const EvalPosition p{board, &s, &b, q};
-        float v = 0;
-        eval.evaluate(&p, 1, nullptr, out, value ? &v : nullptr, scratch);
-        ++evaluations;
-        if (value) *value = clamp(static_cast<double>(v), 0.0, 1.0);
-    }
-
     // The node reached through `edge` of `parent` at a point of this kind, created if new; the
     // root (node 0) when there is no parent yet.
     int node_at(int parent, int edge, Kind kind, uint8_t player, Phase phase) {
@@ -194,8 +184,10 @@ struct Search::Impl {
             nodes[n].edges[e].legal = true;
             nodes[n].edges[e].prior = static_cast<float>(probs[j]);
         }
+        const bool first = !nodes[n].has_priors;
         nodes[n].prior_mask = d.mask;
         nodes[n].has_priors = true;
+        if (n == 0 && first && config.root_noise > 0) add_root_noise();
     }
 
     // PUCT over the moves legal now (see search.h); counts their availability.
@@ -243,36 +235,56 @@ struct Search::Impl {
         return pick;
     }
 
-    // Stores the decider's logits at node n (a decision first reached with a choice).
-    float* expand(int n, const GameState& s, const BeliefState& b, double* value) {
-        const int offset = static_cast<int>(pool.size());
-        pool.resize(pool.size() + MASK_SIZE);
-        forward(s, b, nodes[n].player, pool.data() + offset, value);
-        nodes[n].logits = offset;
-        return pool.data() + offset;
+    // A Gamma(a, 1) variate from the counter stream `key` (Marsaglia and Tsang 2000; a < 1 by
+    // Gamma(a + 1) * U^(1/a)), n counting the draws.
+    static double gamma_draw(double a, uint64_t key, uint64_t& n) {
+        if (a < 1) {
+            const double u = unit_interval(random_u64(key, 0, n++));
+            return gamma_draw(a + 1, key, n) * pow(u, 1.0 / a);
+        }
+        const double d = a - 1.0 / 3.0, c = 1.0 / sqrt(9.0 * d);
+        for (;;) {
+            double x = 0, v = 0;
+            do {
+                const double u1 = unit_interval(random_u64(key, 0, n++));
+                const double u2 = unit_interval(random_u64(key, 0, n++));
+                x = sqrt(-2.0 * log(u1)) * cos(6.283185307179586 * u2);
+                v = 1.0 + c * x;
+            } while (v <= 0);
+            v = v * v * v;
+            const double u = unit_interval(random_u64(key, 0, n++));
+            if (u < 1.0 - 0.0331 * x * x * x * x) return d * v;
+            if (log(u) < 0.5 * x * x + d * (1.0 - v + log(v))) return d * v;
+        }
     }
 
-    // The leaf's values when it is not the end of the game; stores the decider's logits.
-    Values evaluate(int n, const GameState& s, const BeliefState& b) {
-        const uint8_t p = nodes[n].player;
-        Values v{};
-        const bool value_leaf = config.leaf == Leaf::VALUE;
-        expand(n, s, b, value_leaf ? &v[p] : nullptr);
-        if (!value_leaf) return rollout(s, b);
+    // SearchConfig::root_noise: the root's priors mixed with a Dirichlet(root_alpha) draw over
+    // its legal moves, once per search (the root's mask never changes).
+    void add_root_noise() {
+        Node& root = nodes[0];
+        const uint64_t key = random_u64(seed, NOISE_STREAM, 0);
+        uint64_t n = 0;
+        double total = 0;
+        vector<double> g(root.edges.size(), 0.0);
+        for (size_t e = 0; e < root.edges.size(); ++e) {
+            if (!root.edges[e].legal) continue;
+            g[e] = gamma_draw(config.root_alpha, key, n);
+            total += g[e];
+        }
+        if (!(total > 0)) return;
+        const double x = config.root_noise;
+        for (size_t e = 0; e < root.edges.size(); ++e) {
+            if (!root.edges[e].legal) continue;
+            root.edges[e].prior =
+                static_cast<float>((1 - x) * root.edges[e].prior + x * g[e] / total);
+        }
+    }
 
-        // Only the searcher chooses against the greedy and policy models (the leaf is then its
-        // own decision), so only its value is read, unless the values are shared out.
-        const bool all = config.opponents == OpponentModel::NETWORK || config.value_share;
-        for (uint8_t q = 0; q < seats(); ++q) {
-            if (q == p || (!all && q != me)) continue;
-            forward(s, b, q, logits.data(), &v[q]);
-        }
-        if (config.value_share) {
-            double total = 0;
-            for (const double x : v) total += x;
-            for (int q = 0; q < seats(); ++q) v[q] = total > 1e-9 ? v[q] / total : 1.0 / seats();
-        }
-        return v;
+    // A forward pass from seat q's observation of (s, b) for a rollout move: logits only.
+    void rollout_forward(const GameState& s, const BeliefState& b, uint8_t q, float* out) {
+        const EvalPosition p{board, &s, &b, q};
+        eval.evaluate(&p, 1, nullptr, out, nullptr, scratch);
+        ++evaluations;
     }
 
     // Plays the determinized game from (s, b) to its end (Leaf::*_ROLLOUT).
@@ -287,7 +299,7 @@ struct Search::Impl {
             } else if (d.n_legal == 1) {
                 events = apply(*board, s, nth_legal(d.mask, d.phase, 0));
             } else {
-                forward(s, b, d.player, logits.data(), nullptr);
+                rollout_forward(s, b, d.player, logits.data());
                 encode_mask(d, mask);
                 const double u_type = unit_interval(draw());
                 const double u_arg = unit_interval(draw());
@@ -300,22 +312,71 @@ struct Search::Impl {
         return terminal_values(*board, s);
     }
 
-    void simulate(int i) {
+    // ---- the stepwise search (search.h): simulations that stop to wait on the network --------
+
+    enum class Wait : uint8_t {
+        NONE,
+        ROOT,    // simulations <= 1: the root's logits for top_move
+        EXPAND,  // an opponent's node (OpponentModel::POLICY) needs its priors mid-descent
+        LEAF,    // the simulation's leaf: the decider's logits, and values
+    };
+
+    // The search in progress, across start / answer calls.
+    Decision root_d{};
+    GameState seen{};
+    BeliefState known{};
+    int sim_index = 0;    // the simulation in progress or next
+    bool in_sim = false;  // simulation sim_index has started (and waits)
+    bool finished = true;
+    Wait wait = Wait::NONE;
+    int wait_node = -1;
+    vector<EvalPosition> requests;
+    SearchResult result;
+    // The simulation in progress: its determinized state and belief, the edge just taken.
+    GameState sim_s{};
+    BeliefState sim_b{};
+    int via_node = -1, via_edge = -1;
+
+    void begin_simulation(int i) {
         const Deal& deal = deals[static_cast<size_t>(i) % deals.size()];
-        GameState s = deal.state;
-        BeliefState b = deal.belief;
+        sim_s = deal.state;
+        sim_b = deal.belief;
         sim_key = random_u64(seed, SIMULATE_STREAM, static_cast<uint64_t>(i));
         draws = 0;
         path.clear();
-        int via_node = -1, via_edge = -1;  // the edge just taken; none at the root
-        int leaf = -1;
-        Values v{};
+        via_node = -1;
+        via_edge = -1;
+    }
 
+    void backup(const Values& v, int leaf) {
+        for (const auto& [n, e] : path) {
+            Node& node = nodes[n];
+            Edge& edge = node.edges[e];
+            ++node.visits;
+            ++edge.visits;
+            for (int q = 0; q < NUM_PLAYERS; ++q) {
+                node.value[q] += v[q];
+                edge.value[q] += v[q];
+            }
+        }
+        if (leaf >= 0) {
+            ++nodes[leaf].visits;
+            for (int q = 0; q < NUM_PLAYERS; ++q) nodes[leaf].value[q] += v[q];
+        }
+        max_depth = max(max_depth, static_cast<int>(path.size()) + (leaf >= 0 ? 1 : 0));
+    }
+
+    // Descends the current simulation until it ends at the end of the game (backed up: true)
+    // or waits on the network (requests filled: false). Re-entered after an EXPAND answer at
+    // the same decision: nothing is changed before a wait, so the descent picks up there.
+    bool advance() {
+        GameState& s = sim_s;
+        BeliefState& b = sim_b;
         for (;;) {
             const Decision d = next_decision(*board, s);
             if (d.kind == DecisionKind::TERMINAL) {
-                v = terminal_values(*board, s);
-                break;
+                backup(terminal_values(*board, s), -1);
+                return true;
             }
             EventList events;
             if (d.kind == DecisionKind::CHANCE) {
@@ -337,13 +398,29 @@ struct Search::Impl {
                 if (d.n_legal == 1) {
                     e = edge_for(n, nth_legal(d.mask, d.phase, 0));
                     ++nodes[n].edges[e].available;
-                } else if (sampled) {
-                    if (nodes[n].logits < 0) expand(n, s, b, nullptr);
-                    e = sample(n, d);
                 } else if (nodes[n].logits < 0) {
-                    v = evaluate(n, s, b);
-                    leaf = n;
-                    break;
+                    requests.clear();
+                    requests.push_back({board, &s, &b, d.player});
+                    wait_node = n;
+                    if (sampled) {
+                        wait = Wait::EXPAND;
+                        return false;
+                    }
+                    wait = Wait::LEAF;
+                    // Only the searcher chooses against the greedy and policy models (the leaf
+                    // is then its own decision), so only its value is read, unless the values
+                    // are shared out.
+                    if (config.leaf == Leaf::VALUE) {
+                        const bool all =
+                            config.opponents == OpponentModel::NETWORK || config.value_share;
+                        for (uint8_t q = 0; q < seats(); ++q) {
+                            if (q == d.player || (!all && q != me)) continue;
+                            requests.push_back({board, &s, &b, q});
+                        }
+                    }
+                    return false;
+                } else if (sampled) {
+                    e = sample(n, d);
                 } else {
                     e = select(n, d);
                 }
@@ -354,22 +431,163 @@ struct Search::Impl {
             }
             observe(b, s.pub, events);
         }
+    }
 
-        for (const auto& [n, e] : path) {
-            Node& node = nodes[n];
-            Edge& edge = node.edges[e];
-            ++node.visits;
-            ++edge.visits;
-            for (int q = 0; q < NUM_PLAYERS; ++q) {
-                node.value[q] += v[q];
-                edge.value[q] += v[q];
+    // Stores answered logits as node n's.
+    void store_logits(int n, const float* l) {
+        const int offset = static_cast<int>(pool.size());
+        pool.insert(pool.end(), l, l + MASK_SIZE);
+        nodes[n].logits = offset;
+    }
+
+    // Runs simulations until one waits on the network or the budget is spent.
+    void pump() {
+        while (sim_index < config.simulations) {
+            if (!in_sim) {
+                begin_simulation(sim_index);
+                in_sim = true;
             }
+            if (!advance()) return;
+            in_sim = false;
+            ++sim_index;
         }
-        if (leaf >= 0) {
-            ++nodes[leaf].visits;
-            for (int q = 0; q < NUM_PLAYERS; ++q) nodes[leaf].value[q] += v[q];
+        finish();
+    }
+
+    void answer(const float* l, const float* win_prob) {
+        if (finished || requests.empty()) {
+            throw logic_error("Search::answer: no evaluation is pending");
         }
-        max_depth = max(max_depth, static_cast<int>(path.size()) + (leaf >= 0 ? 1 : 0));
+        evaluations += static_cast<int>(requests.size());
+        const auto value_of = [&](size_t k) {
+            if (!win_prob) throw logic_error("Search::answer: value leaves need win_prob");
+            return clamp(static_cast<double>(win_prob[k]), 0.0, 1.0);
+        };
+        switch (wait) {
+            case Wait::ROOT:
+                result.action = top_move(l, mask.data(), root_d.phase);
+                result.evaluations = evaluations;
+                requests.clear();
+                wait = Wait::NONE;
+                finished = true;
+                return;
+            case Wait::EXPAND:
+                store_logits(wait_node, l);
+                requests.clear();
+                wait = Wait::NONE;
+                pump();
+                return;
+            case Wait::LEAF: {
+                store_logits(wait_node, l);
+                Values v{};
+                if (config.leaf == Leaf::VALUE) {
+                    for (size_t k = 0; k < requests.size(); ++k) v[requests[k].seat] = value_of(k);
+                    if (config.value_share) {
+                        double total = 0;
+                        for (const double x : v) total += x;
+                        for (int q = 0; q < seats(); ++q) {
+                            v[q] = total > 1e-9 ? v[q] / total : 1.0 / seats();
+                        }
+                    }
+                } else {
+                    requests.clear();
+                    v = rollout(sim_s, sim_b);
+                }
+                backup(v, wait_node);
+                requests.clear();
+                wait = Wait::NONE;
+                in_sim = false;
+                ++sim_index;
+                pump();
+                return;
+            }
+            case Wait::NONE: break;
+        }
+        throw logic_error("Search::answer: no evaluation is pending");
+    }
+
+    void finish() {
+        const Decision& d = root_d;
+        const Node& root = nodes[0];
+        const int pick = choose(d);
+        result.action = pick >= 0 ? root.edges[pick].action
+                                  : top_move(pool.data() + root.logits, mask.data(), d.phase);
+        result.simulations = config.simulations;
+        result.evaluations = evaluations;
+        result.nodes = static_cast<int>(nodes.size());
+        result.max_depth = max_depth;
+        result.root.clear();
+        for (const Edge& edge : root.edges) {
+            if (!is_legal(d.mask, d.phase, edge.action)) continue;
+            RootMove move{edge.action, edge.prior, edge.visits, {}};
+            for (int q = 0; q < NUM_PLAYERS; ++q) {
+                if (edge.visits) move.value[q] = edge.value[q] / edge.visits;
+            }
+            result.root.push_back(move);
+        }
+        finished = true;
+    }
+
+    void start(const Board& b, const GameState& state, const BeliefState& belief,
+               const Decision& d, uint64_t s) {
+        if (d.kind != DecisionKind::PLAYER) {
+            throw invalid_argument("Search::run: not a player decision");
+        }
+        result = SearchResult{};
+        requests.clear();
+        wait = Wait::NONE;
+        finished = false;
+        root_d = d;
+        if (d.n_legal == 1) {
+            result.action = nth_legal(d.mask, d.phase, 0);
+            result.forced = true;
+            finished = true;
+            return;
+        }
+        board = &b;
+        me = d.player;
+        seed = s;
+        evaluations = 0;
+        max_depth = 0;
+
+        // What the searcher may know: the public state and its own cards; its own row of the
+        // belief (the public counters ride along). Nothing below reads `state` or `belief`
+        // again.
+        seen = GameState{};
+        seen.pub = state.pub;
+        seen.hid.hands[me] = state.hid.hands[me];
+        seen.hid.dev_held[me] = state.hid.dev_held[me];
+        if (state.pub.current_player == me) {
+            seen.hid.dev_bought_this_turn = state.hid.dev_bought_this_turn;
+        }
+        known = belief;
+        for (int o = 0; o < NUM_PLAYERS; ++o) known.hand[o] = belief.hand[me];
+
+        encode_mask(d, mask);
+        if (config.simulations <= 1) {
+            requests.push_back({board, &seen, &known, me});
+            wait = Wait::ROOT;
+            return;
+        }
+
+        const int n_deals = min(config.determinizations, config.simulations);
+        deals.clear();
+        for (int k = 0; k < n_deals; ++k) {
+            Deal deal;
+            const uint64_t deal_seed =
+                random_u64(seed, DETERMINIZE_STREAM, static_cast<uint64_t>(k));
+            deal.state = resample_hidden(b, seen, known, me, deal_seed);
+            deal.belief = resampled_belief(known, deal.state, me);
+            deals.push_back(deal);
+        }
+        nodes.clear();
+        pool.clear();
+        nodes.emplace_back();
+        nodes[0].player = me;
+        nodes[0].phase = d.phase;
+        sim_index = 0;
+        in_sim = false;
+        pump();
     }
 
     // The final choice among the root's moves legal in d (see search.h): the edge's index, or
@@ -427,6 +645,10 @@ Search::Search(unique_ptr<ObsEvaluator> owned, const PositionEvaluator* evaluato
     }
     if (!(config.c_puct >= 0)) throw invalid_argument("Search: c_puct must be >= 0");
     if (!(config.temperature >= 0)) throw invalid_argument("Search: temperature must be >= 0");
+    if (!(config.root_noise >= 0 && config.root_noise <= 1)) {
+        throw invalid_argument("Search: root_noise must be in [0, 1]");
+    }
+    if (!(config.root_alpha > 0)) throw invalid_argument("Search: root_alpha must be > 0");
     if (config.leaf == Leaf::VALUE && !e.has_value()) {
         throw invalid_argument("Search: value leaves need a network with a value head");
     }
@@ -438,76 +660,41 @@ const SearchConfig& Search::config() const { return impl_->config; }
 
 SearchResult Search::run(const Board& board, const GameState& state, const BeliefState& belief,
                          const Decision& d, uint64_t seed) {
-    if (d.kind != DecisionKind::PLAYER) {
-        throw invalid_argument("Search::run: not a player decision");
-    }
+    // The stepwise search with every request evaluated alone, in order.
     Impl& m = *impl_;
-    SearchResult result;
-    if (d.n_legal == 1) {
-        result.action = nth_legal(d.mask, d.phase, 0);
-        result.forced = true;
-        return result;
-    }
-    m.board = &board;
-    m.me = d.player;
-    m.seed = seed;
-    m.evaluations = 0;
-    m.max_depth = 0;
-
-    // What the searcher may know: the public state and its own cards; its own row of the
-    // belief (the public counters ride along). Nothing below reads `state` or `belief` again.
-    GameState seen{};
-    seen.pub = state.pub;
-    seen.hid.hands[m.me] = state.hid.hands[m.me];
-    seen.hid.dev_held[m.me] = state.hid.dev_held[m.me];
-    if (state.pub.current_player == m.me) {
-        seen.hid.dev_bought_this_turn = state.hid.dev_bought_this_turn;
-    }
-    BeliefState known = belief;
-    for (int o = 0; o < NUM_PLAYERS; ++o) known.hand[o] = belief.hand[m.me];
-
-    encode_mask(d, m.mask);
-    if (m.config.simulations <= 1) {
-        m.forward(seen, known, m.me, m.logits.data(), nullptr);
-        result.action = top_move(m.logits.data(), m.mask.data(), d.phase);
-        result.evaluations = m.evaluations;
-        return result;
-    }
-
-    const int n_deals = min(m.config.determinizations, m.config.simulations);
-    m.deals.clear();
-    for (int k = 0; k < n_deals; ++k) {
-        Deal deal;
-        const uint64_t deal_seed = random_u64(seed, DETERMINIZE_STREAM, static_cast<uint64_t>(k));
-        deal.state = resample_hidden(board, seen, known, m.me, deal_seed);
-        deal.belief = resampled_belief(known, deal.state, m.me);
-        m.deals.push_back(deal);
-    }
-    m.nodes.clear();
-    m.pool.clear();
-    m.nodes.emplace_back();
-    m.nodes[0].player = m.me;
-    m.nodes[0].phase = d.phase;
-
-    for (int i = 0; i < m.config.simulations; ++i) m.simulate(i);
-
-    const Node& root = m.nodes[0];
-    const int pick = m.choose(d);
-    result.action = pick >= 0 ? root.edges[pick].action
-                              : top_move(m.pool.data() + root.logits, m.mask.data(), d.phase);
-    result.simulations = m.config.simulations;
-    result.evaluations = m.evaluations;
-    result.nodes = static_cast<int>(m.nodes.size());
-    result.max_depth = m.max_depth;
-    for (const Edge& edge : root.edges) {
-        if (!is_legal(d.mask, d.phase, edge.action)) continue;
-        RootMove move{edge.action, edge.prior, edge.visits, {}};
-        for (int q = 0; q < NUM_PLAYERS; ++q) {
-            if (edge.visits) move.value[q] = edge.value[q] / edge.visits;
+    start(board, state, belief, d, seed);
+    vector<float> logits;
+    vector<float> values;
+    const bool value = m.eval.has_value();
+    while (!m.requests.empty()) {
+        const size_t n = m.requests.size();
+        logits.resize(n * MASK_SIZE);
+        values.resize(n);
+        for (size_t k = 0; k < n; ++k) {
+            m.eval.evaluate(&m.requests[k], 1, nullptr, logits.data() + k * MASK_SIZE,
+                            value ? values.data() + k : nullptr, m.scratch);
         }
-        result.root.push_back(move);
+        answer(logits.data(), value ? values.data() : nullptr);
     }
-    return result;
+    return m.result;
+}
+
+void Search::start(const Board& board, const GameState& state, const BeliefState& belief,
+                   const Decision& d, uint64_t seed) {
+    impl_->start(board, state, belief, d, seed);
+}
+
+const vector<EvalPosition>& Search::requests() const { return impl_->requests; }
+
+void Search::answer(const float* logits, const float* win_prob) {
+    impl_->answer(logits, win_prob);
+}
+
+bool Search::done() const { return impl_->finished; }
+
+const SearchResult& Search::result() const {
+    if (!impl_->finished) throw logic_error("Search::result: the search is not done");
+    return impl_->result;
 }
 
 }  // namespace catan

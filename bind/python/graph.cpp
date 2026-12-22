@@ -1,7 +1,8 @@
 // The `catan_engine` bindings of the board-graph network: the encoder's sizes and feature groups
 // (encode/graph_encode.h), the 1v1 mask layout (encode/mask_layout.h), GraphNet (infer/
 // graphnet.h, read from graphnet_export.py's bytes) and graph_rollout() (selfplay/
-// batch_rollout.h: lockstep self-play of GraphNets, with what PPO needs recorded). The API is
+// batch_rollout.h: lockstep self-play of GraphNets, with what PPO needs recorded) and
+// graph_az_selfplay() (selfplay/az.h: search self-play for expert iteration). The API is
 // fixed by catan_engine.pyi; bad arguments raise ValueError.
 
 #include <pybind11/numpy.h>
@@ -17,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "catan/az.h"
 #include "catan/batch_rollout.h"
 #include "catan/encode.h"
 #include "catan/evaluator.h"
@@ -306,6 +308,170 @@ py::dict graph_rollout(const vector<shared_ptr<GraphNet>>& nets, const py::handl
     return out;
 }
 
+py::dict graph_az_selfplay(const shared_ptr<GraphNet>& net, int64_t games, uint64_t first_seed,
+                           bool standard_board, uint64_t seed, int64_t threads, int64_t batch,
+                           int64_t simulations, int64_t fast_simulations, double full_fraction,
+                           int64_t determinizations, double c_puct, double root_noise,
+                           double root_alpha, bool fast_noise, double temperature,
+                           int64_t temperature_turns, const string& opponents, bool half,
+                           const string& variant, bool record, bool record_fast) {
+    if (!net) throw py::value_error("graph_az_selfplay: net is None");
+    if (games < 1 || games > (1 << 30)) throw py::value_error("graph_az_selfplay: games >= 1");
+    if (threads < 1 || batch < 1 || batch > 4096) {
+        throw py::value_error("graph_az_selfplay: threads and batch must be >= 1");
+    }
+    AzOptions o;
+    o.variant = variant_arg(variant);
+    o.first_seed = first_seed;
+    o.standard_board = standard_board;
+    o.seed = seed;
+    o.threads = static_cast<int>(min<int64_t>(threads, 1024));
+    o.batch = static_cast<int>(batch);
+    o.search.simulations = static_cast<int>(min<int64_t>(max<int64_t>(simulations, -1), 1 << 24));
+    o.search.determinizations =
+        static_cast<int>(min<int64_t>(max<int64_t>(determinizations, 0), 1 << 16));
+    o.search.c_puct = c_puct;
+    o.search.root_noise = root_noise;
+    o.search.root_alpha = root_alpha;
+    if (opponents == "network") {
+        o.search.opponents = OpponentModel::NETWORK;
+    } else if (opponents == "policy") {
+        o.search.opponents = OpponentModel::POLICY;
+    } else {
+        throw py::value_error("graph_az_selfplay: opponents must be network or policy");
+    }
+    o.fast_simulations =
+        static_cast<int>(min<int64_t>(max<int64_t>(fast_simulations, -1), 1 << 24));
+    o.full_fraction = full_fraction;
+    o.fast_noise = fast_noise;
+    o.temperature = temperature;
+    o.temperature_turns = static_cast<int>(min<int64_t>(max<int64_t>(temperature_turns, -1), 1 << 16));
+    o.record = record;
+    o.record_fast = record_fast;
+    o.half_inputs = half;
+
+    unique_ptr<GraphEvaluator> eval;
+    try {
+        eval = make_unique<GraphEvaluator>(*net);
+    } catch (const invalid_argument& e) {
+        throw py::value_error(e.what());
+    }
+    const int mask_size = eval->mask_layout().size();
+    const size_t in_bytes = half ? eval->input_bytes() / 2 : eval->input_bytes();
+    const py::ssize_t width = static_cast<py::ssize_t>(GRAPH_INPUT_SIZE);
+    const int seats = rules_of(o.variant).num_players;
+
+    vector<AzGame> records;
+    AzStats stats;
+    string bad;
+    {
+        py::gil_scoped_release nogil;
+        try {
+            records = run_az_selfplay(*eval, static_cast<int>(games), o, &stats);
+        } catch (const invalid_argument& e) {
+            bad = e.what();
+        }
+    }
+    if (!bad.empty()) throw py::value_error(bad);
+
+    size_t rows = 0;
+    for (const AzGame& r : records) rows += r.type.size();
+    const auto n = static_cast<py::ssize_t>(rows);
+    const auto g = static_cast<py::ssize_t>(records.size());
+    py::array x = half ? py::array(py::dtype("float16"), vector<py::ssize_t>{n, width})
+                       : py::array(py::dtype::of<float>(), vector<py::ssize_t>{n, width});
+    py::array_t<uint8_t> mask(vector<py::ssize_t>{n, mask_size});
+    py::array_t<float> target(vector<py::ssize_t>{n, mask_size});
+    py::array_t<uint8_t> phase(n), type(n), arg(n), seat(n), full(n);
+    py::array_t<float> root_value(n);
+    py::array_t<int32_t> game(n), step(n), turn(n);
+    py::array_t<int32_t> winner(g), turns(g), actions(g), searches(g), full_searches(g), forced(g);
+    py::array_t<int64_t> sims(g), evals(g);
+    py::array_t<bool> capped(g);
+    py::array_t<int32_t> vp(vector<py::ssize_t>{g, seats});
+    {
+        auto* xp = static_cast<uint8_t*>(x.mutable_data());
+        uint8_t *mp = mask.mutable_data(), *ph = phase.mutable_data(), *ty = type.mutable_data(),
+                *ar = arg.mutable_data(), *se = seat.mutable_data(), *fu = full.mutable_data();
+        float *tp = target.mutable_data(), *rv = root_value.mutable_data();
+        int32_t *gm = game.mutable_data(), *st = step.mutable_data(), *tu = turn.mutable_data();
+        int32_t *wn = winner.mutable_data(), *gt = turns.mutable_data(),
+                *ac = actions.mutable_data(), *sr = searches.mutable_data(),
+                *fs = full_searches.mutable_data(), *fo = forced.mutable_data(),
+                *vpp = vp.mutable_data();
+        int64_t *si = sims.mutable_data(), *ev = evals.mutable_data();
+        bool* cp = capped.mutable_data();
+        py::gil_scoped_release nogil;
+        size_t at = 0;
+        for (size_t i = 0; i < records.size(); ++i) {
+            AzGame& r = records[i];
+            const size_t k = r.type.size();
+            if (k) {
+                memcpy(xp + at * in_bytes, r.input.data(), k * in_bytes);
+                memcpy(mp + at * mask_size, r.mask.data(), k * mask_size);
+                memcpy(tp + at * mask_size, r.target.data(), k * mask_size * sizeof(float));
+                memcpy(ph + at, r.phase.data(), k);
+                memcpy(ty + at, r.type.data(), k);
+                memcpy(ar + at, r.arg.data(), k);
+                memcpy(se + at, r.seat.data(), k);
+                memcpy(fu + at, r.full.data(), k);
+                memcpy(rv + at, r.root_value.data(), k * sizeof(float));
+                for (size_t j = 0; j < k; ++j) {
+                    gm[at + j] = static_cast<int32_t>(i);
+                    st[at + j] = r.step[j];
+                    tu[at + j] = r.turn[j];
+                }
+            }
+            vector<uint8_t>().swap(r.input);
+            vector<uint8_t>().swap(r.mask);
+            vector<float>().swap(r.target);
+            at += k;
+            wn[i] = r.winner;
+            cp[i] = r.capped;
+            gt[i] = r.turns;
+            ac[i] = r.actions;
+            sr[i] = static_cast<int32_t>(r.searches);
+            fs[i] = static_cast<int32_t>(r.full_searches);
+            fo[i] = static_cast<int32_t>(r.forced);
+            si[i] = r.simulations;
+            ev[i] = r.evaluations;
+            for (int s = 0; s < seats; ++s) vpp[i * seats + s] = r.vp[s];
+        }
+    }
+    py::dict out;
+    out["x"] = x;
+    out["mask"] = mask;
+    out["target"] = target;
+    out["phase"] = phase;
+    out["type"] = type;
+    out["arg"] = arg;
+    out["seat"] = seat;
+    out["full"] = full;
+    out["root_value"] = root_value;
+    out["game"] = game;
+    out["step"] = step;
+    out["turn"] = turn;
+    out["winner"] = winner;
+    out["capped"] = capped;
+    out["n_seats"] = seats;
+    out["vp"] = vp;
+    out["turns"] = turns;
+    out["actions"] = actions;
+    out["searches"] = searches;
+    out["full_searches"] = full_searches;
+    out["forced"] = forced;
+    out["simulations"] = sims;
+    out["evaluations"] = evals;
+    py::dict st;
+    st["encode_seconds"] = stats.encode_seconds;
+    st["forward_seconds"] = stats.forward_seconds;
+    st["total_seconds"] = stats.total_seconds;
+    st["positions"] = stats.positions;
+    st["forwards"] = stats.forwards;
+    out["stats"] = st;
+    return out;
+}
+
 }  // namespace
 
 namespace catan_bind {
@@ -380,6 +546,17 @@ void bind_graph(py::module_& m) {
           py::arg("threads") = 1, py::arg("batch") = 8, py::arg("group") = 0,
           py::arg("half") = false, py::arg("variant") = "dcog1v1", py::arg("record") = true,
           "Self-play of GraphNets in C++, recording nets[0]'s decisions (see catan_engine.pyi).");
+    m.def("graph_az_selfplay", graph_az_selfplay, py::arg("net"), py::arg("games"),
+          py::arg("first_seed") = 1, py::arg("standard_board") = false, py::arg("seed") = 0,
+          py::arg("threads") = 1, py::arg("batch") = 8, py::arg("simulations") = 64,
+          py::arg("fast_simulations") = 0, py::arg("full_fraction") = 1.0,
+          py::arg("determinizations") = 8, py::arg("c_puct") = 0.05, py::arg("root_noise") = 0.0,
+          py::arg("root_alpha") = 0.3, py::arg("fast_noise") = false,
+          py::arg("temperature") = 1.0, py::arg("temperature_turns") = 0,
+          py::arg("opponents") = "network", py::arg("half") = false,
+          py::arg("variant") = "dcog1v1", py::arg("record") = true, py::arg("record_fast") = true,
+          "Search self-play of a GraphNet for expert iteration (selfplay/az.h; see "
+          "catan_engine.pyi).");
 }
 
 }  // namespace catan_bind

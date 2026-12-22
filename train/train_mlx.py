@@ -2,11 +2,16 @@
 
     python train_mlx.py train --run-dir runs/mlx1 [--updates N --games-per-update G ...] [--source fake|cpp]
     python train_mlx.py bench [--n 262144] [--minibatch 16384] [--epochs 1]
+    python train_mlx.py az --run-dir runs/1v1/az1 --init runs/1v1/ppo1/checkpoint.safetensors [--sims 200 ...]
 
 `train` resumes run-dir/checkpoint.safetensors if present (config must match, except updates /
 checkpoint_every). Every PPOConfig field is a flag (--lr, --clip, --lam, --pool-frac, ...).
 --source cpp plays dcog1v1 games in C++ (cpp_source.CppSource, GraphNet on BLAS, all cores);
 --source fake plays the in-memory SyntheticSource (smoke tests; random outcomes).
+`az` is search-guided expert iteration (catan_rl/mlx_net/az.py): C++ search self-play
+(selfplay/az.h) -> replay buffer -> distil -> export -> repeat. Every AZConfig field is a flag;
+--init warm-starts a new run (a PPO/AZ checkpoint.safetensors or a pool/snap_*.safetensors);
+an existing run-dir resumes. --threads / --batch set the self-play's threads and games per thread.
 """
 
 import argparse
@@ -20,9 +25,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import numpy as np  # noqa: E402
 
 
-def add_config_flags(p: argparse.ArgumentParser) -> None:
+def add_config_flags(p: argparse.ArgumentParser, config=None) -> None:
     from catan_rl.mlx_net.ppo import PPOConfig
-    for f in dataclasses.fields(PPOConfig):
+    for f in dataclasses.fields(config or PPOConfig):
         flag = "--" + f.name.replace("_", "-")
         d = f.default
         if isinstance(d, bool):
@@ -58,6 +63,18 @@ def cmd_train(args) -> None:
     trainer = PPO.PPOTrainer(cfg, args.run_dir, graph_config(args), source)
     holder["t"] = trainer
     print(f"run {args.run_dir}: update {trainer.update_count}/{cfg.updates}")
+    trainer.run()
+
+
+def cmd_az(args) -> None:
+    from catan_rl.mlx_net import az as AZ
+    fields = {f.name: getattr(args, f.name) for f in dataclasses.fields(AZ.AZConfig)}
+    cfg = AZ.AZConfig(**fields)
+    source = AZ.CppAZSource(threads=args.threads, batch=args.batch, backend=args.backend)
+    graph = None if args.init else graph_config(args)
+    trainer = AZ.AZTrainer(cfg, args.run_dir, source, init=args.init, graph_cfg=graph)
+    print(f"run {args.run_dir}: iteration {trainer.iteration}/{cfg.iterations}, "
+          f"buffer {trainer.buffer.rows} rows")
     trainer.run()
 
 
@@ -102,7 +119,7 @@ def cmd_bench(args) -> None:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
-    for name in ("train", "bench"):
+    for name in ("train", "bench", "az"):
         q = sub.add_parser(name)
         q.add_argument("--width", type=int, default=64)
         q.add_argument("--hidden", type=int, default=64)
@@ -118,8 +135,16 @@ def main() -> None:
     b.add_argument("--minibatch", type=int, default=16384)
     b.add_argument("--epochs", type=int, default=1)
     b.add_argument("--reps", type=int, default=2)
+    a = sub.choices["az"]
+    a.add_argument("--run-dir", required=True)
+    a.add_argument("--init", default=None, help="warm start for a new run")
+    a.add_argument("--threads", type=int, default=0, help="self-play threads (0: all cores)")
+    a.add_argument("--batch", type=int, default=16, help="games each thread searches together")
+    a.add_argument("--backend", choices=("blas", "portable"), default="blas")
+    from catan_rl.mlx_net.az import AZConfig
+    add_config_flags(a, AZConfig)
     args = p.parse_args()
-    {"train": cmd_train, "bench": cmd_bench}[args.cmd](args)
+    {"train": cmd_train, "bench": cmd_bench, "az": cmd_az}[args.cmd](args)
 
 
 if __name__ == "__main__":
