@@ -24,10 +24,14 @@
 #include "catan/board.h"
 #include "catan/chance.h"
 #include "catan/encode.h"
+#include "catan/evaluator.h"
 #include "catan/graph_encode.h"
+#include "catan/graphnet.h"
+#include "catan/players.h"
 #include "catan/policy.h"
 #include "catan/rng.h"
 #include "catan/rules.h"
+#include "catan/search.h"
 #include "catan/text.h"
 #include "catan/topology.h"
 
@@ -883,6 +887,111 @@ void bind_game(py::module_& m) {
         .def("state_hash", [](const Game& g) { return state_hash(g.state); });
 }
 
+// ---- GraphPlayer: a GraphNet (raw or with search) choosing a Game's move --------------------------
+
+// The network player (players.h NetworkPlayer) or the search player (search.h, SO-ISMCTS over
+// the seat's belief) behind a GraphEvaluator, for Python drivers that play one Game at a time
+// (tools/h2h.py). Both read only what the decider may know (encode_graph; Search copies out the
+// public state, the searcher's own cards and its belief row), so the true Game can be handed in.
+class GraphPlayer {
+public:
+    GraphPlayer(shared_ptr<GraphNet> net, int simulations, bool sample, int determinizations,
+                double c_puct, double temperature, const string& opponents, const string& leaf)
+        : net_(std::move(net)), eval_(make_eval(*net_)) {
+        if (simulations < 0) throw py::value_error("GraphPlayer: simulations must be >= 0");
+        if (simulations >= 2) {
+            SearchConfig c;
+            c.simulations = simulations;
+            c.determinizations = determinizations;
+            c.c_puct = c_puct;
+            c.temperature = temperature;
+            if (opponents == "network") {
+                c.opponents = OpponentModel::NETWORK;
+            } else if (opponents == "policy") {
+                c.opponents = OpponentModel::POLICY;
+            } else if (opponents == "greedy") {
+                c.opponents = OpponentModel::GREEDY;
+            } else {
+                throw py::value_error("GraphPlayer: opponents must be network, policy or greedy");
+            }
+            if (leaf == "value") {
+                c.leaf = Leaf::VALUE;
+            } else if (leaf == "greedy-rollout") {
+                c.leaf = Leaf::GREEDY_ROLLOUT;
+            } else if (leaf == "net-rollout") {
+                c.leaf = Leaf::NETWORK_ROLLOUT;
+            } else {
+                throw py::value_error(
+                    "GraphPlayer: leaf must be value, greedy-rollout or net-rollout");
+            }
+            try {
+                search_ = make_unique<SearchPlayer>(*eval_, c);
+            } catch (const invalid_argument& e) {
+                throw py::value_error(e.what());
+            }
+        } else {
+            net_player_ = make_unique<NetworkPlayer>(*eval_, sample);
+        }
+    }
+
+    // The decider's move as (type, arg); rng seeds the search / the sampled move.
+    pair<int, int> choose(const Game& g, uint64_t rng) {
+        if (!g.player_to_act()) {
+            throw py::value_error(string("GraphPlayer.choose: no player to act, ") +
+                                  kind_text(g.decision.kind));
+        }
+        if (g.board.rules.num_players != 2) {
+            throw py::value_error("GraphPlayer: the graph encoder is for dcog1v1 games");
+        }
+        Action a;
+        {
+            py::gil_scoped_release nogil;
+            a = search_ ? search_->choose_with_belief(g.board, g.state, g.belief, g.decision, rng)
+                        : net_player_->choose_with_belief(g.board, g.state, g.belief,
+                                                          g.decision, rng);
+        }
+        return {idx(a.type), a.arg};
+    }
+
+    py::dict stats() const {
+        const PlayerStats& s = search_ ? search_->stats() : net_player_->stats();
+        py::dict d;
+        d["decisions"] = s.decisions;
+        d["searched"] = s.searched;
+        d["simulations"] = s.simulations;
+        d["evaluations"] = s.evaluations;
+        d["seconds"] = s.seconds;
+        return d;
+    }
+
+private:
+    static unique_ptr<GraphEvaluator> make_eval(const GraphNet& net) {
+        try {
+            return make_unique<GraphEvaluator>(net);
+        } catch (const invalid_argument& e) {
+            throw py::value_error(e.what());
+        }
+    }
+
+    shared_ptr<GraphNet> net_;
+    unique_ptr<GraphEvaluator> eval_;
+    unique_ptr<SearchPlayer> search_;
+    unique_ptr<NetworkPlayer> net_player_;
+};
+
+void bind_graph_player(py::module_& m) {
+    py::class_<GraphPlayer>(m, "GraphPlayer",
+                            "A GraphNet choosing a dcog1v1 Game's move: raw or with search.")
+        .def(py::init<shared_ptr<GraphNet>, int, bool, int, double, double, const string&,
+                      const string&>(),
+             py::arg("net"), py::arg("simulations") = 0, py::arg("sample") = false,
+             py::arg("determinizations") = 8, py::arg("c_puct") = 0.05,
+             py::arg("temperature") = 0.0, py::arg("opponents") = "network",
+             py::arg("leaf") = "value")
+        .def("choose", &GraphPlayer::choose, py::arg("game"), py::arg("rng") = 0)
+        .def("stats", &GraphPlayer::stats);
+}
+
 void bind_vec_games(py::module_& m) {
     py::class_<VecGames>(m, "VecGames", "n independent games for batched play.")
         .def(py::init([](py::ssize_t n, uint64_t first_seed, bool standard,
@@ -934,6 +1043,7 @@ PYBIND11_MODULE(catan_engine, m) {
     bind_vec_games(m);
     catan_bind::bind_rollout(m);
     catan_bind::bind_graph(m);
+    bind_graph_player(m);
 
     m.def("random_below", random_below_arg, py::arg("seed"), py::arg("stream"), py::arg("index"),
           py::arg("bound"), "The engine's counter-based RNG: uniform in [0, bound).");

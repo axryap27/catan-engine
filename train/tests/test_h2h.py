@@ -1,0 +1,225 @@
+"""tools/h2h.py: head-to-head matches against the jvstokes/catan players.
+
+Skipped unless their clone is available (CATAN_THEIRS, default
+/Users/aarya/Downloads/projects/jvstokes-catan, with engine/libcatan.so and weights/) and the
+catan_engine module has GraphPlayer (build/h2h-python or a rebuilt build/python)."""
+
+import importlib.util
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+THEIRS = Path(os.environ.get("CATAN_THEIRS", "/Users/aarya/Downloads/projects/jvstokes-catan"))
+if not (THEIRS / "engine" / "libcatan.so").exists() or not (THEIRS / "weights").is_dir():
+    pytest.skip("jvstokes/catan clone not available (CATAN_THEIRS)", allow_module_level=True)
+pytest.importorskip("mlx.core")
+
+
+def load_tool():
+    spec = importlib.util.spec_from_file_location("h2h", ROOT / "tools" / "h2h.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["h2h"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+H = load_tool()
+ce = H.import_ce()  # before catan_rl.engine, so both see the module with GraphPlayer
+if not hasattr(ce, "GraphPlayer"):
+    pytest.skip("catan_engine was built without GraphPlayer", allow_module_level=True)
+torch = pytest.importorskip("torch")
+from catan_rl import graphnet as G  # noqa: E402
+from catan_rl import graphnet_export as GX  # noqa: E402
+
+TIMING = ("seconds", "think_a", "think_b", "match", "a", "b")
+
+
+@pytest.fixture(scope="module")
+def net_path(tmp_path_factory):
+    kw = dict(ce.GRAPH_SIZES, width=32, hidden=24, global_width=48, head=40, depth=2)
+    torch.manual_seed(3)
+    net = G.GraphNet(G.GraphConfig(**kw))
+    g = torch.Generator().manual_seed(103)
+    with torch.no_grad():
+        for p in net.parameters():
+            r = torch.randn(p.shape, generator=g)
+            p.copy_(r / p.shape[-1] ** 0.5 if p.dim() >= 2 else 0.1 * r)
+    path = tmp_path_factory.mktemp("h2h") / "net.bin"
+    path.write_bytes(GX.to_bytes(net.eval(), ce.GRAPH_FEATURE_VERSION))
+    return str(path)
+
+
+def strip(r: dict) -> dict:
+    return {k: v for k, v in r.items() if k not in TIMING}
+
+
+def test_their_action_inverts_composites():
+    ctx = H.Context("ours:greedy", "ours:greedy", None)
+    seen = set()
+    for seed in range(1, 6):
+        g = ce.Game(seed, variant="dcog1v1")
+        rng = np.random.default_rng(seed)
+        while not g.done and g.ply < 3000:
+            comp = ctx.ours.composites(g)
+            for a, steps in comp.items():
+                assert ctx.ours.their_action(steps) == a
+                seen.add(steps[0][0])
+            keys = sorted(comp)
+            steps = comp[keys[rng.integers(len(keys))]] if rng.random() < 0.3 else None
+            if steps is None:  # greedy: one whole move, sub-steps included
+                steps = [g.greedy_action()]
+                c = g.copy()
+                c.step(*steps[0])
+                while c.kind == ce.DecisionKind.PLAYER and c.phase in (
+                        ce.Phase.YOP_PICK, ce.Phase.MONOPOLY_PICK, ce.Phase.EXCHANGE_RECV):
+                    steps.append(c.greedy_action())
+                    c.step(*steps[-1])
+            for t, arg in steps:
+                g.step(t, arg)
+            while g.kind == ce.DecisionKind.PLAYER and g.phase == ce.Phase.STEAL:
+                g.step(*g.legal_actions()[0])
+    assert len(seen) >= 8  # settle, city, road, roll, end, buy, trade, robber, ... were covered
+
+
+@pytest.mark.parametrize("a,b", [("ours:NET", "theirs:checkpoint:weights/catan.safetensors"),
+                                 ("theirs:greedy", "ours:NET?sims=8&dets=2")])
+def test_engines_stay_in_lockstep(net_path, a, b):
+    """Full state comparison after every move (dcog_diff's views), both seat orders."""
+    ctx = H.Context(a.replace("NET", net_path), b.replace("NET", net_path), H.LUCK_DEFAULT)
+    for side in (0, 1):
+        r = H.play_game(ctx, 7, side, check=True)
+        assert r["winner_seat"] in (0, 1) or r["capped"]
+        assert r["draws"][0] > 20  # dice were forced in both
+
+
+def test_deterministic_and_worker_independent(net_path, tmp_path):
+    a = f"ours:{net_path}?sims=8&dets=2"
+    b = "theirs:search:weights/catan.safetensors?sims=8"
+    ctx = H.Context(a, b, H.LUCK_DEFAULT)
+    first = [strip(H.play_game(ctx, 11, s)) for s in (0, 1)]
+    ctx2 = H.Context(a, b, H.LUCK_DEFAULT)
+    again = [strip(H.play_game(ctx2, 11, s)) for s in (1, 0)][::-1]  # other order, fresh players
+    assert first == again
+    one = H.run_match(a, b, [11, 12], str(tmp_path / "w1.jsonl"), workers=1, log=lambda s: None)
+    two = H.run_match(a, b, [11, 12], str(tmp_path / "w2.jsonl"), workers=2, log=lambda s: None)
+    key = lambda r: (r["board"], r["side"])  # noqa: E731
+    assert sorted(map(strip, one), key=key) == sorted(map(strip, two), key=key)
+    assert sorted((strip(r) for r in one if r["board"] == 11), key=key) == first
+    # Resume: nothing left to play.
+    assert H.run_match(a, b, [11, 12], str(tmp_path / "w1.jsonl"), log=lambda s: None) == []
+
+
+def test_pairs_share_the_dice():
+    """Balanced dice from the shared stream: both games of a pair roll the same totals, roll
+    for roll (the n-th roll is turn n's, and its distribution depends only on the history)."""
+    ctx = H.Context("ours:greedy", "theirs:greedy", None)
+    for board in (21, 22):
+        r0, r1 = (H.play_game(ctx, board, side)["rolls"] for side in (0, 1))
+        n = min(len(r0), len(r1))
+        assert n > 20 and r0[:n] == r1[:n]
+
+
+def test_their_view_hides_our_dev_cards():
+    """Their player at seat 0 gets the same view whichever hidden dev cards seat 1 holds."""
+    ctx = H.Context("ours:greedy", "ours:greedy", None)
+    E = ctx.E
+    tg = E.Game(seed=5, config=ctx.config)
+    for _ in range(4000):  # greedy play; seat 1 buys whenever it can
+        if tg.over:
+            break
+        st = tg.state()
+        hidden = int(np.sum(st["p1_dev"]))
+        if tg.decision == 0 and tg.phase == 3 and hidden > 0:
+            held = int(np.flatnonzero(st["p1_dev"])[0])
+            deck = st["deck"][: st["deck_n"]]
+            others = [i for i, c in enumerate(deck) if c != held and c != 1]
+            if others and held != 1:
+                break
+        legal = tg.legal()
+        a = E.A_BUYDEV if tg.decision == 1 and legal[E.A_BUYDEV] else tg.bot_action(E.BOT_GREEDY)
+        tg.apply(int(a))
+        tg.auto_forced()
+    else:
+        pytest.fail("no position with a hidden card of seat 1")
+    assert not tg.over
+    st = tg.state()
+    j = others[0]
+    swapped = dict(st)
+    swapped["p1_dev"] = st["p1_dev"].copy()
+    swapped["deck"] = st["deck"].copy()
+    new = int(st["deck"][j])
+    swapped["p1_dev"][held] -= 1
+    swapped["p1_dev"][new] += 1
+    swapped["deck"][j] = held
+    tg2 = tg.clone()
+    tg2.set_state(swapped)
+    assert not np.array_equal(tg2.state()["p1_dev"], st["p1_dev"])
+    for seed in (1, 2, 3):
+        v1 = H.their_view(ctx, tg, 0, seed, [("buy", 0)]).state()
+        v2 = H.their_view(ctx, tg2, 0, seed, [("buy", 0)]).state()
+        for k in v1:
+            assert np.array_equal(v1[k], v2[k]), k
+        assert np.array_equal(v1["p0_dev"], st["p0_dev"])  # its own cards are untouched
+
+
+def test_our_players_ignore_the_opponents_dev_card(net_path):
+    """Two games that differ only in the dev card seat 1 drew: seat 0's players choose the
+    same moves (graph observation equal, search and greedy equal)."""
+    g = ce.Game(9, variant="dcog1v1", auto_chance=False)
+    BUY, END = int(ce.ActionType.BUY_DEV), int(ce.ActionType.END_TURN)
+    pair, pending_buy = None, False
+    while not g.done and g.ply < 6000:
+        if g.kind == ce.DecisionKind.CHANCE:
+            w = g.chance_weights()
+            live = [i for i, x in enumerate(w) if x > 0]
+            if pending_buy and len(live) >= 2 and g.current_player == 1:
+                g2 = g.copy()
+                g.apply_chance(live[0])
+                g2.apply_chance(live[1])
+                pair = (g, g2)
+                break
+            g.apply_chance(max(range(len(w)), key=lambda i: w[i]))
+            continue
+        pending_buy = False
+        if g.decider == 1 and g.is_legal(BUY):
+            g.step(BUY)
+            pending_buy = True
+            continue
+        g.step(*g.greedy_action())
+    assert pair is not None
+    g1, g2 = pair
+    assert g1.dev_cards(1) != g2.dev_cards(1)
+    for gg in pair:  # seat 1 ends its turn; seat 0 rolls (same total in both)
+        while gg.kind == ce.DecisionKind.PLAYER and gg.decider == 1 and not gg.is_legal(END):
+            gg.step(*gg.legal_actions()[0])
+        if gg.decider == 1:
+            gg.step(END)
+    net = ce.GraphNet(Path(net_path).read_bytes())
+    search = ce.GraphPlayer(net, simulations=32, determinizations=4)
+    raw = ce.GraphPlayer(net)
+    checked = 0
+    for _ in range(40):
+        if g1.done or g2.done:
+            break
+        if g1.kind == ce.DecisionKind.CHANCE:
+            w1, w2 = g1.chance_weights(), g2.chance_weights()
+            assert w1 == w2
+            k = max(range(len(w1)), key=lambda i: w1[i])
+            g1.apply_chance(k)
+            g2.apply_chance(k)
+            continue
+        if g1.decider != 0:
+            break
+        assert np.array_equal(g1.graph_observation(0), g2.graph_observation(0))
+        m1, m2 = search.choose(g1, 77), search.choose(g2, 77)
+        assert m1 == m2
+        assert raw.choose(g1, 5) == raw.choose(g2, 5)
+        assert g1.greedy_action() == g2.greedy_action()
+        g1.step(*m1)
+        g2.step(*m2)
+        checked += 1
+    assert checked >= 2

@@ -456,6 +456,26 @@ class GraphNet:
         """Engine masks (B, MASK_SIZE) -> this net's layout (B, mask_size). ValueError if a
         legal entry has no column in the net's layout."""
 
+class GraphPlayer:
+    """A GraphNet choosing the move of a dcog1v1 Game's decider (search/players.h behind a
+    GraphEvaluator): with simulations 0 or 1 the network's top move (or, with sample, a move
+    drawn from its two-part distribution with the rng), else SO-ISMCTS (search/search.h) with
+    `simulations`, `determinizations`, `c_puct`, `temperature`, `opponents` ("network": max^n,
+    "policy" or "greedy") and `leaf` ("value", "greedy-rollout", "net-rollout"). Reads only what
+    the decider may know (encode_graph; the search copies out the public state, its own cards
+    and its own belief), so the true Game can be passed. Keeps per-player counters and scratch:
+    one per thread. ValueError for bad settings or a net that does not read encode_graph."""
+
+    def __init__(self, net: GraphNet, simulations: int = 0, sample: bool = False,
+                 determinizations: int = 8, c_puct: float = 0.05, temperature: float = 0.0,
+                 opponents: str = "network", leaf: str = "value") -> None: ...
+    def choose(self, game: Game, rng: int = 0) -> tuple[int, int]:
+        """(type, arg) for game's decider; rng seeds the search or the sampled move (forced
+        decisions are returned without a forward pass). ValueError unless a player is to act
+        in a 2-player game."""
+    def stats(self) -> dict[str, float]:
+        """"decisions", "searched", "simulations", "evaluations", "seconds" so far."""
+
 def graph_rollout(nets: list[GraphNet], lineup: npt.ArrayLike, first_seed: int = 1,
                   standard_board: bool = False, seed: int = 0, threads: int = 1,
                   batch: int = 8, group: int = 0, half: bool = False,

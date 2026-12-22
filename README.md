@@ -35,7 +35,7 @@ build/release/tools/catan_bench 20000 --encode --latency          # adds belief 
 build/release/tools/catan_match greedy random 250 --variant dcog1v1 # 1v1 dcog rules, both seats per seed
 ```
 
-Rules variants (`core/include/catan/variant.h`): `standard` (the default, 4 players) and `dcog1v1`, the catan.dcog.com ranked 1v1 game (15 VP, friendly robber, balanced dice, 3000-action cap; `notes/dcog-rules.md` lists every difference and its source). `tools/dcog_diff.py` checks the variant move by move against the jvstokes/catan engine.
+Rules variants (`core/include/catan/variant.h`): `standard` (the default, 4 players) and `dcog1v1`, the catan.dcog.com ranked 1v1 game (15 VP, friendly robber, balanced dice, 3000-action cap; `notes/dcog-rules.md` lists every difference and its source). `tools/dcog_diff.py` checks the variant move by move against the jvstokes/catan engine. `tools/h2h.py` plays our players (GraphNet raw or with search, greedy) against the jvstokes/catan players through the same bridge (`tools/dcog_bridge.py`): paired boards with seats swapped, shared dice, luck-adjusted scores, opponents' hidden cards never visible (see its docstring; needs `ce.GraphPlayer`).
 
 Tests:
 

@@ -217,3 +217,49 @@ def test_ppo_trainer_runs_on_the_cpp_source(tmp_path, half):
     for _ in range(3):  # the third update plays snapshots from the pool
         stats = t.step()
         assert np.isfinite(stats["loss"]) and stats["n"] > 100
+
+
+# ---- ce.GraphPlayer (bind/python/module.cpp): the net, raw or with search, on one Game ------
+
+def _graph_player_or_skip():
+    if not hasattr(ce, "GraphPlayer"):
+        pytest.skip("catan_engine was built without GraphPlayer")
+
+
+@pytest.mark.parametrize("kw", [{}, {"sample": True}, {"simulations": 16, "determinizations": 2},
+                                {"simulations": 8, "opponents": "policy", "c_puct": 0.5}])
+def test_graph_player_plays_legal_deterministic_games(kw):
+    _graph_player_or_skip()
+    net = ce.GraphNet(GX.to_bytes(make(2), ce.GRAPH_FEATURE_VERSION))
+    runs = []
+    for _ in range(2):
+        p = ce.GraphPlayer(net, **kw)
+        g = ce.Game(4, variant="dcog1v1")
+        moves = []
+        while not g.done and len(moves) < 300:
+            m = p.choose(g, len(moves))
+            assert g.is_legal(*m)
+            g.step(*m)
+            moves.append(m)
+        runs.append(moves)
+        s = p.stats()
+        assert s["decisions"] == len(moves) and s["searched"] > 0
+        assert (s["simulations"] > 0) == (kw.get("simulations", 0) >= 2)
+    assert runs[0] == runs[1]
+
+
+def test_graph_player_refusals():
+    _graph_player_or_skip()
+    net = ce.GraphNet(GX.to_bytes(make(2), ce.GRAPH_FEATURE_VERSION))
+    with pytest.raises(ValueError):
+        ce.GraphPlayer(net, simulations=8, opponents="nobody")
+    with pytest.raises(ValueError):
+        ce.GraphPlayer(net, simulations=-1)
+    with pytest.raises(ValueError):
+        ce.GraphPlayer(net).choose(ce.Game(1), 0)  # a 4-player game
+    g = ce.Game(1, variant="dcog1v1", auto_chance=False)
+    g.step(*g.legal_actions()[0])
+    while g.kind != ce.DecisionKind.CHANCE:
+        g.step(*g.legal_actions()[0])
+    with pytest.raises(ValueError):
+        ce.GraphPlayer(net).choose(g, 0)
