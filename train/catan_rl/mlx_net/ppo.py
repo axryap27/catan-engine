@@ -161,7 +161,8 @@ def make_update(net, optimizer, tables: PolicyTables, cfg: PPOConfig, aux: bool 
 
 # ---- trainer -------------------------------------------------------------------------------------
 
-_RESUME_FREE = {"updates", "checkpoint_every", "compile"}   # may differ when resuming
+_RESUME_FREE = {"updates", "checkpoint_every", "compile",   # may differ when resuming
+                "games_per_update", "minibatch"}         # throughput knobs, same objective
 
 
 class PPOTrainer:
