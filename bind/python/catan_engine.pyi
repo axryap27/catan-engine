@@ -15,6 +15,12 @@ Conventions
   shape or dtype) raises ValueError.
 - Everything is deterministic in the seed: the board is random_board(seed) (or the standard
   board), and dice, dev draws and steals are drawn from the seed as the C++ drivers do.
+- Rules variants (core/include/catan/variant.h): "standard" (the default: 4 players, 10 VP)
+  and "dcog1v1" (the catan.dcog.com ranked 1v1 game: 2 players in seats 0 and 1, 15 VP,
+  discard above 9, friendly robber below 3 public VP, balanced dice, no trading back,
+  rotated harbor frame, 3000-action cap). In a 2-player game seats 2 and 3 are empty (zero
+  everywhere), a STEAL arg 0 is the one opponent, and observation rows of relative seats 2
+  and 3 are zero.
 """
 
 import enum
@@ -28,7 +34,10 @@ MASK_SIZE: int  # 225
 NUM_PLAYERS: int  # 4
 NUM_ACTION_TYPES: int  # 13
 VICTORY_POINTS_TO_WIN: int  # 10
-TURN_CAP: int  # 1000
+TURN_CAP: int  # 1000 (standard rules)
+RULES_FEATURES: int  # 64: size of rules_observation(); see RULES_* in encode.h
+RULES_ENCODE_VERSION: int
+VARIANTS: list[str]  # ["standard", "dcog1v1"]
 
 # Observation sections: name -> (byte offset, rows, bytes per row); see OBS_SECTIONS in encode.h.
 OBS_SECTIONS: dict[str, tuple[int, int, int]]
@@ -121,7 +130,14 @@ def topology() -> dict[str, list]:
     """Fixed board geometry from topology.h: "hex_coord" [(q, r)] * 19, "hex_vertices",
     "hex_edges", "hex_neighbors" (None for sea) [[6 ints]] * 19, "vertex_hexes",
     "vertex_vertices", "vertex_edges" (variable-length lists, padding dropped) * 54,
-    "edge_vertices" [(v0, v1)] * 72, "port_slots" [(edge, v0, v1, hex)] * 9."""
+    "edge_vertices" [(v0, v1)] * 72, "port_slots" [(edge, v0, v1, hex)] * 9 (the printed
+    harbor frame), "coast" [(edge, v0, v1, hex)] * 30 (coastal edges clockwise from port slot
+    0's), "port_slot_coast" [int] * 9 (each port slot's position on the coast)."""
+
+def rules(variant: str = "standard") -> dict[str, object]:
+    """A variant's rules table: "variant", "num_players", "vp_to_win", "discard_threshold",
+    "friendly_robber_vp" (0: off), "balanced_dice", "no_trade_back", "rotate_ports",
+    "turn_cap" (0: none), "action_cap" (0: none). ValueError for an unknown variant."""
 
 class Game:
     """One game: board, full state, every observer's belief, and the seed for chance.
@@ -130,9 +146,15 @@ class Game:
     the seed right after each step, so a game only ever waits on a player or is over."""
 
     def __init__(self, seed: int, standard_board: bool = False,
-                 auto_chance: bool = True) -> None: ...
+                 auto_chance: bool = True, variant: str = "standard") -> None: ...
     @property
     def seed(self) -> int: ...
+    @property
+    def variant(self) -> str: ...
+    @property
+    def rules(self) -> dict[str, object]: ...  # as rules(variant)
+    @property
+    def num_players(self) -> int: ...
 
     # ---- state (read-only) ----
     @property
@@ -152,7 +174,30 @@ class Game:
     def done(self) -> bool: ...  # TERMINAL
     @property
     def winner(self) -> int | None:
-        """The seat that reached 10 VP; None while playing or if the turn cap ended the game."""
+        """The seat that reached the VP target; None while playing or if a cap (turn cap, or
+        the dcog action cap) ended the game."""
+    @property
+    def capped(self) -> bool: ...  # over, ended by a cap with no winner
+    @property
+    def actions(self) -> int:
+        """Actions counted toward the action cap (dcog counting); 0 without one."""
+    @property
+    def bank(self) -> list[int]: ...  # per Resource
+    @property
+    def traded_for(self) -> list[int]:
+        """Resources received from the bank this turn (no_trade_back: not tradable back)."""
+    def dice_state(self) -> dict[str, object]:
+        """Balanced dice state (all zero under standard rules): "left" [int] * 11 cards per
+        total 2..12, "recent" [outcome index] (last 5 rolls, oldest first), "sevens" [int] * 4,
+        "streak_seat" int | None, "streak" int, "rolled" [seat]."""
+    def state_dict(self) -> dict[str, object]:
+        """The whole GameState as plain values (full truth; debugging and differential tests):
+        PublicState fields by name ("vertex" [(owner, is_city) | None] * 54, "roads" [[edge]]
+        per seat, "hand_size", "public_vp", "road_len", "pieces_left", "robber",
+        "longest_road_holder", ... ) and HiddenState's "hands", "dev_held", "dev_deck",
+        "dev_bought_this_turn"."""
+    def robber_protected(self, player: int) -> bool:
+        """The friendly robber spares this seat now (public VP below the threshold)."""
     @property
     def public_vp(self) -> list[int]: ...
     @property
@@ -164,7 +209,9 @@ class Game:
         """True dev cards held per DevCard. Full truth (debugging only)."""
     def board(self) -> dict[str, list]:
         """"hex_type" [int HexType] * 19 (5 = desert), "token" [int] * 19 (0 = desert),
-        "port_type" [int PortType] * 9 (5 = 3:1) per port slot, "robber" int hex."""
+        "port_type" [int PortType] * 9 (5 = 3:1) per port slot, "ports" [(edge, v0, v1, hex)]
+        * 9 where each harbor actually is (rotated along the coast under dcog1v1),
+        "vertex_port" [int PortType | None] * 54, "robber" int hex."""
 
     # ---- acting ----
     def legal_actions(self) -> list[tuple[int, int]]:
@@ -178,7 +225,11 @@ class Game:
     def chance_weights(self) -> list[int]:
         """Outcome weights of the pending chance decision, one per outcome (11 for dice, 5 for
         dev draws and steals; index = outcome, see decision.h); [] unless kind is CHANCE (only
-        reachable with auto_chance=False)."""
+        reachable with auto_chance=False). Integers: balanced dice weights can be large."""
+    def next_roll_weights(self, roller: int | None = None) -> list[int]:
+        """Integer weights of the next roll's totals 2..12 for `roller` (default: the current
+        player before their roll, else the next seat) in the current state: 2d6 counts, or
+        under balanced dice the exact weights the engine would use. For dice expectimax."""
     def apply_chance(self, outcome: int) -> list[Event]:
         """Resolve the pending chance decision; ValueError if none or weight 0."""
     def greedy_action(self) -> tuple[int, int]:
@@ -189,6 +240,10 @@ class Game:
     def observation(self, observer: int | None = None) -> npt.NDArray[np.uint8]:
         """encode() for `observer` (default: the decider), shape (OBS_SIZE,). Uses only what
         that seat may know. ValueError if observer is None and no player is to act."""
+    def rules_observation(self, observer: int | None = None) -> npt.NDArray[np.uint8]:
+        """encode_rules() for `observer` (default: the decider), shape (RULES_FEATURES,):
+        the rules and their public state (balanced dice, protection, traded_for, next-roll
+        odds); public only."""
     def mask(self) -> npt.NDArray[np.uint8]:
         """encode_mask() of the current decision, shape (MASK_SIZE,); all zero unless PLAYER."""
 
@@ -216,7 +271,8 @@ class VecGames:
     greedy_actions exactly as a Game with that seed would. The GIL is released while stepping
     and encoding."""
 
-    def __init__(self, n: int, first_seed: int = 1, standard_board: bool = False) -> None: ...
+    def __init__(self, n: int, first_seed: int = 1, standard_board: bool = False,
+                 variant: str = "standard") -> None: ...
     @property
     def n(self) -> int: ...
     @property
@@ -226,13 +282,15 @@ class VecGames:
     def observe(self) -> tuple[npt.NDArray[np.uint8], npt.NDArray[np.uint8], npt.NDArray[np.int8]]:
         """(obs (n, OBS_SIZE), mask (n, MASK_SIZE), decider (n,)): each game's current decider,
         its observation and the legal-move mask."""
+    def rules_observations(self) -> npt.NDArray[np.uint8]:
+        """(n, RULES_FEATURES): each game's rules block for its current decider."""
     def step(self, types: npt.ArrayLike, args: npt.ArrayLike) -> tuple[
             npt.NDArray[np.bool_], npt.NDArray[np.int8], npt.NDArray[np.uint8],
             npt.NDArray[np.uint16]]:
         """Apply one action per game (types and args: integer arrays of shape (n,)).
 
         Returns (done (n,), winner (n,), vp (n, 4), turns (n,)). For a game that ended in this
-        step: done is True, winner its winning seat or -1 if the turn cap ended it, vp the true
+        step: done is True, winner its winning seat or -1 if a cap ended it, vp the true
         final VP of each seat, turns its turn count; that game has already restarted. For the
         others: False, -1, zeros, 0. Raises ValueError naming the first illegal game, before
         any game is changed."""

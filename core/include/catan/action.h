@@ -33,7 +33,8 @@ enum class Head : uint8_t { NONE, VERTEX, EDGE, TILE, DEVCARD, PLAYER, RESOURCE 
 struct Action {
     ActionType type;
     // VERTEX: vertex id. EDGE: edge id. TILE: hex id. DEVCARD: DevCard. RESOURCE: Resource.
-    // PLAYER: seat relative to the decider, clockwise: 0 = next seat, 1 = across, 2 = previous.
+    // PLAYER: seat relative to the decider, clockwise: 0 = next seat, 1 = across, 2 = previous
+    // (2 players: 0 = the opponent).
     // NONE: 0.
     uint8_t arg = 0;
 };
@@ -58,12 +59,13 @@ constexpr Head param_head(Phase phase, ActionType type) {
     }
 }
 
-// Absolute seat for a relative PLAYER arg, and back.
-constexpr uint8_t seat_from_relative(uint8_t decider, uint8_t rel) {
-    return static_cast<uint8_t>((decider + 1 + rel) % NUM_PLAYERS);
+// Absolute seat for a relative PLAYER arg, and back, in a game of n_players seats (rel 0 is
+// the next seat; with 2 players it is the only other one).
+constexpr uint8_t seat_from_relative(uint8_t decider, uint8_t rel, int n_players = NUM_PLAYERS) {
+    return static_cast<uint8_t>((decider + 1 + rel) % n_players);
 }
-constexpr uint8_t relative_from_seat(uint8_t decider, uint8_t seat) {
-    return static_cast<uint8_t>((seat + NUM_PLAYERS - decider - 1) % NUM_PLAYERS);
+constexpr uint8_t relative_from_seat(uint8_t decider, uint8_t seat, int n_players = NUM_PLAYERS) {
+    return static_cast<uint8_t>((seat + n_players - decider - 1) % n_players);
 }
 
 }  // namespace catan

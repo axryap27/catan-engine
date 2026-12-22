@@ -205,8 +205,8 @@ array<array<uint8_t, NUM_RES>, NUM_PLAYERS> deal_resources(const Board& board,
 
 // Deals opponents' dev cards and the deck into `out`. The first bought_this_turn cards of the
 // current player's segment are the ones bought this turn.
-void deal_dev(const GameState& truth, const BeliefState& belief, uint8_t o, Rng& rng,
-              GameState& out) {
+void deal_dev(const Board& board, const GameState& truth, const BeliefState& belief, uint8_t o,
+              Rng& rng, GameState& out) {
     const PublicState& pub = truth.pub;
     DevDeal d;
     [[maybe_unused]] int knights = 0;
@@ -232,19 +232,20 @@ void deal_dev(const GameState& truth, const BeliefState& belief, uint8_t o, Rng&
     const uint8_t cur = pub.current_player;
     const int k = cur == o ? 0 : belief.bought_this_turn;
     CATAN_CHECK(k <= d.len[cur]);
-    const bool won = pub.phase == Phase::TERMINAL && pub.turn < TURN_CAP;
+    const bool won = winner(board, pub) != NONE;
     const bool live = pub.phase != Phase::TERMINAL;
+    const int vp_to_win = board.rules.vp_to_win;
     array<int, NUM_PLAYERS + 1> cap;
     cap.fill(UNCAPPED);
     int old_cap = UNCAPPED;
     for (int t = 0; t < NUM_PLAYERS; ++t) {
         if (t == o) continue;
-        const int before = VICTORY_POINTS_TO_WIN - 1 - belief.vp_at_turn_end[t];
+        const int before = vp_to_win - 1 - belief.vp_at_turn_end[t];
         if (t == cur && won) continue;
         if (t == cur && live) {
             // Old cards are capped by the last turn end, all of them by the VP shown now.
             old_cap = before;
-            cap[t] = min(VICTORY_POINTS_TO_WIN - 1 - pub.public_vp[t], before + k);
+            cap[t] = min(vp_to_win - 1 - pub.public_vp[t], before + k);
         } else {
             cap[t] = before;
         }
@@ -358,6 +359,11 @@ void observe(BeliefState& b, [[maybe_unused]] const PublicState& after, const Ev
 }
 
 const char* belief_violation(const BeliefState& b, const GameState& truth, uint8_t observer) {
+    return belief_violation(standard_board(), b, truth, observer);
+}
+
+const char* belief_violation(const Board& board, const BeliefState& b, const GameState& truth,
+                             uint8_t observer) {
     const PublicState& pub = truth.pub;
     const HiddenState& hid = truth.hid;
     for (int o = 0; o < NUM_PLAYERS; ++o) {
@@ -391,14 +397,15 @@ const char* belief_violation(const BeliefState& b, const GameState& truth, uint8
     }
 
     const uint8_t cur = pub.current_player;
-    const bool won = pub.phase == Phase::TERMINAL && pub.turn < TURN_CAP;
+    const bool won = winner(board, pub) != NONE;
     const bool live = pub.phase != Phase::TERMINAL;
+    const int vp_to_win = board.rules.vp_to_win;
     for (int t = 0; t < NUM_PLAYERS; ++t) {
         const int vp = hid.dev_held[t][VP];
         const int old = t == cur && live ? vp - hid.dev_bought_this_turn[VP] : vp;
         if (t == cur && won) continue;
-        if (b.vp_at_turn_end[t] + old >= VICTORY_POINTS_TO_WIN) return "VP cards above last turn";
-        if (t == cur && live && pub.public_vp[t] + vp >= VICTORY_POINTS_TO_WIN) {
+        if (b.vp_at_turn_end[t] + old >= vp_to_win) return "VP cards above last turn";
+        if (t == cur && live && pub.public_vp[t] + vp >= vp_to_win) {
             return "current player should have won";
         }
     }
@@ -440,7 +447,7 @@ GameState resample_hidden(const Board& board, const GameState& truth, const Beli
                                                        dealt[t][r]);
         }
     }
-    deal_dev(truth, belief, observer, rng, out);
+    deal_dev(board, truth, belief, observer, rng, out);
     return out;
 }
 

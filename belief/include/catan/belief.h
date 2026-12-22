@@ -61,6 +61,10 @@ void observe(BeliefState& belief, const PublicState& after, const EventList& eve
 // resample_hidden enforces. With `observer` set, only that observer's row of `hand` is checked
 // (the public parts still are): the guarantee resample_hidden gives. Returns nullptr if sound,
 // else a static description.
+// The VP bounds come from the board's rules (vp_to_win; a game ended by a cap has no winner);
+// the overload without a board checks against the standard rules.
+const char* belief_violation(const Board& board, const BeliefState& belief, const GameState& truth,
+                             uint8_t observer = NONE);
 const char* belief_violation(const BeliefState& belief, const GameState& truth,
                              uint8_t observer = NONE);
 
@@ -81,8 +85,9 @@ uint8_t hand_max(const BeliefState& belief, const PublicState& pub, uint8_t obse
 // Stream::RESAMPLE). Guarantees: invariant_violation(board, result) == nullptr,
 // belief_violation(belief, result, observer) == nullptr, play can continue from the result, and no
 // opponent holds hidden VP cards that would already have won (for the current player:
-// public_vp + VP cards < 10 now and vp_at_turn_end + VP cards held before this turn < 10; for
-// others: vp_at_turn_end + VP cards < 10; a TERMINAL state's winner is unconstrained).
+// public_vp + VP cards < vp_to_win now and vp_at_turn_end + VP cards held before this turn <
+// vp_to_win; for others: vp_at_turn_end + VP cards < vp_to_win; a TERMINAL state's winner is
+// unconstrained).
 // The current player's dev_bought_this_turn (when not the observer) is assigned from their
 // dealt cards so its total equals bought_this_turn.
 //

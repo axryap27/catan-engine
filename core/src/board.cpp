@@ -10,10 +10,8 @@ using namespace std;
 namespace catan {
 namespace {
 
-// Fills desert_hex, vertex_port and hexes_for_roll from hex_type, token and port_type.
+// Fills desert_hex, vertex_port and hexes_for_roll from hex_type, token, ports and port_type.
 void finalize(Board& board) {
-    const Topology& topo = topology();
-
     board.desert_hex = NONE;
     board.vertex_port.fill(static_cast<uint8_t>(NONE));
     for (auto& hexes : board.hexes_for_roll) hexes.fill(NONE);
@@ -29,7 +27,7 @@ void finalize(Board& board) {
     }
 
     for (int p = 0; p < NUM_PORTS; ++p) {
-        const PortSlot& slot = topo.port_slots[p];
+        const PortSlot& slot = board.ports[p];
         const auto type = static_cast<uint8_t>(board.port_type[p]);
         board.vertex_port[slot.v0] = type;
         board.vertex_port[slot.v1] = type;
@@ -68,12 +66,14 @@ void place_tokens(Board& board, const array<uint8_t, 18>& tokens) {
 
 }  // namespace
 
-Board standard_board() {
+Board standard_board(Variant variant) {
     constexpr HexType BRICK = HexType::BRICK, LUMBER = HexType::LUMBER, WOOL = HexType::WOOL,
                       GRAIN = HexType::GRAIN, ORE = HexType::ORE, DESERT = HexType::DESERT;
     constexpr PortType ANY = PortType::GENERIC;
 
     Board board{};
+    board.rules = rules_of(variant);
+    board.ports = topology().port_slots;
     board.hex_type = {
         ORE,   WOOL,   LUMBER,                // row 0
         GRAIN, BRICK,  WOOL,   BRICK,         // row 1
@@ -113,6 +113,7 @@ Board random_board(uint64_t seed, bool forbid_adjacent_red) {
 
     uint64_t index = 0;  // running position in the BOARD stream, shared by every shuffle
     Board board{};
+    board.ports = topology().port_slots;
 
     board.hex_type = {
         LUMBER, LUMBER, LUMBER, LUMBER,
@@ -139,8 +140,33 @@ Board random_board(uint64_t seed, bool forbid_adjacent_red) {
     return board;
 }
 
+Board random_board(uint64_t seed, Variant variant) {
+    Board board = random_board(seed);
+    board.rules = rules_of(variant);
+    if (board.rules.rotate_ports) {
+        // Its own stream, so the hexes, tokens and harbor types stay random_board(seed)'s.
+        rotate_ports(board, static_cast<int>(random_below(seed, Stream::PORTS, 0, NUM_COAST)));
+    }
+    return board;
+}
+
+void rotate_ports(Board& board, int offset) {
+    const Topology& topo = topology();
+    for (int p = 0; p < NUM_PORTS; ++p) {
+        board.ports[p] = topo.coast[(topo.port_slot_coast[p] + offset) % NUM_COAST];
+    }
+    finalize(board);
+}
+
 GameState initial_state(const Board& board) {
-    return initial_state(board.desert_hex);
+    GameState s = initial_state(board.desert_hex);
+    const Rules& rules = board.rules;
+    if (rules.balanced_dice) {
+        BalancedDice& bd = s.pub.balanced;
+        bd.left = DICE_TOTAL_COUNTS;
+        bd.streak_seat = NONE;
+    }
+    return s;
 }
 
 }  // namespace catan

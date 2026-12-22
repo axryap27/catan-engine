@@ -41,8 +41,9 @@ double wilson(int wins, int games, int sign) {
 double EntrantStats::ci_low() const { return wilson(wins, games, -1); }
 double EntrantStats::ci_high() const { return wilson(wins, games, +1); }
 
-GameResult play_game(uint64_t seed, const array<Policy*, NUM_PLAYERS>& seats, bool standard) {
-    const Board board = standard ? standard_board() : random_board(seed);
+GameResult play_game(uint64_t seed, const array<Policy*, NUM_PLAYERS>& seats, bool standard,
+                     Variant variant) {
+    const Board board = standard ? standard_board(variant) : random_board(seed, variant);
     GameState s = initial_state(board);
     BeliefState belief = initial_belief();
     GameResult r;
@@ -78,33 +79,37 @@ GameResult play_game(uint64_t seed, const array<Policy*, NUM_PLAYERS>& seats, bo
 
 namespace {
 
-// Game j of a match: seed first_seed + j / 4, rotation k = j % 4 (entrant i in seat (i + k) % 4).
-GameResult play_rotation(const array<Policy*, NUM_PLAYERS>& lineup, uint64_t first_seed,
-                         int j) {
-    const int k = j % NUM_PLAYERS;
+// Game j of a match of n players: seed first_seed + j / n, rotation k = j % n (entrant i in
+// seat (i + k) % n).
+GameResult play_rotation(const array<Policy*, NUM_PLAYERS>& lineup, uint64_t first_seed, int j,
+                         Variant variant) {
+    const int n = rules_of(variant).num_players;
+    const int k = j % n;
     array<Policy*, NUM_PLAYERS> seats{};
-    for (int i = 0; i < NUM_PLAYERS; ++i) seats[(i + k) % NUM_PLAYERS] = lineup[i];
-    return play_game(first_seed + static_cast<uint64_t>(j / NUM_PLAYERS), seats);
+    for (int i = 0; i < n; ++i) seats[(i + k) % n] = lineup[i];
+    return play_game(first_seed + static_cast<uint64_t>(j / n), seats, false, variant);
 }
 
-// Totals over results in play order (game j in rotation j % 4).
-MatchResult tally(const array<const char*, NUM_PLAYERS>& names, vector<GameResult> results) {
+// Totals over results in play order (game j in rotation j % n).
+MatchResult tally(const array<const char*, NUM_PLAYERS>& names, vector<GameResult> results,
+                  int n) {
     MatchResult m;
+    m.players = n;
     array<long, NUM_PLAYERS> vp_sum{};
-    for (int i = 0; i < NUM_PLAYERS; ++i) m.entrant[i].name = names[i];
+    for (int i = 0; i < n; ++i) m.entrant[i].name = names[i];
     for (size_t j = 0; j < results.size(); ++j) {
         const GameResult& r = results[j];
-        const int k = static_cast<int>(j % NUM_PLAYERS);
+        const int k = static_cast<int>(j % n);
         ++m.games;
         if (r.winner == NONE) ++m.capped;
-        for (int i = 0; i < NUM_PLAYERS; ++i) {
-            const int seat = (i + k) % NUM_PLAYERS;
+        for (int i = 0; i < n; ++i) {
+            const int seat = (i + k) % n;
             ++m.entrant[i].games;
             vp_sum[i] += r.vp[seat];
             if (r.winner == seat) ++m.entrant[i].wins;
         }
     }
-    for (int i = 0; i < NUM_PLAYERS; ++i) {
+    for (int i = 0; i < n; ++i) {
         EntrantStats& e = m.entrant[i];
         if (e.games) e.mean_vp = static_cast<double>(vp_sum[i]) / e.games;
     }
@@ -115,20 +120,23 @@ MatchResult tally(const array<const char*, NUM_PLAYERS>& names, vector<GameResul
 }  // namespace
 
 MatchResult run_match(const array<Policy*, NUM_PLAYERS>& lineup, int n_seeds,
-                      uint64_t first_seed) {
+                      uint64_t first_seed, Variant variant) {
+    const int n = rules_of(variant).num_players;
     vector<GameResult> results;
-    results.reserve(static_cast<size_t>(n_seeds) * NUM_PLAYERS);
-    for (int j = 0; j < n_seeds * NUM_PLAYERS; ++j) {
-        results.push_back(play_rotation(lineup, first_seed, j));
+    results.reserve(static_cast<size_t>(n_seeds) * n);
+    for (int j = 0; j < n_seeds * n; ++j) {
+        results.push_back(play_rotation(lineup, first_seed, j, variant));
     }
     array<const char*, NUM_PLAYERS> names{};
-    for (int i = 0; i < NUM_PLAYERS; ++i) names[i] = lineup[i]->name();
-    return tally(names, std::move(results));
+    for (int i = 0; i < n; ++i) names[i] = lineup[i]->name();
+    return tally(names, std::move(results), n);
 }
 
-MatchResult run_match(const LineupFactory& make, int n_seeds, uint64_t first_seed, int threads) {
+MatchResult run_match(const LineupFactory& make, int n_seeds, uint64_t first_seed, int threads,
+                      Variant variant) {
     if (threads < 1) throw invalid_argument("run_match: threads must be at least 1");
-    const int games = n_seeds * NUM_PLAYERS;
+    const int n = rules_of(variant).num_players;
+    const int games = n_seeds * n;
     vector<GameResult> results(static_cast<size_t>(max(games, 0)));
     array<const char*, NUM_PLAYERS> names{};
     atomic<int> next{0};
@@ -139,13 +147,13 @@ MatchResult run_match(const LineupFactory& make, int n_seeds, uint64_t first_see
         try {
             const auto owned = make();
             array<Policy*, NUM_PLAYERS> lineup{};
-            for (int i = 0; i < NUM_PLAYERS; ++i) {
+            for (int i = 0; i < n; ++i) {
                 if (!owned[i]) throw invalid_argument("run_match: the factory gave a null policy");
                 lineup[i] = owned[i].get();
                 if (first) names[i] = lineup[i]->name();
             }
             for (int j = next.fetch_add(1); j < games; j = next.fetch_add(1)) {
-                results[j] = play_rotation(lineup, first_seed, j);
+                results[j] = play_rotation(lineup, first_seed, j, variant);
             }
         } catch (...) {
             const lock_guard<mutex> lock(mu);
@@ -161,7 +169,7 @@ MatchResult run_match(const LineupFactory& make, int n_seeds, uint64_t first_see
     work(true);  // the calling thread is worker 0
     for (thread& t : pool) t.join();
     if (error) rethrow_exception(error);
-    return tally(names, std::move(results));
+    return tally(names, std::move(results), n);
 }
 
 }  // namespace catan

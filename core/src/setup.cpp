@@ -37,10 +37,10 @@ void grant_setup_income(const Board& board, GameState& s, uint8_t p, uint8_t v,
 
 }  // namespace
 
-Decision setup_decision(const PublicState& pub) {
+Decision setup_decision([[maybe_unused]] const Board& board, const PublicState& pub) {
     const uint8_t p = pub.current_player;
-    CATAN_CHECK(pub.setup_step < SETUP_STEPS);
-    CATAN_CHECK(p == setup_player(pub.setup_step));
+    CATAN_CHECK(pub.setup_step < setup_steps(board.rules.num_players));
+    CATAN_CHECK(p == setup_player(pub.setup_step, board.rules.num_players));
 
     Decision d = player_decision(p, Phase::SETUP);
     if (pub.setup_step % 2 == 0) {
@@ -60,6 +60,8 @@ Decision setup_decision(const PublicState& pub) {
 void apply_setup(const Board& board, GameState& s, Action action, EventList& events) {
     PublicState& pub = s.pub;
     const uint8_t p = pub.current_player;
+    const int n = board.rules.num_players;
+    const int steps = setup_steps(n);
 
     if (action.type == ActionType::BUILD_SETTLEMENT) {
         const uint8_t v = action.arg;
@@ -67,7 +69,7 @@ void apply_setup(const Board& board, GameState& s, Action action, EventList& eve
         --pub.pieces_left[p][PIECE_SETTLEMENT];
         ++pub.public_vp[p];
         events.push(event(EventType::SETTLEMENT_BUILT, p, v));
-        if (pub.setup_step >= SETUP_STEPS / 2) grant_setup_income(board, s, p, v, events);
+        if (pub.setup_step >= steps / 2) grant_setup_income(board, s, p, v, events);
     } else {
         const uint8_t e = action.arg;
         edge_set_add(pub.roads[p], e);
@@ -77,8 +79,8 @@ void apply_setup(const Board& board, GameState& s, Action action, EventList& eve
     }
 
     ++pub.setup_step;
-    if (pub.setup_step < SETUP_STEPS) {
-        pub.current_player = setup_player(pub.setup_step);
+    if (pub.setup_step < steps) {
+        pub.current_player = setup_player(pub.setup_step, n);
     } else {
         pub.phase = Phase::ROLL;
         pub.current_player = 0;

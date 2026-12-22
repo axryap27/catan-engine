@@ -47,8 +47,15 @@
 //      7    12   W       49   33, 38
 //      8     3   W       18   11, 16
 //   The (hex, side) pairs are the source of truth; edge and vertex ids follow from them.
+//
+// Coast: the 30 coastal edges in clockwise order (by the angle of their midpoint about the
+//   centre), starting at port slot 0's edge; slots 0..8 sit at coast positions
+//   0, 3, 7, 10, 13, 17, 20, 23, 27. A rotated harbor frame (Rules::rotate_ports) moves every
+//   slot the same number of positions along it.
 
 namespace catan {
+
+inline constexpr int NUM_COAST = 30;
 
 struct HexCoord {
     int8_t q, r;
@@ -75,6 +82,8 @@ struct Topology {
     std::array<EdgeSet, NUM_VERTICES> vertex_edge_mask;        // = vertex_edges as a set
     std::array<EdgeSet, NUM_EDGES> edge_adjacent_mask;         // = edge_edges as a set
     std::array<PortSlot, NUM_PORTS> port_slots;
+    std::array<PortSlot, NUM_COAST> coast;  // every coastal edge as a harbor position, clockwise
+    std::array<uint8_t, NUM_PORTS> port_slot_coast;  // coast position of each port slot
     VertexSet coastal_vertices;  // vertices touching fewer than 3 land hexes
     EdgeSet coastal_edges;       // edges bordering exactly one land hex
 };

@@ -6,7 +6,10 @@ namespace catan {
 // Game state never holds RNG state; drivers derive every random outcome from
 // (seed, stream, index), so games replay exactly.
 
-enum class Stream : uint64_t { BOARD = 1, DICE = 2, DEV_DRAW = 3, STEAL = 4, RESAMPLE = 5 };
+enum class Stream : uint64_t {
+    BOARD = 1, DICE = 2, DEV_DRAW = 3, STEAL = 4, RESAMPLE = 5,
+    PORTS = 6,  // the harbor frame's rotation (Rules::rotate_ports)
+};
 
 // Standard splitmix64 finalizer.
 constexpr uint64_t splitmix64(uint64_t x) {

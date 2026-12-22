@@ -1,10 +1,12 @@
 // Benchmarks the engine by playing whole games.
 //   catan_bench [games] [first_seed] [--policy random|greedy] [--threads N] [--sweep] [--latency]
-//               [--encode]
+//               [--encode] [--variant standard|dcog1v1]
 //
 // Defaults: 2000 games from seed 1, random play, one thread. The checksum (xor of final state
 // hashes) changes only when play changes, and does not depend on the thread count.
-//   --policy greedy  all four seats play the greedy baseline: realistic ~78-turn games
+//   --policy greedy  every seat plays the greedy baseline: realistic ~78-turn games
+//   --variant V      the rules played (default standard; dcog1v1 is the 2-player dcog game,
+//                    whose capped games are those the action cap ended)
 //   --threads N      play on N threads (0 = all hardware threads); games share nothing
 //   --sweep          repeat the run at 1, 2, 4, ... threads and the hardware count, and print
 //                    throughput and scaling
@@ -129,6 +131,7 @@ struct Options {
     bool sweep = false;
     bool latency = false;
     bool encode = false;
+    Variant variant = Variant::STANDARD;
 };
 
 struct Run {
@@ -159,8 +162,9 @@ struct Run {
 // with earlier versions of this tool. With `encoding`, a belief follows the game and every
 // player decision is encoded before the move is chosen; play itself is unaffected.
 template <bool kTimed>
-void play_one(uint64_t seed, Policy* const* seats, bool encoding, int64_t overhead, Run& r) {
-    const Board board = random_board(seed);
+void play_one(uint64_t seed, Variant variant, Policy* const* seats, bool encoding,
+              int64_t overhead, Run& r) {
+    const Board board = random_board(seed, variant);
     GameState s = initial_state(board);
     BeliefState belief = initial_belief();
     Observation obs;
@@ -208,7 +212,7 @@ void play_one(uint64_t seed, Policy* const* seats, bool encoding, int64_t overhe
     r.checksum ^= state_hash(s);
     r.decisions += s.pub.ply;
     r.turns += s.pub.turn;
-    if (s.pub.turn >= TURN_CAP) ++r.capped;
+    if (ended_by_cap(board, s.pub)) ++r.capped;
 }
 
 // Plays all o.games on `threads` threads, which take games from a shared counter. Returns the
@@ -231,8 +235,8 @@ pair<Run, double> run_games(const Options& o, int threads, int64_t overhead) {
         for (int g; (g = next.fetch_add(1, memory_order_relaxed)) < o.games;) {
             const uint64_t seed = o.first_seed + static_cast<uint64_t>(g);
             Policy* const* played = o.greedy ? seats : nullptr;
-            if (o.latency) play_one<true>(seed, played, o.encode, overhead, r);
-            else play_one<false>(seed, played, o.encode, overhead, r);
+            if (o.latency) play_one<true>(seed, o.variant, played, o.encode, overhead, r);
+            else play_one<false>(seed, o.variant, played, o.encode, overhead, r);
         }
     };
 
@@ -268,7 +272,7 @@ void print_latency_row(const char* label, Histogram& h) {
 int usage() {
     fprintf(stderr,
             "usage: catan_bench [games] [first_seed] [--policy random|greedy] [--threads N] "
-            "[--sweep] [--latency] [--encode]\n");
+            "[--sweep] [--latency] [--encode] [--variant standard|dcog1v1]\n");
     return 2;
 }
 
@@ -290,6 +294,8 @@ int main(int argc, char** argv) {
             o.latency = true;
         } else if (!strcmp(argv[i], "--encode")) {
             o.encode = true;
+        } else if (!strcmp(argv[i], "--variant") && i + 1 < argc) {
+            if (!parse_variant(argv[++i], o.variant)) return usage();
         } else if (argv[i][0] != '-' && positional == 0) {
             o.games = atoi(argv[i]);
             ++positional;
@@ -305,6 +311,7 @@ int main(int argc, char** argv) {
     if (o.games <= 0 || (o.sweep && o.latency)) return usage();
 
     const char* policy = o.greedy ? "greedy" : "random";
+    if (o.variant != Variant::STANDARD) printf("variant %s\n", variant_name(o.variant));
 
     if (o.sweep) {
         vector<int> counts;
@@ -335,7 +342,9 @@ int main(int argc, char** argv) {
     // Board generation alone, single thread.
     const auto board_start = Clock::now();
     uint64_t board_sum = 0;  // keeps the boards observable
-    for (int i = 0; i < o.games; ++i) board_sum += random_board(o.first_seed + i).token[0];
+    for (int i = 0; i < o.games; ++i) {
+        board_sum += random_board(o.first_seed + i, o.variant).token[0];
+    }
     const double board_us = static_cast<double>(nanos_between(board_start, Clock::now())) /
                             1e3 / o.games;
 

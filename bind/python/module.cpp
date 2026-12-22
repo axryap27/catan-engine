@@ -62,6 +62,34 @@ optional<int> seat_or_none(uint8_t p) {
     return p;
 }
 
+// A rules variant by name ("standard", "dcog1v1"); ValueError otherwise.
+Variant variant_arg(const string& name) {
+    Variant v = Variant::STANDARD;
+    if (!parse_variant(name, v)) {
+        string known;
+        for (int i = 0; i < NUM_VARIANTS; ++i) {
+            known += string(i ? ", " : "") + variant_name(static_cast<Variant>(i));
+        }
+        throw py::value_error("unknown variant '" + name + "' (known: " + known + ")");
+    }
+    return v;
+}
+
+py::dict rules_dict(const Rules& r) {
+    py::dict d;
+    d["variant"] = variant_name(r.variant);
+    d["num_players"] = int{r.num_players};
+    d["vp_to_win"] = int{r.vp_to_win};
+    d["discard_threshold"] = int{r.discard_threshold};
+    d["friendly_robber_vp"] = int{r.friendly_robber_vp};
+    d["balanced_dice"] = r.balanced_dice;
+    d["no_trade_back"] = r.no_trade_back;
+    d["rotate_ports"] = r.rotate_ports;
+    d["turn_cap"] = int{r.turn_cap};
+    d["action_cap"] = int{r.action_cap};
+    return d;
+}
+
 // (type, arg) as an Action if both fit the engine's types; legality is a separate question.
 optional<Action> to_action(int64_t type, int64_t arg) {
     if (type < 0 || type >= NUM_ACTION_TYPES || arg < 0 || arg > 255) return nullopt;
@@ -107,17 +135,19 @@ struct Game {
     uint64_t seed;
     bool standard;
     bool auto_chance;
+    Variant variant;
     Board board;
     GameState state;
     BeliefState belief;
     Decision decision;      // next_decision(board, state), refreshed after every change
     uint8_t winner = NONE;  // from the GAME_OVER event: NONE while playing or if the cap ended it
 
-    Game(uint64_t seed_, bool standard_, bool auto_chance_)
+    Game(uint64_t seed_, bool standard_, bool auto_chance_, Variant variant_ = Variant::STANDARD)
         : seed(seed_),
           standard(standard_),
           auto_chance(auto_chance_),
-          board(standard_ ? standard_board() : random_board(seed_)),
+          variant(variant_),
+          board(standard_ ? standard_board(variant_) : random_board(seed_, variant_)),
           state(initial_state(board)),
           belief(initial_belief()),
           decision(next_decision(board, state)) {
@@ -125,7 +155,7 @@ struct Game {
     }
 
     // A new game on `new_seed` with the same options.
-    void restart(uint64_t new_seed) { *this = Game(new_seed, standard, auto_chance); }
+    void restart(uint64_t new_seed) { *this = Game(new_seed, standard, auto_chance, variant); }
 
     bool player_to_act() const { return decision.kind == DecisionKind::PLAYER; }
 
@@ -172,6 +202,12 @@ struct Game {
     void encode_obs(uint8_t observer, uint8_t* out) const {
         Observation buf;
         encode(board, state, belief, observer, buf);
+        memcpy(out, buf.data(), buf.size());
+    }
+
+    void encode_rules_obs(uint8_t observer, uint8_t* out) const {
+        RulesObservation buf;
+        encode_rules(board, state.pub, observer, buf);
         memcpy(out, buf.data(), buf.size());
     }
 
@@ -226,8 +262,8 @@ Events game_step(Game& g, int64_t type, int64_t arg) {
     return events;
 }
 
-vector<int> game_chance_weights(const Game& g) {
-    vector<int> out;
+vector<int64_t> game_chance_weights(const Game& g) {
+    vector<int64_t> out;
     if (g.decision.kind != DecisionKind::CHANCE) return out;
     const ChanceDist& c = g.decision.chance;
     out.assign(c.weight.begin(), c.weight.begin() + c.n_outcomes);
@@ -272,6 +308,112 @@ py::array_t<uint8_t> game_observation(const Game& g, optional<int64_t> observer)
     return out;
 }
 
+py::array_t<uint8_t> game_rules_observation(const Game& g, optional<int64_t> observer) {
+    uint8_t who = observer_arg(observer);
+    if (who == NONE) {
+        if (!g.player_to_act()) {
+            throw py::value_error(string("rules_observation: no player to act, ") +
+                                  kind_text(g.decision.kind) + "; pass an observer");
+        }
+        who = g.decision.player;
+    }
+    py::array_t<uint8_t> out(RULES_FEATURES);
+    g.encode_rules_obs(who, out.mutable_data());
+    return out;
+}
+
+// Integer weights of `roller`'s next roll (totals 2..12) in the current state; the next roller
+// by default.
+vector<int64_t> game_next_roll_weights(const Game& g, optional<int64_t> roller) {
+    const uint8_t who = roller ? seat_arg(*roller, "roller") : next_roller(g.board, g.state.pub);
+    const ChanceDist c = dice_distribution(g.board, g.state.pub, who);
+    return vector<int64_t>(c.weight.begin(), c.weight.begin() + c.n_outcomes);
+}
+
+py::dict game_dice_state(const Game& g) {
+    const BalancedDice& bd = g.state.pub.balanced;
+    py::dict d;
+    d["left"] = ints(bd.left);
+    d["recent"] = vector<int>(bd.recent.begin(), bd.recent.begin() + bd.n_recent);
+    d["sevens"] = ints(bd.sevens);
+    d["streak_seat"] = seat_or_none(bd.streak_seat);
+    d["streak"] = int{bd.streak};
+    vector<int> rolled;
+    for (int p = 0; p < NUM_PLAYERS; ++p) {
+        if ((bd.rolled >> p) & 1) rolled.push_back(p);
+    }
+    d["rolled"] = rolled;
+    return d;
+}
+
+// The whole state as plain Python values (full truth: debugging, tests, differential checks).
+py::dict game_state_dict(const Game& g) {
+    const PublicState& pub = g.state.pub;
+    const HiddenState& hid = g.state.hid;
+    py::dict d;
+    vector<optional<pair<int, bool>>> vertex;
+    for (const uint8_t b : pub.vertex) {
+        if (vertex_occupied(b)) {
+            vertex.emplace_back(pair<int, bool>{vertex_owner(b), vertex_is_city(b)});
+        } else {
+            vertex.emplace_back(nullopt);
+        }
+    }
+    d["vertex"] = vertex;
+    vector<vector<int>> roads(NUM_PLAYERS);
+    for (int p = 0; p < NUM_PLAYERS; ++p) {
+        for (int e = 0; e < NUM_EDGES; ++e) {
+            if (edge_set_has(pub.roads[p], e)) roads[p].push_back(e);
+        }
+    }
+    d["roads"] = roads;
+    d["ply"] = int{pub.ply};
+    d["turn"] = int{pub.turn};
+    d["bank"] = ints(pub.bank);
+    d["hand_size"] = ints(pub.hand_size);
+    d["dev_count"] = ints(pub.dev_count);
+    d["knights_played"] = ints(pub.knights_played);
+    d["public_vp"] = ints(pub.public_vp);
+    d["road_len"] = ints(pub.road_len);
+    d["pending_discard"] = ints(pub.pending_discard);
+    vector<vector<int>> pieces;
+    for (const auto& row : pub.pieces_left) pieces.push_back(ints(row));
+    d["pieces_left"] = pieces;
+    d["dev_deck_remaining"] = int{pub.dev_deck_remaining};
+    d["robber"] = int{pub.robber_hex};
+    d["current_player"] = int{pub.current_player};
+    d["phase"] = pub.phase;
+    d["setup_step"] = int{pub.setup_step};
+    d["dice"] = int{pub.dice};
+    d["longest_road_holder"] = seat_or_none(pub.longest_road_holder);
+    d["largest_army_holder"] = seat_or_none(pub.largest_army_holder);
+    d["played_dev_this_turn"] = int{pub.played_dev_this_turn};
+    d["free_roads"] = int{pub.free_roads};
+    d["yop_remaining"] = int{pub.yop_remaining};
+    d["discard_floor"] = int{pub.discard_floor};
+    d["traded_for"] = int{pub.traded_for};
+    d["actions"] = int{pub.actions};
+    d["action_capped"] = int{pub.action_capped};
+    vector<vector<int>> hands, dev_held;
+    for (int p = 0; p < NUM_PLAYERS; ++p) {
+        hands.push_back(ints(hid.hands[p]));
+        dev_held.push_back(ints(hid.dev_held[p]));
+    }
+    d["hands"] = hands;
+    d["dev_held"] = dev_held;
+    d["dev_deck"] = ints(hid.dev_deck);
+    d["dev_bought_this_turn"] = ints(hid.dev_bought_this_turn);
+    return d;
+}
+
+vector<int> game_traded_for(const Game& g) {
+    vector<int> out;
+    for (int r = 0; r < NUM_RES; ++r) {
+        if ((g.state.pub.traded_for >> r) & 1) out.push_back(r);
+    }
+    return out;
+}
+
 py::array_t<uint8_t> game_mask(const Game& g) {
     py::array_t<uint8_t> out(MASK_SIZE);
     g.encode_legal_mask(out.mutable_data());
@@ -286,7 +428,7 @@ string game_describe(const Game& g, int64_t type, int64_t arg) {
     if (!a || arg >= head_size(param_head(g.decision.phase, a->type))) {
         throw py::value_error("describe: no such action " + action_label(type, arg));
     }
-    return describe_action(*a, g.decision.phase, g.decision.player);
+    return describe_action(*a, g.decision.phase, g.decision.player, g.board.rules.num_players);
 }
 
 string game_render(const Game& g, optional<int64_t> observer, bool vertex_ids, bool edge_ids) {
@@ -298,6 +440,12 @@ py::dict game_board(const Game& g) {
     d["hex_type"] = ints(g.board.hex_type);
     d["token"] = ints(g.board.token);
     d["port_type"] = ints(g.board.port_type);
+    vector<tuple<int, int, int, int>> ports;
+    for (const PortSlot& p : g.board.ports) ports.emplace_back(p.edge, p.v0, p.v1, p.hex);
+    d["ports"] = ports;
+    vector<optional<int>> vertex_port;
+    for (const uint8_t t : g.board.vertex_port) vertex_port.push_back(seat_or_none(t));
+    d["vertex_port"] = vertex_port;
     d["robber"] = int{g.state.pub.robber_hex};
     return d;
 }
@@ -369,6 +517,10 @@ py::dict topology_dict() {
     d["vertex_edges"] = rows(t.vertex_edges);
     d["edge_vertices"] = edge_vertices;
     d["port_slots"] = port_slots;
+    vector<tuple<int, int, int, int>> coast;
+    for (const PortSlot& p : t.coast) coast.emplace_back(p.edge, p.v0, p.v1, p.hex);
+    d["coast"] = coast;
+    d["port_slot_coast"] = ints(t.port_slot_coast);
     return d;
 }
 
@@ -420,10 +572,13 @@ IntArray int_vector(py::handle h, const char* name, py::ssize_t n) {
 // once on the next unused seed.
 class VecGames {
 public:
-    VecGames(py::ssize_t n, uint64_t first_seed, bool standard) : next_seed_(first_seed + n) {
+    VecGames(py::ssize_t n, uint64_t first_seed, bool standard, Variant variant)
+        : next_seed_(first_seed + n) {
         if (n < 1) throw py::value_error("VecGames: n must be at least 1, got " + to_string(n));
         games_.reserve(n);
-        for (py::ssize_t i = 0; i < n; ++i) games_.emplace_back(first_seed + i, standard, true);
+        for (py::ssize_t i = 0; i < n; ++i) {
+            games_.emplace_back(first_seed + i, standard, true, variant);
+        }
     }
 
     py::ssize_t n() const { return static_cast<py::ssize_t>(games_.size()); }
@@ -458,6 +613,25 @@ public:
             }
         }
         return py::make_tuple(obs, mask, decider);
+    }
+
+    // Each game's rules block for its decider, (n, RULES_FEATURES).
+    py::array_t<uint8_t> rules_observations() const {
+        py::array_t<uint8_t> out(vector<py::ssize_t>{n(), RULES_FEATURES});
+        uint8_t* const op = out.mutable_data();
+        {
+            py::gil_scoped_release nogil;
+            lock_guard<mutex> lock(mu_);
+            for (size_t i = 0; i < games_.size(); ++i) {
+                const Game& g = games_[i];
+                if (g.player_to_act()) {
+                    g.encode_rules_obs(g.decision.player, op + i * RULES_FEATURES);
+                } else {
+                    memset(op + i * RULES_FEATURES, 0, RULES_FEATURES);
+                }
+            }
+        }
+        return out;
     }
 
     py::tuple step(py::handle types, py::handle args) {
@@ -619,9 +793,16 @@ void bind_game(py::module_& m) {
     py::class_<Game>(m, "Game",
                      "One game: board, full state, every observer's belief, and the seed for "
                      "chance.")
-        .def(py::init<uint64_t, bool, bool>(), py::arg("seed"),
-             py::arg("standard_board") = false, py::arg("auto_chance") = true)
+        .def(py::init([](uint64_t seed, bool standard, bool auto_chance, const string& variant) {
+                 return Game(seed, standard, auto_chance, variant_arg(variant));
+             }),
+             py::arg("seed"), py::arg("standard_board") = false, py::arg("auto_chance") = true,
+             py::arg("variant") = "standard")
         .def_property_readonly("seed", [](const Game& g) { return g.seed; })
+        .def_property_readonly("variant", [](const Game& g) { return variant_name(g.variant); })
+        .def_property_readonly("rules", [](const Game& g) { return rules_dict(g.board.rules); })
+        .def_property_readonly("num_players",
+                               [](const Game& g) { return int{g.board.rules.num_players}; })
         // state
         .def_property_readonly("kind", [](const Game& g) { return g.decision.kind; })
         .def_property_readonly("phase", [](const Game& g) { return g.state.pub.phase; })
@@ -636,6 +817,18 @@ void bind_game(py::module_& m) {
         .def_property_readonly("public_vp",
                                [](const Game& g) { return ints(g.state.pub.public_vp); })
         .def_property_readonly("vp", game_vp)
+        .def_property_readonly("capped",
+                               [](const Game& g) { return ended_by_cap(g.board, g.state.pub); })
+        .def_property_readonly("actions", [](const Game& g) { return int{g.state.pub.actions}; })
+        .def_property_readonly("bank", [](const Game& g) { return ints(g.state.pub.bank); })
+        .def_property_readonly("traded_for", game_traded_for)
+        .def("dice_state", game_dice_state)
+        .def("state_dict", game_state_dict)
+        .def("robber_protected",
+             [](const Game& g, int64_t p) {
+                 return robber_protected(g.board, g.state.pub, seat_arg(p, "player"));
+             },
+             py::arg("player"))
         .def("hand",
              [](const Game& g, int64_t p) {
                  return ints(g.state.hid.hands[seat_arg(p, "player")]);
@@ -652,10 +845,12 @@ void bind_game(py::module_& m) {
         .def("is_legal", &Game::legal, py::arg("type"), py::arg("arg") = 0)
         .def("step", game_step, py::arg("type"), py::arg("arg") = 0)
         .def("chance_weights", game_chance_weights)
+        .def("next_roll_weights", game_next_roll_weights, py::arg("roller") = py::none())
         .def("apply_chance", game_apply_chance, py::arg("outcome"))
         .def("greedy_action", game_greedy_action)
         // network input
         .def("observation", game_observation, py::arg("observer") = py::none())
+        .def("rules_observation", game_rules_observation, py::arg("observer") = py::none())
         .def("mask", game_mask)
         // text
         .def("describe", game_describe, py::arg("type"), py::arg("arg") = 0)
@@ -669,8 +864,12 @@ void bind_game(py::module_& m) {
 
 void bind_vec_games(py::module_& m) {
     py::class_<VecGames>(m, "VecGames", "n independent games for batched play.")
-        .def(py::init<py::ssize_t, uint64_t, bool>(), py::arg("n"), py::arg("first_seed") = 1,
-             py::arg("standard_board") = false)
+        .def(py::init([](py::ssize_t n, uint64_t first_seed, bool standard,
+                         const string& variant) {
+                 return make_unique<VecGames>(n, first_seed, standard, variant_arg(variant));
+             }),
+             py::arg("n"), py::arg("first_seed") = 1, py::arg("standard_board") = false,
+             py::arg("variant") = "standard")
         .def_property_readonly("n", &VecGames::n)
         .def_property_readonly("seeds", &VecGames::seeds)
         .def("observe", &VecGames::observe,
@@ -678,6 +877,8 @@ void bind_vec_games(py::module_& m) {
         .def("step", &VecGames::step, py::arg("types"), py::arg("args"),
              "Apply one action per game; returns (done, winner, vp, turns). Finished games "
              "restart at once.")
+        .def("rules_observations", &VecGames::rules_observations,
+             "(n, RULES_FEATURES) rules block of every game's decider.")
         .def("greedy_actions", &VecGames::greedy_actions)
         .def("game", &VecGames::game, py::arg("i"));
 }
@@ -694,6 +895,15 @@ PYBIND11_MODULE(catan_engine, m) {
     m.attr("NUM_ACTION_TYPES") = NUM_ACTION_TYPES;
     m.attr("VICTORY_POINTS_TO_WIN") = VICTORY_POINTS_TO_WIN;
     m.attr("TURN_CAP") = int{TURN_CAP};
+    m.attr("RULES_FEATURES") = RULES_FEATURES;
+    m.attr("RULES_ENCODE_VERSION") = RULES_ENCODE_VERSION;
+    {
+        vector<string> names;
+        for (int i = 0; i < NUM_VARIANTS; ++i) {
+            names.push_back(variant_name(static_cast<Variant>(i)));
+        }
+        m.attr("VARIANTS") = names;
+    }
     m.attr("OBS_SECTIONS") = obs_sections();
     m.attr("MASK_SECTIONS") = mask_sections();
 
@@ -706,4 +916,7 @@ PYBIND11_MODULE(catan_engine, m) {
     m.def("random_below", random_below_arg, py::arg("seed"), py::arg("stream"), py::arg("index"),
           py::arg("bound"), "The engine's counter-based RNG: uniform in [0, bound).");
     m.def("topology", topology_dict, "Fixed board geometry as nested lists.");
+    m.def(
+        "rules", [](const string& variant) { return rules_dict(rules_of(variant_arg(variant))); },
+        py::arg("variant") = "standard", "A variant's rules table as a dict.");
 }

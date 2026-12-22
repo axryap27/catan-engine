@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <bit>
 
 #include "rules_internal.h"
 
@@ -55,24 +56,120 @@ void produce(const Board& board, GameState& s, EventList& events) {
     }
 }
 
-void end_turn(GameState& s, EventList& events) {
+void end_turn(const Board& board, GameState& s, EventList& events) {
     PublicState& pub = s.pub;
     events.push(event(EventType::TURN_ENDED, pub.current_player, 0));
     pub.turn = static_cast<uint16_t>(pub.turn + 1);
     pub.played_dev_this_turn = 0;
     pub.trades_this_turn = 0;
+    pub.traded_for = 0;
     s.hid.dev_bought_this_turn.fill(0);
-    if (pub.turn >= TURN_CAP) {
+    if (board.rules.turn_cap != 0 && pub.turn >= board.rules.turn_cap) {
         pub.phase = Phase::TERMINAL;
         events.push(event(EventType::GAME_OVER, NONE, 0));
         return;
     }
-    pub.current_player = static_cast<uint8_t>((pub.current_player + 1) % NUM_PLAYERS);
+    pub.current_player = static_cast<uint8_t>((pub.current_player + 1) % board.rules.num_players);
     pub.phase = Phase::ROLL;
     pub.dice = 0;  // resume_phase reads 0 as "not rolled yet"
 }
 
+// ---- Balanced dice (Rules::balanced_dice) ----------------------------------------------------
+//
+// The weight of total i (index i = total - 2) for roller p, as colonist.io computes it (the
+// dcog engine's balanced_weights, see notes/dcog-rules.md), scaled to exact integers:
+//   deck     the deck's cards of i over the cards left; below 13 cards the deck is about to be
+//            reshuffled and the full 36-card deck is used instead
+//   recency  times (1 - 0.34 k), floored at 0, for a total drawn k times in the last 5 rolls
+//   sevens   the 7 also times clamp(imbalance + streak, 0, 2), where, with `size` the number of
+//            seats that have rolled (counting p) and T the 7s rolled so far,
+//              imbalance = 2 - size * sevens[p] / T    if T >= size, else 1
+//              streak    = 0.4 * streak, negated if p rolled the latest 7
+// Every term is a ratio of small integers: the common 1 / cards factor drops, recency is
+// (100 - 34 k) / 100 and the 7's factor is N / D with D = 5 T (or 5), so
+//   w[i] = deck[i] * max(0, 100 - 34 k[i]) * D, and the 7's factor D replaced by clamp(N, 0, 2D).
+// With 7 counts saturating at 255 per seat, T <= 1020, so a weight is at most
+// 6 * 100 * 2 * 5 * 1020 (about 6.1M) and the total stays far below 2^32.
+inline constexpr int BD_RESHUFFLE_BELOW = 13;
+inline constexpr int BD_RECENT = 5;
+inline constexpr int SEVEN = 5;  // outcome index of a 7
+
+int balanced_cards_left(const BalancedDice& bd) {
+    int n = 0;
+    for (uint8_t c : bd.left) n += c;
+    return n;
+}
+
 }  // namespace
+
+void balanced_dice_weights(const BalancedDice& bd, uint8_t p, array<uint32_t, 11>& w) {
+    const bool reshuffle = balanced_cards_left(bd) < BD_RESHUFFLE_BELOW;
+    array<int, 11> recent{};
+    for (int i = 0; i < bd.n_recent; ++i) ++recent[bd.recent[i]];
+
+    const int size = popcount(static_cast<unsigned>(bd.rolled | (1u << p)));
+    int t = 0;
+    for (uint8_t n : bd.sevens) t += n;
+    const int sign = bd.streak_seat == p ? -1 : 1;  // streak is 0 before any 7
+    int num, den;
+    if (t >= size) {
+        den = 5 * t;
+        num = 10 * t - 5 * size * bd.sevens[p] + 2 * sign * bd.streak * t;
+    } else {
+        den = 5;
+        num = 5 + 2 * sign * bd.streak;
+    }
+    num = clamp(num, 0, 2 * den);
+
+    for (int i = 0; i < 11; ++i) {
+        const int deck = reshuffle ? DICE_TOTAL_COUNTS[i] : bd.left[i];
+        const int recency = max(0, 100 - 34 * recent[i]);
+        w[i] = static_cast<uint32_t>(deck * recency * (i == SEVEN ? num : den));
+    }
+}
+
+void draw_balanced(BalancedDice& bd, uint8_t p, uint8_t outcome) {
+    bd.rolled = static_cast<uint8_t>(bd.rolled | (1u << p));
+    if (balanced_cards_left(bd) < BD_RESHUFFLE_BELOW) bd.left = DICE_TOTAL_COUNTS;
+    CATAN_CHECK(bd.left[outcome] > 0);
+    --bd.left[outcome];
+    if (bd.n_recent == BD_RECENT) {
+        for (int i = 1; i < BD_RECENT; ++i) bd.recent[i - 1] = bd.recent[i];
+        --bd.n_recent;
+    }
+    bd.recent[bd.n_recent++] = outcome;
+    if (outcome == SEVEN) {
+        if (bd.sevens[p] < 255) ++bd.sevens[p];
+        if (bd.streak_seat == p) {
+            if (bd.streak < 255) ++bd.streak;
+        } else {
+            bd.streak_seat = p;
+            bd.streak = 1;
+        }
+    }
+}
+
+}  // namespace catan::detail
+
+namespace catan {
+
+ChanceDist dice_distribution(const Board& board, const PublicState& pub, uint8_t roller) {
+    ChanceDist c = detail::dice_dist();
+    if (!board.rules.balanced_dice) return c;
+    detail::balanced_dice_weights(pub.balanced, roller, c.weight);
+    c.total = 0;
+    for (uint32_t w : c.weight) c.total += w;
+    return c;
+}
+
+uint8_t next_roller(const Board& board, const PublicState& pub) {
+    if (pub.dice == 0) return pub.current_player;
+    return static_cast<uint8_t>((pub.current_player + 1) % board.rules.num_players);
+}
+
+}  // namespace catan
+
+namespace catan::detail {
 
 array<uint8_t, NUM_RES> exchange_rates(const Board& board, const PublicState& pub, uint8_t p) {
     array<uint8_t, NUM_RES> rate;
@@ -128,17 +225,22 @@ ChanceDist dice_dist() {
     ChanceDist c;
     c.kind = ChanceKind::DICE;
     c.n_outcomes = 11;
-    c.weight = {1, 2, 3, 4, 5, 6, 5, 4, 3, 2, 1};
-    c.total = 36;
+    for (int i = 0; i < 11; ++i) c.weight[i] = DICE_TOTAL_COUNTS[i];
+    c.total = DICE_DECK_SIZE;
     return c;
+}
+
+ChanceDist dice_dist(const Board& board, const GameState& s) {
+    return dice_distribution(board, s.pub, s.pub.current_player);
 }
 
 void apply_dice(const Board& board, GameState& s, uint8_t outcome, EventList& events) {
     PublicState& pub = s.pub;
     pub.dice = static_cast<uint8_t>(outcome + 2);
     events.push(event(EventType::DICE_ROLLED, pub.current_player, pub.dice));
+    if (board.rules.balanced_dice) draw_balanced(pub.balanced, pub.current_player, outcome);
     if (pub.dice == 7) {
-        start_robber(s);
+        start_robber(board, s);
         return;
     }
     produce(board, s, events);
@@ -184,6 +286,7 @@ Decision main_decision(const Board& board, const GameState& s) {
     }
     const auto rate = exchange_rates(board, pub, p);
     for (int r = 0; r < NUM_RES; ++r) {
+        if ((pub.traded_for >> r) & 1) continue;  // no trading back (Rules::no_trade_back)
         if (s.hid.hands[p][r] >= rate[r] && (bank_has & ~(1u << r)) != 0) {
             d.mask.resource = static_cast<uint8_t>(d.mask.resource | (1u << r));
         }
@@ -192,7 +295,7 @@ Decision main_decision(const Board& board, const GameState& s) {
     return finish(d);
 }
 
-void apply_main(const Board&, GameState& s, Action action, EventList& events) {
+void apply_main(const Board& board, GameState& s, Action action, EventList& events) {
     PublicState& pub = s.pub;
     const uint8_t p = pub.current_player;
     const uint8_t arg = action.arg;
@@ -227,7 +330,7 @@ void apply_main(const Board&, GameState& s, Action action, EventList& events) {
             break;
         case ActionType::BUY_DEV: apply_buy_dev(s, events); break;
         case ActionType::PLAY_DEV: apply_play_dev(s, arg, events); break;
-        case ActionType::END_TURN: end_turn(s, events); break;
+        case ActionType::END_TURN: end_turn(board, s, events); break;
         default: CATAN_CHECK(false);
     }
 }
@@ -252,18 +355,21 @@ void apply_exchange_recv(const Board& board, GameState& s, Action action, EventL
     events.push(event(EventType::SPEND, p, give, rate));
     bank_to_hand(s, p, action.arg, 1);
     events.push(event(EventType::GAIN, p, action.arg, 1));
+    if (board.rules.no_trade_back) {
+        pub.traded_for = static_cast<uint8_t>(pub.traded_for | (1u << action.arg));
+    }
     pub.exchange_give = NONE;
     pub.phase = Phase::MAIN;
 }
 
 // Only the current player is checked: a player can win only on their own turn. Run after
 // END_TURN too, so 10 points reached on someone else's turn win as the new turn begins.
-void check_victory(GameState& s, EventList& events) {
+void check_victory(const Board& board, GameState& s, EventList& events) {
     PublicState& pub = s.pub;
     if (pub.phase == Phase::TERMINAL) return;
     const uint8_t p = pub.current_player;
     const int vp = pub.public_vp[p] + s.hid.dev_held[p][idx(DevCard::VICTORY_POINT)];
-    if (vp < VICTORY_POINTS_TO_WIN) return;
+    if (vp < board.rules.vp_to_win) return;
     // A win can land mid sub-phase (the first free road takes Longest Road); drop what's owed.
     pub.free_roads = 0;
     pub.yop_remaining = 0;

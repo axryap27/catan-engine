@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <bit>
 #include <cassert>
+#include <cmath>
 #include <compare>
 #include <utility>
 #include <vector>
@@ -213,6 +214,27 @@ Topology build_topology() {
         assert(t.hex_neighbors[hex][side] == NONE);
         assert(edge_set_has(t.coastal_edges, e));
         t.port_slots[p] = {e, t.edge_vertices[e][0], t.edge_vertices[e][1], hex};
+    }
+
+    // Coast ring: coastal edges by the clockwise angle of their midpoint (y grows downward, so
+    // atan2 grows clockwise), rotated to start at slot 0.
+    vector<pair<double, PortSlot>> ring;
+    for (int e = 0; e < NUM_EDGES; ++e) {
+        if (edge_hexes[e][1] != NONE) continue;
+        const Point m = edge_pos[e];  // doubled midpoint; x in units of sqrt(3)/2, y of 1/2
+        const double angle = atan2(m.y * 0.5, m.x * sqrt(3.0) / 2);
+        ring.push_back({angle, {static_cast<uint8_t>(e), t.edge_vertices[e][0],
+                                t.edge_vertices[e][1], edge_hexes[e][0]}});
+    }
+    sort(ring.begin(), ring.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    assert(static_cast<int>(ring.size()) == NUM_COAST);
+    size_t start = 0;
+    while (ring[start].second.edge != t.port_slots[0].edge) ++start;
+    for (int i = 0; i < NUM_COAST; ++i) t.coast[i] = ring[(start + i) % NUM_COAST].second;
+    for (int p = 0; p < NUM_PORTS; ++p) {
+        int pos = 0;
+        while (t.coast[pos].edge != t.port_slots[p].edge) ++pos;
+        t.port_slot_coast[p] = static_cast<uint8_t>(pos);
     }
 
     return t;

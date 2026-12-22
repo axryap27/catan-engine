@@ -20,7 +20,8 @@ namespace catan::test {
 // Every syntactically possible action: 13 types x args 0..71 (the largest head).
 const std::vector<Action>& all_actions();
 
-// Plays the 16 setup steps with uniform random legal moves; leaves the state at ROLL, turn 0.
+// Plays the setup steps (16 for 4 players) with uniform random legal moves; leaves the state at
+// ROLL, turn 0.
 GameState random_setup(const Board& board, uint64_t seed);
 
 // Called after every transition of play_random: the decision just answered and its events.

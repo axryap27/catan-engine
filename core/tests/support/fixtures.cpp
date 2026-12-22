@@ -28,7 +28,7 @@ const vector<Action>& all_actions() {
 
 GameState random_setup(const Board& board, uint64_t seed) {
     GameState s = initial_state(board);
-    for (int i = 0; i < SETUP_STEPS; ++i) {
+    for (int i = 0; i < setup_steps(board.rules.num_players); ++i) {
         const Decision d = next_decision(board, s);
         const auto n = random_below(seed, 99, s.pub.ply, d.n_legal);
         apply(board, s, nth_legal(d.mask, d.phase, static_cast<int>(n)));

@@ -12,15 +12,17 @@ enum class DecisionKind : uint8_t { PLAYER, CHANCE, TERMINAL };
 // Stored in PublicState::pending_chance while a chance outcome is owed.
 enum class ChanceKind : uint8_t { NONE, DICE, DEV_DRAW, STEAL };
 
-// Outcome weights for a CHANCE decision. Outcome meaning by kind:
-//   DICE: outcome i is a roll of i + 2 (weights 1..6..1 out of 36)
+// Outcome weights for a CHANCE decision: outcome i has probability weight[i] / total, exactly.
+// Outcome meaning by kind:
+//   DICE: outcome i is a roll of i + 2 (2d6: weights 1..6..1 out of 36; balanced dice: integer
+//         weights that depend on the state, see balanced_dice_dist in turn.cpp)
 //   DEV_DRAW: outcome is a DevCard, weighted by the deck's remaining counts
 //   STEAL: outcome is a Resource, weighted by the victim's hand
 struct ChanceDist {
     ChanceKind kind = ChanceKind::NONE;
     uint8_t n_outcomes = 0;
-    uint16_t total = 0;  // sum of weights
-    std::array<uint8_t, 11> weight{};
+    uint32_t total = 0;  // sum of weights
+    std::array<uint32_t, 11> weight{};
 };
 
 struct Decision {

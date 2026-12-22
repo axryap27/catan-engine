@@ -192,7 +192,7 @@ void draw_vertices(Canvas& canvas, const Board& board, const PublicState& pub,
 void draw_ports(Canvas& canvas, const Board& board, const array<Point, NUM_VERTICES>& pos) {
     const Topology& topo = topology();
     for (int p = 0; p < NUM_PORTS; ++p) {
-        const PortSlot& slot = topo.port_slots[p];
+        const PortSlot& slot = board.ports[p];
         int side = 0;
         for (int i = 0; i < 6; ++i) {
             if (topo.hex_edges[slot.hex][i] == slot.edge) side = i;
@@ -377,7 +377,7 @@ string render_state(const Board& board, const GameState& state, uint8_t observer
     return out;
 }
 
-string describe_action(Action action, Phase phase, uint8_t decider) {
+string describe_action(Action action, Phase phase, uint8_t decider, int n_players) {
     const string arg = num(action.arg);
     switch (action.type) {
         case ActionType::ROLL: return "roll";
@@ -403,7 +403,7 @@ string describe_action(Action action, Phase phase, uint8_t decider) {
             return string("trade ") + resource_name(action.arg) + " to the bank";
         case ActionType::MOVE_ROBBER: return "move robber to hex " + arg;
         case ActionType::STEAL:
-            return "steal from " + seat(seat_from_relative(decider, action.arg));
+            return "steal from " + seat(seat_from_relative(decider, action.arg, n_players));
         case ActionType::DISCARD: return string("discard ") + resource_name(action.arg);
         case ActionType::END_TURN: return "end turn";
         case ActionType::PROPOSE_TRADE: return "propose trade";

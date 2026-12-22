@@ -221,7 +221,7 @@ TEST_CASE("devcards: chance weights follow the remaining deck", "[devcards]") {
 
     const Decision d = decide(s);
     REQUIRE(d.kind == DecisionKind::CHANCE);
-    const array<int, NUM_DEV> expected = {4, 5, 2, 2, 0};
+    const array<uint32_t, NUM_DEV> expected = {4, 5, 2, 2, 0};
     for (int c = 0; c < NUM_DEV; ++c) CHECK(d.chance.weight[c] == expected[c]);
     CHECK(d.chance.total == 13);
     CHECK(d.chance.total == s.pub.dev_deck_remaining);

@@ -27,13 +27,32 @@ GameState initial_state(uint8_t robber_hex) {
     return s;
 }
 
-uint64_t state_hash(const GameState& state) {
-    unsigned char bytes[sizeof(GameState)];
-    std::memcpy(bytes, &state, sizeof bytes);
-    uint64_t h = 0xCBF29CE484222325;
-    for (unsigned char b : bytes) {
-        h ^= b;
+namespace {
+
+void fnv1a(uint64_t& h, const unsigned char* bytes, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        h ^= bytes[i];
         h *= 0x100000001B3;
+    }
+}
+
+}  // namespace
+
+uint64_t state_hash(const GameState& state) {
+    unsigned char pub[sizeof(PublicState)];
+    unsigned char hid[sizeof(HiddenState)];
+    std::memcpy(pub, &state.pub, sizeof pub);
+    std::memcpy(hid, &state.hid, sizeof hid);
+    uint64_t h = 0xCBF29CE484222325;
+    fnv1a(h, pub, PUBLIC_CLASSIC_BYTES);
+    fnv1a(h, hid, sizeof hid);
+    const unsigned char* variant = pub + PUBLIC_CLASSIC_BYTES;
+    const size_t variant_bytes = sizeof pub - PUBLIC_CLASSIC_BYTES;
+    for (size_t i = 0; i < variant_bytes; ++i) {
+        if (variant[i] != 0) {
+            fnv1a(h, variant, variant_bytes);
+            break;
+        }
     }
     return h;
 }

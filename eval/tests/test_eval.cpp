@@ -311,3 +311,51 @@ TEST_CASE("greedy mirror match has no gross seat bias", "[eval]") {
         CHECK(seat_wins[seat] < 90);
     }
 }
+
+TEST_CASE("run_match plays a 1v1 variant from both seats of every seed", "[eval]") {
+    auto rnd = make_random_policy();
+    auto gr = make_greedy_policy();
+    const Lineup l{gr.get(), rnd.get(), nullptr, nullptr};
+    const int n_seeds = 6;
+    const MatchResult m = run_match(l, n_seeds, 11, Variant::DCOG_1V1);
+    REQUIRE(m.players == 2);
+    REQUIRE(m.games == 2 * n_seeds);
+    int wins0 = 0, capped = 0;
+    for (int n = 0; n < n_seeds; ++n) {
+        for (int k = 0; k < 2; ++k) {
+            const GameResult& r = m.results[n * 2 + k];
+            CHECK(r.seed == 11u + n);
+            Lineup seats{};
+            seats[k] = l[0];
+            seats[1 - k] = l[1];
+            CHECK(same_result(r, play_game(r.seed, seats, false, Variant::DCOG_1V1)));
+            CHECK(r.vp[2] == 0);
+            CHECK(r.vp[3] == 0);
+            if (r.winner == NONE) {
+                ++capped;
+            } else {
+                CHECK(r.winner < 2);
+                CHECK(r.vp[r.winner] >= 15);
+                wins0 += r.winner == k;
+            }
+        }
+    }
+    CHECK(m.entrant[0].games == 2 * n_seeds);
+    CHECK(m.entrant[1].games == 2 * n_seeds);
+    CHECK(m.entrant[0].wins == wins0);
+    CHECK(m.entrant[0].wins + m.entrant[1].wins + capped == m.games);
+    CHECK(m.capped == capped);
+    CHECK(m.entrant[0].wins > m.entrant[1].wins);  // greedy beats random
+
+    // The threaded overload plays the same games.
+    const MatchResult t = run_match(
+        [&] {
+            array<shared_ptr<Policy>, NUM_PLAYERS> seats;
+            seats[0] = make_greedy_policy();
+            seats[1] = make_random_policy();
+            return seats;
+        },
+        n_seeds, 11, 3, Variant::DCOG_1V1);
+    REQUIRE(t.games == m.games);
+    for (size_t i = 0; i < t.results.size(); ++i) CHECK(same_result(t.results[i], m.results[i]));
+}

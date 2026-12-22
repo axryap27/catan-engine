@@ -84,6 +84,38 @@ TEST_CASE("golden: full random games replay to pinned final states", "[golden]")
     }
 }
 
+// The dcog 1v1 variant's games, pinned the same way (winner 255 = NONE: the action cap ended
+// the game).
+constexpr array<Golden, 8> DCOG_GOLDENS = {{
+    {1, false, 0xecd63fe85c5f6b15ull, 2068, 543, 1},
+    {2, false, 0x04978c8a870187bbull, 1457, 377, 1},
+    {3, false, 0x2bd8297be1587b19ull, 2699, 573, 1},
+    {42, false, 0x601d110f60f50d8full, 2571, 543, 1},
+    {123456789, false, 0x811182d5b9ba4ee5ull, 709, 172, 0},
+    {7, true, 0x1572d9e8a9a85a76ull, 1178, 277, 1},
+    {13, false, 0x4c9512f2a0b2e18dull, 4503, 894, 255},   // action cap
+    {23, false, 0x73051704fd92bd84ull, 4469, 1250, 255},  // action cap, past turn 1000
+}};
+
+TEST_CASE("golden: dcog1v1 random games replay to pinned final states", "[golden]") {
+    for (const Golden& g : DCOG_GOLDENS) {
+        const Board board = g.standard ? standard_board(Variant::DCOG_1V1)
+                                       : random_board(g.seed, Variant::DCOG_1V1);
+        uint8_t winner = NOBODY;
+        const GameState s = play_game(board, g.seed, winner);
+        if (printing())
+            printf("    {%llu, %s, 0x%016llxull, %u, %u, %u},\n", (unsigned long long)g.seed,
+                   g.standard ? "true" : "false", (unsigned long long)state_hash(s), s.pub.ply,
+                   s.pub.turn, winner);
+        INFO("dcog1v1 seed " << g.seed << (g.standard ? " standard" : " random"));
+        CHECK(state_hash(s) == g.hash);
+        CHECK(s.pub.ply == g.ply);
+        CHECK(s.pub.turn == g.turn);
+        CHECK(s.pub.phase == Phase::TERMINAL);
+        CHECK(winner == g.winner);
+    }
+}
+
 TEST_CASE("golden: setup and the first plies are pinned", "[golden]") {
     const Board board = random_board(1);
     const GameState setup = random_setup(board, 1);

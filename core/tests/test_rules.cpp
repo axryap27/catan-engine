@@ -521,7 +521,7 @@ TEST_CASE("rules: TERMINAL phase yields a TERMINAL decision") {
 
 TEST_CASE("chance: pick_outcome walks weights") {
     const ChanceDist d = dice_dist();
-    array<int, 11> counts{};
+    array<uint32_t, 11> counts{};
     for (uint64_t r = 0; r < 36; ++r) ++counts[pick_outcome(d, r)];
     for (int i = 0; i < 11; ++i) CHECK(counts[i] == d.weight[i]);
     CHECK(pick_outcome(d, 0) == 0);

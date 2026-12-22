@@ -54,7 +54,7 @@ ChanceDist dev_draw_dist(const GameState& s) {
     ChanceDist dist;
     dist.kind = ChanceKind::DEV_DRAW;
     dist.n_outcomes = NUM_DEV;
-    [[maybe_unused]] int sum = 0;  // read only by CATAN_CHECK
+    [[maybe_unused]] uint32_t sum = 0;  // read only by CATAN_CHECK
     for (int c = 0; c < NUM_DEV; ++c) {
         dist.weight[c] = s.hid.dev_deck[c];
         sum += s.hid.dev_deck[c];
@@ -165,13 +165,14 @@ Decision monopoly_decision(const GameState& s) {
     return finish(d);
 }
 
-void apply_monopoly(GameState& s, Action action, EventList& events) {
+void apply_monopoly(const Board& board, GameState& s, Action action, EventList& events) {
     PublicState& pub = s.pub;
     const uint8_t p = pub.current_player;
     const uint8_t r = action.arg;
+    const int n = board.rules.num_players;
 
-    for (int i = 1; i < NUM_PLAYERS; ++i) {
-        const auto q = static_cast<uint8_t>((p + i) % NUM_PLAYERS);
+    for (int i = 1; i < n; ++i) {
+        const auto q = static_cast<uint8_t>((p + i) % n);
         const uint8_t n = s.hid.hands[q][r];
         s.hid.hands[q][r] = 0;
         s.hid.hands[p][r] = static_cast<uint8_t>(s.hid.hands[p][r] + n);

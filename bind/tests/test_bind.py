@@ -337,7 +337,8 @@ def test_topology_sizes_and_symmetry():
     topo = ce.topology()
     assert set(topo) == {
         "hex_coord", "hex_vertices", "hex_edges", "hex_neighbors", "vertex_hexes",
-        "vertex_vertices", "vertex_edges", "edge_vertices", "port_slots",
+        "vertex_vertices", "vertex_edges", "edge_vertices", "port_slots", "coast",
+        "port_slot_coast",
     }
     assert len(topo["hex_coord"]) == 19
     assert tuple(topo["hex_coord"][9]) == (0, 0)
@@ -387,8 +388,15 @@ def test_topology_sizes_and_symmetry():
                                                 (99, True, STANDARD_BOARD)])
 def test_board_is_random_board_of_the_seed_or_the_standard_board(seed, standard, want):
     board = ce.Game(seed, standard_board=standard).board()
-    assert board == {"hex_type": want[0], "token": want[1], "port_type": want[2],
-                     "robber": want[3]}
+    assert set(board) == {"hex_type", "token", "port_type", "ports", "vertex_port", "robber"}
+    assert {k: board[k] for k in ("hex_type", "token", "port_type", "robber")} == {
+        "hex_type": want[0], "token": want[1], "port_type": want[2], "robber": want[3]}
+    # Standard rules: the printed harbor frame.
+    assert [tuple(p) for p in board["ports"]] == [tuple(p) for p in ce.topology()["port_slots"]]
+    vertex_port = [None] * 54
+    for (_, v0, v1, _), t in zip(board["ports"], board["port_type"]):
+        vertex_port[v0] = vertex_port[v1] = t
+    assert board["vertex_port"] == vertex_port
 
 
 # ---- driving the engine exactly as C++ does -------------------------------------------------
@@ -1226,3 +1234,139 @@ def test_play_quits_cleanly_when_input_ends():
     proc = _run_play("--seed", "5", stdin="")
     assert proc.returncode == 0, proc.stderr
     assert "Traceback" not in proc.stderr
+
+
+# ---- rules variants ---------------------------------------------------------------------------
+
+def test_rules_tables():
+    assert ce.VARIANTS == ["standard", "dcog1v1"]
+    std = ce.rules()
+    assert std == ce.rules("standard")
+    assert std["num_players"] == 4 and std["vp_to_win"] == 10 and std["turn_cap"] == 1000
+    assert std["action_cap"] == 0 and not std["balanced_dice"]
+    d = ce.rules("dcog1v1")
+    assert d == {
+        "variant": "dcog1v1", "num_players": 2, "vp_to_win": 15, "discard_threshold": 9,
+        "friendly_robber_vp": 3, "balanced_dice": True, "no_trade_back": True,
+        "rotate_ports": True, "turn_cap": 0, "action_cap": 3000,
+    }
+    with pytest.raises(ValueError, match="unknown variant"):
+        ce.rules("1v1")
+    with pytest.raises(ValueError, match="unknown variant"):
+        ce.Game(1, variant="colonist")
+    with pytest.raises(ValueError, match="unknown variant"):
+        ce.VecGames(2, variant="")
+
+
+def test_default_variant_is_the_standard_game():
+    a, b = ce.Game(5), ce.Game(5, variant="standard")
+    assert a.variant == "standard" and a.num_players == 4 and a.rules == ce.rules()
+    while not a.done:
+        t, arg = a.greedy_action()
+        a.step(t, arg)
+        b.step(t, arg)
+    assert a.state_hash() == b.state_hash()
+    assert a.actions == 0 and a.dice_state()["left"] == [0] * 11
+
+
+def test_dcog_game_plays_two_seats_to_15_or_the_cap():
+    winners = []
+    for seed in range(1, 31):
+        g = ce.Game(seed, variant="dcog1v1")
+        assert g.variant == "dcog1v1" and g.num_players == 2
+        assert g.dice_state()["left"] == [1, 2, 3, 4, 5, 6, 5, 4, 3, 2, 1]
+        while not g.done:
+            assert g.decider in (0, 1)
+            if g.phase == ce.Phase.STEAL:
+                assert g.legal_actions() == [(int(ce.ActionType.STEAL), 0)]
+            obs = g.observation()
+            rules = g.rules_observation()
+            assert obs.shape == (ce.OBS_SIZE,) and rules.shape == (ce.RULES_FEATURES,)
+            assert rules[0] == 2 and rules[1] == 15
+            t, arg = g.greedy_action()
+            g.step(t, arg)
+        assert g.vp[2:] == [0, 0] and g.public_vp[2:] == [0, 0]
+        if g.capped:
+            assert g.winner is None and g.actions == 3000
+        else:
+            assert g.winner in (0, 1) and g.vp[g.winner] >= 15
+        winners.append(g.winner)
+    assert any(w is not None for w in winners)
+
+
+def test_dcog_board_rotates_the_harbor_frame():
+    topo = ce.topology()
+    coast = [tuple(c) for c in topo["coast"]]
+    assert len(coast) == 30 and topo["port_slot_coast"] == [0, 3, 7, 10, 13, 17, 20, 23, 27]
+    offsets = set()
+    for seed in range(1, 200):
+        std, dcog = ce.Game(seed).board(), ce.Game(seed, variant="dcog1v1").board()
+        assert (std["hex_type"], std["token"], std["port_type"]) == (
+            dcog["hex_type"], dcog["token"], dcog["port_type"])
+        offset = coast.index(tuple(dcog["ports"][0]))
+        offsets.add(offset)
+        for k, pos in enumerate(topo["port_slot_coast"]):
+            assert tuple(dcog["ports"][k]) == coast[(pos + offset) % 30]
+    assert len(offsets) > 20
+
+
+def test_dcog_balanced_dice_are_exact_and_drive_chance():
+    g = ce.Game(3, variant="dcog1v1", auto_chance=False)
+    while g.kind != ce.DecisionKind.PLAYER or g.phase != ce.Phase.ROLL:
+        if g.kind == ce.DecisionKind.CHANCE:
+            w = g.chance_weights()
+            g.apply_chance(max(range(len(w)), key=lambda i: w[i]))
+        else:
+            g.step(*g.legal_actions()[0])
+    # Before the roll: the next roll's weights are the pending chance's after ROLL.
+    nxt = g.next_roll_weights()
+    assert nxt == [500 * c for c in [1, 2, 3, 4, 5, 6, 5, 4, 3, 2, 1]]
+    g.step(int(ce.ActionType.ROLL))
+    assert g.kind == ce.DecisionKind.CHANCE and g.chance_weights() == nxt
+    g.apply_chance(5)  # a 7
+    ds = g.dice_state()
+    assert ds["left"][5] == 5 and ds["recent"] == [5] and ds["sevens"][g.current_player] == 1
+    assert ds["streak_seat"] == g.current_player and ds["streak"] == 1
+    assert ds["rolled"] == [g.current_player]
+    # The roller who just rolled a 7 is less likely to roll another than the opponent.
+    me, other = g.current_player, 1 - g.current_player
+    mine, theirs = g.next_roll_weights(me), g.next_roll_weights(other)
+    assert mine[5] / sum(mine) < theirs[5] / sum(theirs)
+
+
+def test_dcog_no_trade_back_and_bank():
+    for seed in range(1, 60):
+        g = ce.Game(seed, variant="dcog1v1")
+        while not g.done:
+            legal = g.legal_actions()
+            trade = [a for a in legal if a[0] == int(ce.ActionType.BANK_EXCHANGE)]
+            if g.phase == ce.Phase.MAIN and trade:
+                g.step(*trade[0])
+                recv = g.legal_actions()
+                g.step(*recv[-1])
+                got = recv[-1][1]
+                assert got in g.traded_for
+                assert (int(ce.ActionType.BANK_EXCHANGE), got) not in g.legal_actions()
+                assert sum(g.bank) + sum(sum(g.hand(p)) for p in range(4)) == 95
+                return
+            g.step(*g.greedy_action())
+    pytest.fail("no bank trade reached")
+
+
+def test_dcog_vecgames_matches_games():
+    vg = ce.VecGames(4, first_seed=10, variant="dcog1v1")
+    shadows = [ce.Game(10 + i, variant="dcog1v1") for i in range(4)]
+    for _ in range(300):
+        obs, mask, decider = vg.observe()
+        rules = vg.rules_observations()
+        assert rules.shape == (4, ce.RULES_FEATURES)
+        for i, g in enumerate(shadows):
+            assert decider[i] == g.decider
+            assert (obs[i] == g.observation()).all() and (rules[i] == g.rules_observation()).all()
+        types, args = vg.greedy_actions()
+        done, winner, vp, turns = vg.step(types, args)
+        for i in range(4):
+            shadows[i].step(int(types[i]), int(args[i]))
+            if done[i]:
+                assert winner[i] == (-1 if shadows[i].winner is None else shadows[i].winner)
+                shadows[i] = vg.game(i)

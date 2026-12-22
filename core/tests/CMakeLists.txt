@@ -14,7 +14,8 @@ target_link_libraries(catan_test_support PUBLIC catan::core)
 target_compile_options(catan_test_support PRIVATE -Wall -Wextra -Wpedantic -Werror)
 
 # One binary per area so each suite builds and runs on its own.
-foreach(name topology board state rng rules turn robber devcards awards invariants fuzz golden)
+foreach(name topology board state rng rules turn robber devcards awards invariants fuzz golden
+        dcog)
     add_executable(test_${name} test_${name}.cpp)
     target_link_libraries(test_${name} PRIVATE catan_test_support Catch2::Catch2WithMain)
     target_compile_options(test_${name} PRIVATE -Wall -Wextra -Wpedantic -Werror)

@@ -106,8 +106,14 @@ inline Phase resume_phase(const PublicState& pub) {
     return pub.dice == 0 ? Phase::ROLL : Phase::MAIN;
 }
 
+// The seat `rel` places after `decider` under the board's player count (action.h's
+// seat_from_relative for n players), and back.
+inline uint8_t seat_after(const Board& board, uint8_t decider, uint8_t rel) {
+    return seat_from_relative(decider, rel, board.rules.num_players);
+}
+
 // setup.cpp
-Decision setup_decision(const PublicState& pub);
+Decision setup_decision(const Board& board, const PublicState& pub);
 void apply_setup(const Board& board, GameState& s, Action action, EventList& events);
 
 // turn.cpp
@@ -119,24 +125,31 @@ std::array<uint8_t, NUM_RES> exchange_rates(const Board& board, const PublicStat
                                             uint8_t p);
 Decision roll_decision(const GameState& s);
 void apply_roll(GameState& s, Action action, EventList& events);     // sets pending DICE
+// 2d6: weights 1..6..1 out of 36.
 ChanceDist dice_dist();
+// 2d6, or the balanced-dice weights for the current player under Rules::balanced_dice.
+ChanceDist dice_dist(const Board& board, const GameState& s);
 void apply_dice(const Board& board, GameState& s, uint8_t outcome, EventList& events);
 Decision main_decision(const Board& board, const GameState& s);
 void apply_main(const Board& board, GameState& s, Action action, EventList& events);
 Decision exchange_recv_decision(const Board& board, const GameState& s);
 void apply_exchange_recv(const Board& board, GameState& s, Action action, EventList& events);
-// Ends the game if the current player has reached VICTORY_POINTS_TO_WIN (public VP plus held
-// VP cards). Called by the dispatcher after every apply outside setup.
-void check_victory(GameState& s, EventList& events);
+// Balanced dice: the integer weights of the 11 totals for roller p, and the state change of
+// drawing `outcome` (index total - 2) for p. See turn.cpp.
+void balanced_dice_weights(const BalancedDice& bd, uint8_t p, std::array<uint32_t, 11>& w);
+void draw_balanced(BalancedDice& bd, uint8_t p, uint8_t outcome);
+// Ends the game if the current player has reached Rules::vp_to_win (public VP plus held VP
+// cards). Called by the dispatcher after every apply outside setup.
+void check_victory(const Board& board, GameState& s, EventList& events);
 
 // robber.cpp
-void start_robber(GameState& s);  // after a 7: discards owed, else MOVE_ROBBER
+void start_robber(const Board& board, GameState& s);  // after a 7: discards owed, else MOVE_ROBBER
 Decision discard_decision(const GameState& s);
 void apply_discard(GameState& s, Action action, EventList& events);
-Decision move_robber_decision(const GameState& s);
+Decision move_robber_decision(const Board& board, const GameState& s);
 void apply_move_robber(const Board& board, GameState& s, Action action, EventList& events);
 Decision steal_decision(const Board& board, const GameState& s);
-void apply_steal(GameState& s, Action action, EventList& events);  // sets pending STEAL
+void apply_steal(const Board& board, GameState& s, Action action, EventList& events);  // sets STEAL
 ChanceDist steal_dist(const GameState& s);
 void apply_steal_outcome(GameState& s, uint8_t outcome, EventList& events);
 
@@ -153,7 +166,7 @@ void apply_road_building(GameState& s, Action action, EventList& events);
 Decision yop_decision(const GameState& s);
 void apply_yop(GameState& s, Action action, EventList& events);
 Decision monopoly_decision(const GameState& s);
-void apply_monopoly(GameState& s, Action action, EventList& events);
+void apply_monopoly(const Board& board, GameState& s, Action action, EventList& events);
 
 // awards.cpp
 // Longest simple road (each edge used once) of player p. A path may end at, but not pass

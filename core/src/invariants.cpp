@@ -133,16 +133,17 @@ const char* check_awards(const PublicState& pub) {
     return nullptr;
 }
 
-const char* check_phase(const PublicState& pub) {
+const char* check_phase(const Board& board, const PublicState& pub) {
+    const int n = board.rules.num_players;
     if (static_cast<int>(pub.phase) > ALL_PHASES) return "phase out of range";
-    if (pub.current_player >= NUM_PLAYERS) return "current_player out of range";
+    if (pub.current_player >= n) return "current_player out of range";
     if (pub.robber_hex >= NUM_HEXES) return "robber_hex out of range";
     if (pub.pending_chance > static_cast<uint8_t>(ChanceKind::STEAL)) {
         return "pending_chance out of range";
     }
     const bool steal_pending = pub.pending_chance == static_cast<uint8_t>(ChanceKind::STEAL);
     if (steal_pending != (pub.steal_victim != NONE)) return "steal_victim mismatch";
-    if (steal_pending && pub.steal_victim >= NUM_PLAYERS) return "steal_victim out of range";
+    if (steal_pending && pub.steal_victim >= n) return "steal_victim out of range";
     if (steal_pending && pub.hand_size[pub.steal_victim] == 0) return "steal from empty hand";
     if (pub.pending_chance == static_cast<uint8_t>(ChanceKind::DEV_DRAW) &&
         pub.dev_deck_remaining == 0) {
@@ -168,7 +169,8 @@ const char* check_phase(const PublicState& pub) {
 
     switch (pub.phase) {
         case Phase::SETUP:
-            if (pub.setup_step >= SETUP_STEPS) return "setup_step out of range";
+            if (pub.setup_step >= setup_steps(n)) return "setup_step out of range";
+            if (pub.current_player != setup_player(pub.setup_step, n)) return "setup order";
             if (pub.dice != 0) return "dice set during SETUP";
             break;
         case Phase::ROLL:
@@ -186,10 +188,85 @@ const char* check_phase(const PublicState& pub) {
     return nullptr;
 }
 
+// Seats at or above the rules' player count never take part: no cards, pieces or awards.
+const char* check_empty_seats(const Board& board, const GameState& s) {
+    const PublicState& pub = s.pub;
+    for (int q = board.rules.num_players; q < NUM_PLAYERS; ++q) {
+        if (pub.hand_size[q] != 0 || pub.dev_count[q] != 0 || pub.knights_played[q] != 0 ||
+            pub.public_vp[q] != 0 || pub.pending_discard[q] != 0 || pub.road_len[q] != 0) {
+            return "empty seat has cards or points";
+        }
+        if (pub.roads[q][0] != 0 || pub.roads[q][1] != 0) return "empty seat has roads";
+        if (pub.pieces_left[q][PIECE_SETTLEMENT] != SETTLEMENTS_PER_PLAYER ||
+            pub.pieces_left[q][PIECE_CITY] != CITIES_PER_PLAYER) {
+            return "empty seat has buildings";
+        }
+        for (int i = 0; i < NUM_DEV; ++i) {
+            if (s.hid.dev_held[q][i] != 0) return "empty seat holds dev cards";
+        }
+    }
+    return nullptr;
+}
+
+// The variant block: zero unless the rules use it, else in range.
+const char* check_variant(const Board& board, const PublicState& pub) {
+    const Rules& rules = board.rules;
+    const BalancedDice& bd = pub.balanced;
+    const unsigned seat_bits = (1u << rules.num_players) - 1;
+    if (!rules.balanced_dice) {
+        const BalancedDice zero{};
+        if (bd.left != zero.left || bd.recent != zero.recent || bd.n_recent != 0 ||
+            bd.streak_seat != 0 || bd.streak != 0 || bd.sevens != zero.sevens || bd.rolled != 0) {
+            return "balanced dice state without balanced dice";
+        }
+    } else {
+        int cards = 0;
+        for (int i = 0; i < 11; ++i) {
+            if (bd.left[i] > DICE_TOTAL_COUNTS[i]) return "balanced deck holds too many";
+            cards += bd.left[i];
+        }
+        // Drawing reshuffles first below 13 cards, so 12 is the fewest ever left.
+        if (cards < 12) return "balanced deck below the reshuffle point";
+        if (bd.n_recent > 5) return "balanced recent out of range";
+        for (int i = 0; i < 5; ++i) {
+            if (i < bd.n_recent ? bd.recent[i] >= 11 : bd.recent[i] != 0) {
+                return "balanced recent out of range";
+            }
+        }
+        if ((bd.rolled & ~seat_bits) != 0) return "balanced rolled by an empty seat";
+        int sevens = 0;
+        for (int q = 0; q < NUM_PLAYERS; ++q) {
+            if (bd.sevens[q] != 0 && !((bd.rolled >> q) & 1)) {
+                return "sevens by a seat never rolled";
+            }
+            sevens += bd.sevens[q];
+        }
+        if ((bd.streak_seat == NONE) != (sevens == 0)) return "balanced streak seat mismatch";
+        if (bd.streak_seat == NONE ? bd.streak != 0
+                                   : bd.streak_seat >= rules.num_players || bd.streak == 0 ||
+                                         bd.streak > bd.sevens[bd.streak_seat]) {
+            return "balanced streak out of range";
+        }
+    }
+    if (!rules.no_trade_back && pub.traded_for != 0) return "traded_for without no_trade_back";
+    if (pub.traded_for >= (1u << NUM_RES)) return "traded_for out of range";
+    if (rules.action_cap == 0 && (pub.actions != 0 || pub.action_capped != 0)) {
+        return "action count without an action cap";
+    }
+    if (pub.actions > rules.action_cap && rules.action_cap != 0) return "actions above the cap";
+    if (pub.action_capped > 1 || (pub.action_capped && pub.phase != Phase::TERMINAL)) {
+        return "action_capped mismatch";
+    }
+    for (uint8_t b : pub.reserved2_) {
+        if (b != 0) return "reserved bytes set";
+    }
+    return nullptr;
+}
+
 const char* check_liveness(const Board& board, const GameState& state) {
     const Decision d = next_decision(board, state);
     if (d.kind == DecisionKind::PLAYER) {
-        if (d.player >= NUM_PLAYERS) return "decision player out of range";
+        if (d.player >= board.rules.num_players) return "decision player out of range";
         if (d.n_legal < 1 || d.mask.type == 0) return "no legal action";
     } else if (d.kind == DecisionKind::CHANCE) {
         if (d.chance.total == 0) return "empty chance distribution";
@@ -201,7 +278,12 @@ const char* check_liveness(const Board& board, const GameState& state) {
 
 const char* invariant_violation(const Board& board, const GameState& state) {
     const PublicState& pub = state.pub;
-    if (const char* why = check_phase(pub)) return why;
+    if (board.rules.num_players < 2 || board.rules.num_players > NUM_PLAYERS) {
+        return "num_players out of range";
+    }
+    if (const char* why = check_phase(board, pub)) return why;
+    if (const char* why = check_empty_seats(board, state)) return why;
+    if (const char* why = check_variant(board, pub)) return why;
     if (const char* why = check_resources(pub, state.hid)) return why;
     if (const char* why = check_dev(pub, state.hid)) return why;
     if (const char* why = check_board(pub)) return why;

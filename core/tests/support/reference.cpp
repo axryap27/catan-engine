@@ -121,8 +121,8 @@ int unroaded_settlement(const PublicState& pub, uint8_t p) {
     return -1;
 }
 
-bool setup_legal(const PublicState& pub, Action a) {
-    const uint8_t p = setup_player(pub.setup_step);
+bool setup_legal(const Board& board, const PublicState& pub, Action a) {
+    const uint8_t p = setup_player(pub.setup_step, board.rules.num_players);
     if (pub.setup_step % 2 == 0) {
         return a.type == ActionType::BUILD_SETTLEMENT && a.arg < NUM_VERTICES &&
                distance_ok(pub, a.arg);
@@ -156,6 +156,8 @@ bool main_legal(const Board& board, const GameState& s, Action a) {
         case ActionType::PLAY_DEV: return dev_playable(s, p, a.arg);
         case ActionType::BANK_EXCHANGE: {
             if (a.arg >= NUM_RES || hand[a.arg] < bank_rate(board, pub, p, a.arg)) return false;
+            // No trading back: a resource received from the bank this turn is never given to it.
+            if (board.rules.no_trade_back && ((pub.traded_for >> a.arg) & 1)) return false;
             for (int r = 0; r < NUM_RES; ++r) {
                 if (r != a.arg && pub.bank[r] > 0) return true;
             }
@@ -181,11 +183,35 @@ bool discard_legal(const GameState& s, Action a) {
            at_or_above >= pub.pending_discard[q];
 }
 
-bool steal_legal(const PublicState& pub, Action a) {
-    if (a.type != ActionType::STEAL || a.arg >= NUM_PLAYERS - 1) return false;
+// Friendly robber: p is shielded while their public VP is below the rules' threshold.
+bool shielded(const Board& board, const PublicState& pub, int p) {
+    return board.rules.friendly_robber_vp > 0 && pub.public_vp[p] < board.rules.friendly_robber_vp;
+}
+
+// The robber may go to any other hex, except (friendly robber) one where a shielded player
+// has a building; if that rules out every hex, any other hex is allowed again.
+bool robber_hex_legal(const Board& board, const PublicState& pub, int hex) {
+    if (hex >= NUM_HEXES || hex == pub.robber_hex) return false;
+    const auto touches_shielded = [&](int h) {
+        for (uint8_t v : topology().hex_vertices[h]) {
+            const uint8_t b = pub.vertex[v];
+            if (vertex_occupied(b) && shielded(board, pub, vertex_owner(b))) return true;
+        }
+        return false;
+    };
+    if (!touches_shielded(hex)) return true;
+    for (int h = 0; h < NUM_HEXES; ++h) {
+        if (h != pub.robber_hex && !touches_shielded(h)) return false;
+    }
+    return true;
+}
+
+bool steal_legal(const Board& board, const PublicState& pub, Action a) {
+    const int n = board.rules.num_players;
+    if (a.type != ActionType::STEAL || a.arg >= n - 1) return false;
     const uint8_t me = pub.current_player;
-    const uint8_t victim = seat_from_relative(me, a.arg);
-    if (victim == me || pub.hand_size[victim] == 0) return false;
+    const auto victim = static_cast<uint8_t>((me + 1 + a.arg) % n);
+    if (victim == me || pub.hand_size[victim] == 0 || shielded(board, pub, victim)) return false;
     for (uint8_t v : topology().hex_vertices[pub.robber_hex]) {
         if (vertex_owner(pub.vertex[v]) == victim) return true;
     }
@@ -199,7 +225,7 @@ bool reference_is_legal(const Board& board, const GameState& state, Action actio
     const uint8_t p = pub.current_player;
     const Action a = action;
     switch (pub.phase) {
-        case Phase::SETUP: return setup_legal(pub, a);
+        case Phase::SETUP: return setup_legal(board, pub, a);
         case Phase::ROLL:
             if (a.type == ActionType::ROLL) return a.arg == 0;
             return a.type == ActionType::PLAY_DEV && dev_playable(state, p, a.arg);
@@ -209,9 +235,8 @@ bool reference_is_legal(const Board& board, const GameState& state, Action actio
                    a.arg != pub.exchange_give && pub.bank[a.arg] > 0;
         case Phase::DISCARD: return discard_legal(state, a);
         case Phase::MOVE_ROBBER:
-            return a.type == ActionType::MOVE_ROBBER && a.arg < NUM_HEXES &&
-                   a.arg != pub.robber_hex;
-        case Phase::STEAL: return steal_legal(pub, a);
+            return a.type == ActionType::MOVE_ROBBER && robber_hex_legal(board, pub, a.arg);
+        case Phase::STEAL: return steal_legal(board, pub, a);
         case Phase::ROAD_BUILDING:
             return a.type == ActionType::BUILD_ROAD && a.arg < NUM_EDGES &&
                    pub.pieces_left[p][PIECE_ROAD] > 0 && road_connects(pub, p, a.arg);
@@ -221,6 +246,36 @@ bool reference_is_legal(const Board& board, const GameState& state, Action actio
         case Phase::TERMINAL: return false;
     }
     return false;
+}
+
+array<double, 11> reference_balanced_dice(const BalancedDice& bd, uint8_t roller) {
+    static constexpr int PAIRS[11] = {1, 2, 3, 4, 5, 6, 5, 4, 3, 2, 1};
+    int cards = 0;
+    for (int i = 0; i < 11; ++i) cards += bd.left[i];
+    int recent_count[11] = {};
+    for (int i = 0; i < bd.n_recent; ++i) ++recent_count[bd.recent[i]];
+    array<double, 11> w{};
+    for (int i = 0; i < 11; ++i) {
+        const double deck = cards < 13 ? PAIRS[i] / 36.0 : static_cast<double>(bd.left[i]) / cards;
+        w[i] = max(0.0, deck * (1.0 - recent_count[i] * 0.34));
+    }
+    // The 7: imbalance between the seats that have rolled, and the current streak.
+    int size = 0, total7 = 0;
+    for (int q = 0; q < NUM_PLAYERS; ++q) {
+        if (((bd.rolled >> q) & 1) || q == roller) ++size;
+        total7 += bd.sevens[q];
+    }
+    double imbalance = 1.0;
+    if (total7 >= size) {
+        const double ideal = 1.0 / size;
+        imbalance = 1.0 + (ideal - static_cast<double>(bd.sevens[roller]) / total7) / ideal;
+    }
+    const double streak = 0.4 * bd.streak * (bd.streak_seat == roller ? -1.0 : 1.0);
+    w[5] *= min(max(imbalance + streak, 0.0), 2.0);
+    double sum = 0;
+    for (double x : w) sum += x;
+    for (double& x : w) x /= sum;
+    return w;
 }
 
 int reference_road_length(const PublicState& pub, uint8_t p) {

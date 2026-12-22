@@ -1,9 +1,11 @@
 // Plays policy lineups on paired seeds with full seat rotation and prints win rates.
 //   catan_match <a> <b> [seeds=250] [first_seed=1] [--threads N] [--1v3] [--csv FILE]
+//               [--variant standard|dcog1v1]
 // Runs "1 a vs 3 b" and (unless --1v3) the fair 2v2 lineup a,b,a,b. Each seed is played in all
-// 4 rotations. --csv appends one line per game (lineup, seed, rotation, the winning slot or -1,
-// each slot's final VP), for paired comparisons of settings played on the same seeds. A policy
-// is one of
+// 4 rotations. With --variant dcog1v1 (2 players) it runs the one lineup "a vs b", each seed
+// played twice with the seats swapped (paired seeds: same board both times). --csv appends one
+// line per game (lineup, seed, rotation, the winning slot or -1, each slot's final VP), for
+// paired comparisons of settings played on the same seeds. A policy is one of
 //   random, greedy                        the baselines (eval/)
 //   net:<weights>                         a network's top move (search/players.h)
 //   net-sample:<weights>                  a move sampled from the network
@@ -169,32 +171,33 @@ unique_ptr<Spec> parse_spec(const string& text) {
 }
 
 void run(const string& title, const array<Spec*, NUM_PLAYERS>& lineup, int seeds,
-         uint64_t first_seed, int threads, FILE* csv) {
+         uint64_t first_seed, int threads, FILE* csv, Variant variant) {
+    const int n = rules_of(variant).num_players;
     array<PlayerStats, NUM_PLAYERS> before;
-    for (int i = 0; i < NUM_PLAYERS; ++i) before[i] = lineup[i]->stats();
+    for (int i = 0; i < n; ++i) before[i] = lineup[i]->stats();
     const auto t0 = chrono::steady_clock::now();
     const MatchResult m = run_match(
         [&] {
             array<shared_ptr<Policy>, NUM_PLAYERS> seats;
-            for (int i = 0; i < NUM_PLAYERS; ++i) seats[i] = lineup[i]->make();
+            for (int i = 0; i < n; ++i) seats[i] = lineup[i]->make();
             return seats;
         },
-        seeds, first_seed, threads);
+        seeds, first_seed, threads, variant);
     const double secs = chrono::duration<double>(chrono::steady_clock::now() - t0).count();
 
-    printf("%s, %d seeds x 4 rotations = %d games (%d capped), %.1f s, %d threads\n",
-           title.c_str(), seeds, m.games, m.capped, secs, threads);
+    printf("%s, %d seeds x %d rotations = %d games (%d capped), %.1f s, %d threads\n",
+           title.c_str(), seeds, n, m.games, m.capped, secs, threads);
     printf("  %-9s  %-10s  %5s  %-14s  %s\n", "seat-slot", "policy", "win%", "95% CI", "mean VP");
-    for (int i = 0; i < NUM_PLAYERS; ++i) {
+    for (int i = 0; i < n; ++i) {
         const EntrantStats& e = m.entrant[i];
         char ci[32];
         snprintf(ci, sizeof ci, "[%.1f, %.1f]", 100 * e.ci_low(), 100 * e.ci_high());
         printf("  %-9d  %-10s  %5.1f  %-14s  %.2f\n", i, e.name, 100 * e.win_rate(), ci,
                e.mean_vp);
     }
-    printf("  break-even 25.0\n");
+    printf("  break-even %.1f (of games with a winner)\n", 100.0 / n);
     // Per-move cost, once per distinct spec of the lineup (its slots pooled).
-    for (int i = 0; i < NUM_PLAYERS; ++i) {
+    for (int i = 0; i < n; ++i) {
         bool seen = false;
         for (int j = 0; j < i; ++j) seen |= lineup[j] == lineup[i];
         if (seen || lineup[i]->kind < Spec::NET) continue;
@@ -215,14 +218,14 @@ void run(const string& title, const array<Spec*, NUM_PLAYERS>& lineup, int seeds
     if (!csv) return;
     for (size_t j = 0; j < m.results.size(); ++j) {
         const GameResult& r = m.results[j];
-        const int k = static_cast<int>(j % NUM_PLAYERS);  // entrant i sits in seat (i + k) % 4
+        const int k = static_cast<int>(j % n);  // entrant i sits in seat (i + k) % n
         int winner = -1;
-        for (int i = 0; i < NUM_PLAYERS; ++i) {
-            if (r.winner == (i + k) % NUM_PLAYERS) winner = i;
+        for (int i = 0; i < n; ++i) {
+            if (r.winner == (i + k) % n) winner = i;
         }
         fprintf(csv, "\"%s\",%llu,%d,%d", title.c_str(), static_cast<unsigned long long>(r.seed),
                 k, winner);
-        for (int i = 0; i < NUM_PLAYERS; ++i) fprintf(csv, ",%d", r.vp[(i + k) % NUM_PLAYERS]);
+        for (int i = 0; i < n; ++i) fprintf(csv, ",%d", r.vp[(i + k) % n]);
         fprintf(csv, "\n");
     }
     fflush(csv);
@@ -235,8 +238,12 @@ int main(int argc, char** argv) {
     int threads = 1;
     bool only_1v3 = false;
     const char* csv_path = nullptr;
+    Variant variant = Variant::STANDARD;
+    bool bad_variant = false;
     for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "--variant") == 0 && i + 1 < argc) {
+            bad_variant |= !parse_variant(argv[++i], variant);
+        } else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
             threads = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--csv") == 0 && i + 1 < argc) {
             csv_path = argv[++i];
@@ -246,10 +253,10 @@ int main(int argc, char** argv) {
             args.emplace_back(argv[i]);
         }
     }
-    if (args.size() < 2 || args.size() > 4 || threads < 1) {
+    if (args.size() < 2 || args.size() > 4 || threads < 1 || bad_variant) {
         fprintf(stderr,
                 "usage: catan_match <a> <b> [seeds] [first_seed] [--threads N] [--1v3] "
-                "[--csv FILE]\n"
+                "[--csv FILE] [--variant standard|dcog1v1]\n"
                 "  a, b: random | greedy | net:<weights> | net-sample:<weights> |\n"
                 "        search:<weights>:<sims>[:dets=8,c=0.05,temp=0,opp=net|policy|greedy,\n"
                 "            leaf=value|greedy-rollout|net-rollout,share=0|1]\n");
@@ -276,11 +283,17 @@ int main(int argc, char** argv) {
         fprintf(stderr, "cannot open %s\n", csv_path);
         return 2;
     }
-    run("1 " + a->label + " vs 3 " + pb->label, {a.get(), pb, pb, pb}, seeds, first_seed, threads,
-        csv);
-    if (!only_1v3) {
-        run("2 " + a->label + " vs 2 " + pb->label + " (a,b,a,b)", {a.get(), pb, a.get(), pb},
-            seeds, first_seed, threads, csv);
+    if (rules_of(variant).num_players == 2) {
+        printf("variant %s\n", variant_name(variant));
+        run(a->label + " vs " + pb->label, {a.get(), pb, nullptr, nullptr}, seeds, first_seed,
+            threads, csv, variant);
+    } else {
+        run("1 " + a->label + " vs 3 " + pb->label, {a.get(), pb, pb, pb}, seeds, first_seed,
+            threads, csv, variant);
+        if (!only_1v3) {
+            run("2 " + a->label + " vs 2 " + pb->label + " (a,b,a,b)", {a.get(), pb, a.get(), pb},
+                seeds, first_seed, threads, csv, variant);
+        }
     }
     if (csv) fclose(csv);
     return 0;

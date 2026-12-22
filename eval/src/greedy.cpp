@@ -404,9 +404,10 @@ Action move_robber(const View& w, const ActionMask& m) {
 Action steal(const View& w, const ActionMask& m) {
     int best = NONE;
     double best_score = -1e18;
-    for (int rel = 0; rel < NUM_PLAYERS - 1; ++rel) {
+    const int n = w.board.rules.num_players;
+    for (int rel = 0; rel < n - 1; ++rel) {
         if (!has_bit(m.player, rel)) continue;
-        const uint8_t q = seat_from_relative(w.me, static_cast<uint8_t>(rel));
+        const uint8_t q = seat_from_relative(w.me, static_cast<uint8_t>(rel), n);
         const double score = 100.0 * w.pub.public_vp[q] + w.pub.hand_size[q] + w.jitter(rel);
         if (score > best_score) {
             best_score = score;

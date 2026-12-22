@@ -35,9 +35,11 @@ std::string render_state(const Board& board, const GameState& state, uint8_t obs
 
 // One action in words, e.g. "build settlement at v17", "steal from P2", "discard grain",
 // "trade grain to the bank", "receive ore", "take grain" (Year of Plenty), "end turn".
-// `decider` turns the relative PLAYER arg into an absolute seat. Distinct legal actions of one
-// decision always get distinct descriptions.
-std::string describe_action(Action action, Phase phase, uint8_t decider);
+// `decider` turns the relative PLAYER arg into an absolute seat of a game of `n_players`
+// (board.rules.num_players). Distinct legal actions of one decision always get distinct
+// descriptions.
+std::string describe_action(Action action, Phase phase, uint8_t decider,
+                            int n_players = NUM_PLAYERS);
 
 // One event in words, e.g. "P0 builds a settlement at v12". `observer` hides what that seat
 // could not see: a STEAL's resource unless the observer is thief or victim, a DEV_BOUGHT's card

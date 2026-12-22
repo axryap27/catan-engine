@@ -8,6 +8,7 @@ namespace catan::detail {
 namespace {
 
 // First seat owing cards, scanning clockwise from the current player; NONE if nobody owes.
+// Scanning all NUM_PLAYERS seats is right for any player count: empty seats never owe.
 uint8_t discarder(const PublicState& pub) {
     for (int i = 0; i < NUM_PLAYERS; ++i) {
         const auto q = static_cast<uint8_t>((pub.current_player + i) % NUM_PLAYERS);
@@ -16,25 +17,48 @@ uint8_t discarder(const PublicState& pub) {
     return NONE;
 }
 
-// Seats (bitmask) the thief can rob: a building on the robber's hex and a non-empty hand.
-uint8_t victims(const PublicState& pub, uint8_t thief) {
+// Seats (bitmask) the thief can rob: a building on the robber's hex, a non-empty hand, and not
+// protected by the friendly robber.
+uint8_t victims(const Board& board, const PublicState& pub, uint8_t thief) {
     uint8_t mask = 0;
     for (uint8_t v : topology().hex_vertices[pub.robber_hex]) {
         const uint8_t q = vertex_owner(pub.vertex[v]);
         if (q == NONE || q == thief || pub.hand_size[q] == 0) continue;
+        if (robber_protected(board, pub, q)) continue;
         mask = static_cast<uint8_t>(mask | (1 << q));
     }
     return mask;
 }
 
+// Hexes (bitmask) touching a building of a seat the friendly robber protects (the mover
+// included). Zero without a friendly robber.
+uint32_t protected_hexes(const Board& board, const PublicState& pub) {
+    if (board.rules.friendly_robber_vp == 0) return 0;
+    uint8_t seats = 0;
+    for (uint8_t q = 0; q < board.rules.num_players; ++q) {
+        if (robber_protected(board, pub, q)) seats = static_cast<uint8_t>(seats | (1u << q));
+    }
+    if (seats == 0) return 0;
+    const Topology& topo = topology();
+    uint32_t hexes = 0;
+    for (int v = 0; v < NUM_VERTICES; ++v) {
+        const uint8_t q = vertex_owner(pub.vertex[v]);
+        if (q == NONE || !((seats >> q) & 1)) continue;
+        for (uint8_t h : topo.vertex_hexes[v]) {
+            if (h != NONE) hexes |= uint32_t{1} << h;
+        }
+    }
+    return hexes;
+}
+
 }  // namespace
 
-void start_robber(GameState& s) {
+void start_robber(const Board& board, GameState& s) {
     PublicState& pub = s.pub;
     bool owed = false;
     for (int q = 0; q < NUM_PLAYERS; ++q) {
         pub.pending_discard[q] = 0;
-        if (pub.hand_size[q] > DISCARD_THRESHOLD) {
+        if (pub.hand_size[q] > board.rules.discard_threshold) {
             pub.pending_discard[q] = static_cast<uint8_t>(pub.hand_size[q] / 2);
             owed = true;
         }
@@ -79,38 +103,43 @@ void apply_discard(GameState& s, Action action, EventList& events) {
     if (discarder(pub) == NONE) pub.phase = Phase::MOVE_ROBBER;
 }
 
-Decision move_robber_decision(const GameState& s) {
+Decision move_robber_decision(const Board& board, const GameState& s) {
     const PublicState& pub = s.pub;
     Decision d = player_decision(pub.current_player, Phase::MOVE_ROBBER);
-    d.mask.tile = ((uint32_t{1} << NUM_HEXES) - 1) & ~(uint32_t{1} << pub.robber_hex);
+    const uint32_t movable = ((uint32_t{1} << NUM_HEXES) - 1) & ~(uint32_t{1} << pub.robber_hex);
+    // The friendly robber keeps off protected players' hexes, unless that leaves nowhere to go.
+    const uint32_t friendly = movable & ~protected_hexes(board, pub);
+    d.mask.tile = friendly != 0 ? friendly : movable;
     set_type(d.mask, ActionType::MOVE_ROBBER);
     return finish(d);
 }
 
-void apply_move_robber([[maybe_unused]] const Board& board, GameState& s, Action action,
+void apply_move_robber(const Board& board, GameState& s, Action action,
                        EventList& events) {
     PublicState& pub = s.pub;
     pub.robber_hex = action.arg;
     events.push(event(EventType::ROBBER_MOVED, pub.current_player, action.arg));
-    pub.phase = victims(pub, pub.current_player) == 0 ? resume_phase(pub) : Phase::STEAL;
+    pub.phase = victims(board, pub, pub.current_player) == 0 ? resume_phase(pub) : Phase::STEAL;
 }
 
-Decision steal_decision([[maybe_unused]] const Board& board, const GameState& s) {
+Decision steal_decision(const Board& board, const GameState& s) {
     const PublicState& pub = s.pub;
     const uint8_t me = pub.current_player;
     Decision d = player_decision(me, Phase::STEAL);
-    const uint8_t seats = victims(pub, me);
+    const uint8_t seats = victims(board, pub, me);
     for (uint8_t q = 0; q < NUM_PLAYERS; ++q) {
         if (!(seats & (1 << q))) continue;
-        d.mask.player = static_cast<uint8_t>(d.mask.player | (1 << relative_from_seat(me, q)));
+        const uint8_t rel = relative_from_seat(me, q, board.rules.num_players);
+        d.mask.player = static_cast<uint8_t>(d.mask.player | (1 << rel));
     }
     if (d.mask.player != 0) set_type(d.mask, ActionType::STEAL);
     return finish(d);
 }
 
-void apply_steal(GameState& s, Action action, [[maybe_unused]] EventList& events) {
+void apply_steal(const Board& board, GameState& s, Action action,
+                 [[maybe_unused]] EventList& events) {
     PublicState& pub = s.pub;
-    pub.steal_victim = seat_from_relative(pub.current_player, action.arg);
+    pub.steal_victim = seat_after(board, pub.current_player, action.arg);
     pub.pending_chance = static_cast<uint8_t>(ChanceKind::STEAL);
 }
 

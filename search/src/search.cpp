@@ -67,12 +67,12 @@ bool same_mask(const ActionMask& a, const ActionMask& b) {
            a.player == b.player && a.resource == b.resource;
 }
 
-// 1 for the winner, 0 for everyone else; nobody wins a game ended by the turn cap. Only the
-// current player can win, on their own turn (rules: check_victory), so the winner is the
-// current player of a TERMINAL state that the cap did not end.
-Values terminal_values(const GameState& s) {
+// 1 for the winner, 0 for everyone else; nobody wins a game ended by the turn or action cap
+// (rules: winner).
+Values terminal_values(const Board& board, const GameState& s) {
     Values v{};
-    if (s.pub.turn < TURN_CAP) v[s.pub.current_player] = 1;
+    const uint8_t w = winner(board, s.pub);
+    if (w != NONE) v[w] = 1;
     return v;
 }
 
@@ -294,7 +294,7 @@ struct Search::Impl {
             }
             if (config.leaf == Leaf::NETWORK_ROLLOUT) observe(b, s.pub, events);
         }
-        return terminal_values(s);
+        return terminal_values(*board, s);
     }
 
     void simulate(int i) {
@@ -311,7 +311,7 @@ struct Search::Impl {
         for (;;) {
             const Decision d = next_decision(*board, s);
             if (d.kind == DecisionKind::TERMINAL) {
-                v = terminal_values(s);
+                v = terminal_values(*board, s);
                 break;
             }
             EventList events;

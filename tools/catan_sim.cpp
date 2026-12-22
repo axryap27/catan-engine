@@ -1,10 +1,11 @@
 // Plays one game with uniformly random legal moves and prints the event log.
-//   catan_sim [seed] [--quiet] [--board] [--ids] [--watch]
+//   catan_sim [seed] [--quiet] [--board] [--ids] [--watch] [--variant standard|dcog1v1]
 //     --quiet   print only the final summary line
 //     --board   after the game, print the final position (god view: every hand and dev card)
 //     --ids     label empty corners and edges with their vertex and edge ids in every board
 //               printed by --board and --watch
 //     --watch   print the position after every turn
+//     --variant the rules played (default standard)
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -30,7 +31,9 @@ void print(const Event& e) {
 }
 
 void usage() {
-    fprintf(stderr, "usage: catan_sim [seed] [--quiet] [--board] [--ids] [--watch]\n");
+    fprintf(stderr,
+            "usage: catan_sim [seed] [--quiet] [--board] [--ids] [--watch] "
+            "[--variant standard|dcog1v1]\n");
 }
 
 }  // namespace
@@ -39,8 +42,14 @@ int main(int argc, char** argv) {
     uint64_t seed = 1;
     bool quiet = false, show_board = false, watch = false;
     RenderOptions render;
+    Variant variant = Variant::STANDARD;
     for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--quiet") == 0) quiet = true;
+        if (strcmp(argv[i], "--variant") == 0 && i + 1 < argc) {
+            if (!parse_variant(argv[++i], variant)) {
+                usage();
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--quiet") == 0) quiet = true;
         else if (strcmp(argv[i], "--board") == 0) show_board = true;
         else if (strcmp(argv[i], "--watch") == 0) watch = true;
         else if (strcmp(argv[i], "--ids") == 0) render.vertex_ids = render.edge_ids = true;
@@ -50,7 +59,7 @@ int main(int argc, char** argv) {
         } else seed = strtoull(argv[i], nullptr, 10);
     }
 
-    const Board board = random_board(seed);
+    const Board board = random_board(seed, variant);
     GameState s = initial_state(board);
     uint64_t moves = 0;
 
@@ -73,7 +82,8 @@ int main(int argc, char** argv) {
 
     printf("seed %llu: %d turns, %d decisions, VP", static_cast<unsigned long long>(seed),
            s.pub.turn, s.pub.ply);
-    for (int p = 0; p < NUM_PLAYERS; ++p) printf(" P%d=%d", p, s.pub.public_vp[p]);
+    for (int p = 0; p < board.rules.num_players; ++p) printf(" P%d=%d", p, s.pub.public_vp[p]);
+    if (ended_by_cap(board, s.pub)) printf(" (capped)");
     printf("\n");
     if (show_board) printf("\n%s\n", render_state(board, s, NONE, render).c_str());
     return 0;

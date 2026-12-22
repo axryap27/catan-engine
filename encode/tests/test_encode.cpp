@@ -213,11 +213,12 @@ int token_index(int token) {
 int pips_of(int token) { return token == 0 ? 0 : 6 - abs(7 - token); }
 int bucket_of(int n) { return n <= 5 ? n : n <= 7 ? 6 : 7; }
 
-uint8_t rel(int seat, int observer) {
-    return static_cast<uint8_t>((seat - observer + NUM_PLAYERS) % NUM_PLAYERS);
+// Relative seats in a game of n players.
+uint8_t rel(int seat, int observer, int n = NUM_PLAYERS) {
+    return static_cast<uint8_t>((seat - observer + n) % n);
 }
-uint8_t seat_at(int observer, int k) {
-    return static_cast<uint8_t>((observer + k) % NUM_PLAYERS);
+uint8_t seat_at(int observer, int k, int n = NUM_PLAYERS) {
+    return static_cast<uint8_t>((observer + k) % n);
 }
 
 uint8_t road_owner(const PublicState& pub, int e) {
@@ -281,6 +282,7 @@ bool same_view(const PrivateView& a, const PrivateView& b) {
 Observation reference_obs(const Board& board, const PublicState& pub, const BeliefState& b,
                           const PrivateView& own, uint8_t o) {
     const Topology& topo = topology();
+    const int n = board.rules.num_players;
     Observation x{};
 
     for (int h = 0; h < NUM_HEXES; ++h) {
@@ -294,13 +296,13 @@ Observation reference_obs(const Board& board, const PublicState& pub, const Beli
         for (int i = 0; i < SIDES; ++i) {
             const uint8_t v = pub.vertex[topo.hex_vertices[h][i]];
             if (vertex_occupied(v)) {
-                t[TILE_CORNERS + 8 * i + 2 * rel(vertex_owner(v), o) + vertex_is_city(v)] = 1;
+                t[TILE_CORNERS + 8 * i + 2 * rel(vertex_owner(v), o, n) + vertex_is_city(v)] = 1;
             }
             const uint8_t owner = road_owner(pub, topo.hex_edges[h][i]);
-            if (owner != NONE) t[TILE_ROADS + 4 * i + rel(owner, o)] = 1;
+            if (owner != NONE) t[TILE_ROADS + 4 * i + rel(owner, o, n)] = 1;
         }
         for (int slot = 0; slot < NUM_PORTS; ++slot) {
-            const PortSlot& ps = topo.port_slots[slot];
+            const PortSlot& ps = board.ports[slot];
             if (ps.hex != h) continue;
             t[TILE_PORT_TYPE + static_cast<int>(board.port_type[slot])] = 1;
             for (int i = 0; i < SIDES; ++i) {
@@ -320,8 +322,8 @@ Observation reference_obs(const Board& board, const PublicState& pub, const Beli
     }
     me[SELF_TOTAL_VP] = static_cast<uint8_t>(pub.public_vp[o] + own.dev_held[VP]);
 
-    for (int k = 0; k < NUM_PLAYERS; ++k) {
-        const uint8_t t = seat_at(o, k);
+    for (int k = 0; k < n; ++k) {  // rows of empty seats stay zero
+        const uint8_t t = seat_at(o, k, n);
         uint8_t* p = x.data() + OBS_PLAYERS + k * PLAYER_FEATURES;
         for (int r = 0; r < NUM_RES; ++r) {
             p[PLAYER_HAND_MIN + r] = hand_min(b, o, t, r);
@@ -416,7 +418,15 @@ int env_count(const char* name, int fallback) {
 
 uint64_t games() { return static_cast<uint64_t>(env_count("CATAN_ENCODE_GAMES", 40)); }
 
-Board board_for(uint64_t seed) { return seed % 2 ? standard_board() : random_board(seed); }
+// Odd seeds play the beginner layout, even seeds a random board, under the given rules.
+Board board_for(uint64_t seed, Variant variant = Variant::STANDARD) {
+    return seed % 2 ? standard_board(variant) : random_board(seed, variant);
+}
+
+// The random-game suites run under every variant. Seeds of the dcog games start at 10001 (the
+// standard games keep their seeds).
+constexpr array<Variant, 2> VARIANTS = {Variant::STANDARD, Variant::DCOG_1V1};
+uint64_t seed_base(Variant v) { return v == Variant::STANDARD ? 0 : 10000; }
 
 // Plays the uniform random game play_random plays with this seed, keeping a BeliefState in
 // step, and calls at(state, belief, decision) before every decision and once at TERMINAL.
@@ -467,6 +477,7 @@ void check_structure(const Board& board, const GameState& s, const BeliefState& 
                      const Observation& x, Failure& f) {
     const PublicState& pub = s.pub;
     const Topology& topo = topology();
+    const int n = board.rules.num_players;
     // Every byte written: no pre-fill byte survives (GLOBAL_TURN alone can legitimately be
     // 0xAB = 171), and a buffer pre-filled differently encodes identically.
     bool filled = false;
@@ -493,14 +504,14 @@ void check_structure(const Board& board, const GameState& s, const BeliefState& 
             const uint8_t* c = t + TILE_CORNERS + 8 * i;
             const uint8_t v = pub.vertex[topo.hex_vertices[h][i]];
             if (vertex_occupied(v)) {
-                f.expect(hot(c, 8) == 2 * rel(vertex_owner(v), o) + vertex_is_city(v),
+                f.expect(hot(c, 8) == 2 * rel(vertex_owner(v), o, n) + vertex_is_city(v),
                          "occupied corner: not the one byte of its owner and kind");
             } else {
                 f.expect(nonzero(c, 8) == 0, "empty corner has a building byte");
             }
             const uint8_t* r = t + TILE_ROADS + 4 * i;
             const uint8_t owner = road_owner(pub, topo.hex_edges[h][i]);
-            f.expect(hot(r, 4) == (owner == NONE ? -1 : rel(owner, o)),
+            f.expect(hot(r, 4) == (owner == NONE ? -1 : rel(owner, o, n)),
                      "side bytes do not match the road on that edge");
         }
         const int type = hot(t + TILE_PORT_TYPE, NUM_PORT_TYPES);
@@ -546,9 +557,12 @@ void check_structure(const Board& board, const GameState& s, const BeliefState& 
     f.expect(me[SELF_TOTAL_VP] == pub.public_vp[o] + s.hid.dev_held[o][VP], "SELF_TOTAL_VP");
 
     int current = 0, longest = 0, largest = 0;
-    for (int k = 0; k < NUM_PLAYERS; ++k) {
+    for (int k = n; k < NUM_PLAYERS; ++k) {
+        f.expect(nonzero(row_of(x, k), PLAYER_FEATURES) == 0, "an empty seat's row is not zero");
+    }
+    for (int k = 0; k < n; ++k) {
         const uint8_t* p = row_of(x, k);
-        const uint8_t t = seat_at(o, k);
+        const uint8_t t = seat_at(o, k, n);
         int lo = 0, hi = 0;
         bool ordered = true, sound = true;
         for (int r = 0; r < NUM_RES; ++r) {
@@ -574,7 +588,7 @@ void check_structure(const Board& board, const GameState& s, const BeliefState& 
         longest += p[PLAYER_LONGEST_ROAD];
         largest += p[PLAYER_LARGEST_ARMY];
     }
-    f.expect(current == 1 && row_of(x, rel(pub.current_player, o))[PLAYER_IS_CURRENT] == 1,
+    f.expect(current == 1 && row_of(x, rel(pub.current_player, o, n))[PLAYER_IS_CURRENT] == 1,
              "IS_CURRENT is not set on exactly the current player's row");
     f.expect(longest == (pub.longest_road_holder != NONE), "LONGEST_ROAD rows");
     f.expect(largest == (pub.largest_army_holder != NONE), "LARGEST_ARMY rows");
@@ -591,7 +605,7 @@ void check_structure(const Board& board, const GameState& s, const BeliefState& 
     f.expect(g[GLOBAL_DISCARD_FLOOR] < NUM_RES, "DISCARD_FLOOR outside 0..4");
     // The header says 0..15, but PublicState::setup_step is 16 once setup is over and the
     // encoder copies it (as reference_obs does): 0..15 holds only during SETUP.
-    f.expect(g[GLOBAL_SETUP_STEP] < SETUP_STEPS + (pub.phase == Phase::SETUP ? 0 : 1),
+    f.expect(g[GLOBAL_SETUP_STEP] < setup_steps(n) + (pub.phase == Phase::SETUP ? 0 : 1),
              "SETUP_STEP out of range");
     f.expect(g[GLOBAL_TURN] == min<int>(pub.turn, 255), "TURN is not min(turn, 255)");
 }
@@ -697,20 +711,24 @@ void scramble_other_rows(BeliefState& b, uint8_t o, uint64_t key) {
     }
 }
 
-uint8_t turned(uint8_t seat, int k) {
-    return seat == NONE ? NONE : static_cast<uint8_t>((seat + k) % NUM_PLAYERS);
+uint8_t turned(uint8_t seat, int k, int n = NUM_PLAYERS) {
+    return seat == NONE ? NONE : static_cast<uint8_t>((seat + k) % n);
 }
 
 // Relabels every absolute seat p as p + k (mod 4): per-player arrays, building owners, hands
 // and dev cards, and every seat-valued field. Hexes, vertices, edges, resources and cards keep
 // their ids. setup_step stays: setup order is absolute (setup_player), so a rotated SETUP
 // state cannot arise in play and next_decision rejects it, but it is still a fine encoder input.
-GameState rotated(const GameState& s, int k) {
+GameState rotated(const GameState& s, int k, int n = NUM_PLAYERS) {
     GameState r = s;
     const PublicState& a = s.pub;
     PublicState& z = r.pub;
-    for (int p = 0; p < NUM_PLAYERS; ++p) {
-        const int q = (p + k) % NUM_PLAYERS;
+    z.balanced.rolled = 0;
+    for (int p = 0; p < n; ++p) {
+        const int q = (p + k) % n;
+        z.balanced.sevens[q] = a.balanced.sevens[p];
+        z.balanced.rolled = static_cast<uint8_t>(z.balanced.rolled |
+                                                 ((a.balanced.rolled >> p & 1) << q));
         z.roads[q] = a.roads[p];
         z.hand_size[q] = a.hand_size[p];
         z.dev_count[q] = a.dev_count[p];
@@ -725,22 +743,29 @@ GameState rotated(const GameState& s, int k) {
     for (int v = 0; v < NUM_VERTICES; ++v) {
         const uint8_t byte = a.vertex[v];
         if (!vertex_occupied(byte)) continue;
-        const uint8_t q = turned(vertex_owner(byte), k);
+        const uint8_t q = turned(vertex_owner(byte), k, n);
         z.vertex[v] = vertex_is_city(byte) ? make_city(q) : make_settlement(q);
     }
-    z.current_player = turned(a.current_player, k);
-    z.longest_road_holder = turned(a.longest_road_holder, k);
-    z.largest_army_holder = turned(a.largest_army_holder, k);
-    z.steal_victim = turned(a.steal_victim, k);
-    z.trade_target = turned(a.trade_target, k);
+    z.current_player = turned(a.current_player, k, n);
+    z.longest_road_holder = turned(a.longest_road_holder, k, n);
+    z.largest_army_holder = turned(a.largest_army_holder, k, n);
+    z.steal_victim = turned(a.steal_victim, k, n);
+    z.trade_target = turned(a.trade_target, k, n);
+    // The balanced dice block is all zero (streak_seat 0) when not in use: leave it so.
+    const bool balanced = a.balanced.left != decltype(a.balanced.left){};
+    if (balanced) z.balanced.streak_seat = turned(a.balanced.streak_seat, k, n);
     return r;
 }
 
-BeliefState rotated(const BeliefState& b, int k) {
+BeliefState rotated(const BeliefState& b, int k, int n = NUM_PLAYERS) {
+    // Seats at or above n (empty, but BeliefState still has their observer rows) stay put.
+    auto turn = [&](int seat) {
+        return seat < n ? turned(static_cast<uint8_t>(seat), k, n) : seat;
+    };
     BeliefState r = b;
     for (int o = 0; o < NUM_PLAYERS; ++o) {
-        for (int t = 0; t < NUM_PLAYERS; ++t) r.hand[turned(o, k)][turned(t, k)] = b.hand[o][t];
-        r.vp_at_turn_end[turned(o, k)] = b.vp_at_turn_end[o];
+        for (int t = 0; t < NUM_PLAYERS; ++t) r.hand[turn(o)][turn(t)] = b.hand[o][t];
+        r.vp_at_turn_end[turn(o)] = b.vp_at_turn_end[o];
     }
     return r;
 }
@@ -928,99 +953,110 @@ TEST_CASE("no hidden information reaches an observation", "[encode][leak]") {
     // For every observer at sampled points of random games: resampling the hidden state as
     // that observer (the header's invariant), overwriting everything it cannot see with junk,
     // and overwriting the other observers' belief rows must all leave the encoding unchanged.
-    Failure f;
-    long points = 0, resamples = 0, moved = 0;
-    for (uint64_t seed = 1; seed <= games() && f.ok(); ++seed) {
-        const Board board = board_for(seed);
-        play_tracked(board, seed, [&](const GameState& s, const BeliefState& b,
-                                      const Decision& d) {
-            if (!f.ok()) return;
-            // Points with publicly implied hand constraints (discards, exchanges, steals,
-            // purchases) are rarer and more delicate, so take them all.
-            const Phase ph = s.pub.phase;
-            const bool rare = ph == Phase::DISCARD || ph == Phase::EXCHANGE_RECV ||
-                              ph == Phase::STEAL || d.kind == DecisionKind::CHANCE ||
-                              s.pub.played_dev_this_turn || ph == Phase::TERMINAL;
-            if (!rare && random_below(seed, 910, s.pub.ply, 2) != 0) return;
-            ++points;
-            for (uint8_t o = 0; o < NUM_PLAYERS; ++o) {
-                f.at(seed, s.pub.ply, o);
-                const uint64_t key = seed << 32 | uint64_t{s.pub.ply} << 4 | o;
-                const Observation base = obs_of(board, s, b, o);
+    for (const Variant variant : VARIANTS) {
+        Failure f;
+        long points = 0, resamples = 0, moved = 0;
+        for (uint64_t seed = seed_base(variant) + 1; seed <= seed_base(variant) + games() && f.ok();
+             ++seed) {
+            const Board board = board_for(seed, variant);
+            const int n = board.rules.num_players;
+            play_tracked(board, seed, [&](const GameState& s, const BeliefState& b,
+                                          const Decision& d) {
+                if (!f.ok()) return;
+                // Points with publicly implied hand constraints (discards, exchanges, steals,
+                // purchases) are rarer and more delicate, so take them all.
+                const Phase ph = s.pub.phase;
+                const bool rare = ph == Phase::DISCARD || ph == Phase::EXCHANGE_RECV ||
+                                  ph == Phase::STEAL || d.kind == DecisionKind::CHANCE ||
+                                  s.pub.played_dev_this_turn || ph == Phase::TERMINAL;
+                if (!rare && random_below(seed, 910, s.pub.ply, 2) != 0) return;
+                ++points;
+                for (uint8_t o = 0; o < n; ++o) {
+                    f.at(seed, s.pub.ply, o);
+                    const uint64_t key = seed << 32 | uint64_t{s.pub.ply} << 4 | o;
+                    const Observation base = obs_of(board, s, b, o);
 
-                const PrivateView view = private_view(s, o);
-                f.expect(same_view(view, reference_view(s, o)),
-                         "private_view is not exactly the observer's own cards");
-                Observation pure;
-                pure.fill(FILL);
-                encode(board, s.pub, b, view, o, pure);
-                f.same(pure, base, "explicit and convenience overloads differ");
+                    const PrivateView view = private_view(s, o);
+                    f.expect(same_view(view, reference_view(s, o)),
+                             "private_view is not exactly the observer's own cards");
+                    Observation pure;
+                    pure.fill(FILL);
+                    encode(board, s.pub, b, view, o, pure);
+                    f.same(pure, base, "explicit and convenience overloads differ");
 
-                for (uint64_t k = 0; k < 3; ++k) {
-                    const GameState r = resample_hidden(board, s, b, o, key * 3 + k);
-                    ++resamples;
-                    moved += !same_bytes(r.hid, s.hid);
-                    f.same(obs_of(board, r, b, o), base, "a resampled state encodes differently");
+                    for (uint64_t k = 0; k < 3; ++k) {
+                        const GameState r = resample_hidden(board, s, b, o, key * 3 + k);
+                        ++resamples;
+                        moved += !same_bytes(r.hid, s.hid);
+                        f.same(obs_of(board, r, b, o), base,
+                               "a resampled state encodes differently");
+                    }
+
+                    GameState junk = s;
+                    scramble_hidden(junk, o, key);
+                    f.expect(same_view(private_view(junk, o), view),
+                             "private_view changed with hidden data of others");
+                    f.same(obs_of(board, junk, b, o), base,
+                           "others' hidden cards or the deck changed the observation");
+
+                    BeliefState other = b;
+                    scramble_other_rows(other, o, key);
+                    f.same(obs_of(board, s, other, o), base,
+                           "another observer's belief row changed the observation");
                 }
-
-                GameState junk = s;
-                scramble_hidden(junk, o, key);
-                f.expect(same_view(private_view(junk, o), view),
-                         "private_view changed with hidden data of others");
-                f.same(obs_of(board, junk, b, o), base,
-                       "others' hidden cards or the deck changed the observation");
-
-                BeliefState other = b;
-                scramble_other_rows(other, o, key);
-                f.same(obs_of(board, s, other, o), base,
-                       "another observer's belief row changed the observation");
-            }
-        });
+            });
+        }
+        INFO(variant_name(variant) << ": " << f.msg);
+        REQUIRE(f.ok());
+        INFO("points " << points << " resamples " << resamples << " moved " << moved);
+        REQUIRE(points >= static_cast<long>(games()) * 100);
+        // The resamples really did move hidden cards (less often with one opponent, whose hand the
+        // observer can often deduce).
+        REQUIRE(moved * (variant == Variant::STANDARD ? 2 : 4) > resamples);
     }
-    INFO(f.msg);
-    REQUIRE(f.ok());
-    INFO("points " << points << " resamples " << resamples << " moved " << moved);
-    REQUIRE(points >= static_cast<long>(games()) * 100);
-    REQUIRE(moved * 2 > resamples);  // the resamples really did move hidden cards
 }
 
 // ---- fuzzed structure and reference ---------------------------------------------------------
 
 TEST_CASE("every observation and mask of random games matches the contract",
           "[encode][fuzz]") {
-    Failure f;
-    long points = 0, saturated = 0;
-    array<long, NUM_PHASES> phases{};
-    for (uint64_t seed = 201; seed <= 200 + games() && f.ok(); ++seed) {
-        const Board board = board_for(seed);
-        play_tracked(board, seed, [&](const GameState& s, const BeliefState& b,
-                                      const Decision& d) {
-            if (!f.ok()) return;
-            ++points;
-            ++phases[static_cast<int>(s.pub.phase)];
-            saturated += s.pub.turn > 255;
-            f.at(seed, s.pub.ply);
-            check_mask(d, mask_of(d), f);
-            for (uint8_t o = 0; o < NUM_PLAYERS; ++o) {
-                f.at(seed, s.pub.ply, o);
-                const Observation x = obs_of(board, s, b, o);
-                check_structure(board, s, b, o, x, f);
-                f.same(x, reference_obs(board, s.pub, b, reference_view(s, o), o),
-                       "differs from the reference encoding");
-            }
-        });
-    }
-    INFO(f.msg);
-    REQUIRE(f.ok());
-    INFO("points " << points << " checks " << f.checks);
-    REQUIRE(points >= static_cast<long>(games()) * 200);
-    if (games() >= 20) {
-        // Enough games reach every phase and a turn count past the saturation point.
-        for (int p = 0; p < NUM_PHASES; ++p) {
-            INFO("phase " << p);
-            CHECK(phases[p] > 0);
+    for (const Variant variant : VARIANTS) {
+        Failure f;
+        long points = 0, saturated = 0;
+        array<long, NUM_PHASES> phases{};
+        const uint64_t first = seed_base(variant) + 201;
+        for (uint64_t seed = first; seed < first + games() && f.ok(); ++seed) {
+            const Board board = board_for(seed, variant);
+            const int n = board.rules.num_players;
+            play_tracked(board, seed, [&](const GameState& s, const BeliefState& b,
+                                          const Decision& d) {
+                if (!f.ok()) return;
+                ++points;
+                ++phases[static_cast<int>(s.pub.phase)];
+                saturated += s.pub.turn > 255;
+                f.at(seed, s.pub.ply);
+                check_mask(d, mask_of(d), f);
+                for (uint8_t o = 0; o < n; ++o) {
+                    f.at(seed, s.pub.ply, o);
+                    const Observation x = obs_of(board, s, b, o);
+                    check_structure(board, s, b, o, x, f);
+                    f.same(x, reference_obs(board, s.pub, b, reference_view(s, o), o),
+                           "differs from the reference encoding");
+                }
+            });
         }
-        CHECK(saturated > 0);
+        INFO(variant_name(variant) << ": " << f.msg);
+        REQUIRE(f.ok());
+        INFO("points " << points << " checks " << f.checks);
+        REQUIRE(points >= static_cast<long>(games()) * 200);
+        if (games() >= 20) {
+            // Enough games reach every phase and a turn count past the saturation point.
+            for (int p = 0; p < NUM_PHASES; ++p) {
+                INFO("phase " << p);
+                CHECK(phases[p] > 0);
+            }
+            CHECK(saturated > 0);
+        }
     }
 }
 
@@ -1035,51 +1071,56 @@ TEST_CASE("rotating every seat together with the observer changes nothing",
     // SETUP state has the wrong seat to move and next_decision rejects it. Observations are
     // compared in SETUP too: the encoder must take the mover from current_player, not from
     // the setup order.
-    Failure f;
-    long points = 0, masks = 0;
-    for (uint64_t seed = 401; seed <= 400 + games() && f.ok(); ++seed) {
-        const Board board = board_for(seed);
-        play_tracked(board, seed, [&](const GameState& s, const BeliefState& b,
-                                      const Decision& d) {
-            if (!f.ok()) return;
-            ++points;
-            const bool setup = s.pub.phase == Phase::SETUP;
-            array<Observation, NUM_PLAYERS> base;
-            for (uint8_t o = 0; o < NUM_PLAYERS; ++o) base[o] = obs_of(board, s, b, o);
-            const MaskBuffer base_mask = mask_of(d);
-            for (int k = 1; k < NUM_PLAYERS; ++k) {
-                f.at(seed, s.pub.ply);
-                const GameState rs = rotated(s, k);
-                const BeliefState rb = rotated(b, k);
-                // The helper itself: rotations compose to the identity and keep play legal.
-                f.expect(same_bytes(rotated(rs, NUM_PLAYERS - k), s) &&
-                             same_bytes(rotated(rb, NUM_PLAYERS - k), b),
-                         "rotation helper is not invertible");
-                if (!setup) {
-                    f.expect(invariant_violation(board, rs) == nullptr,
-                             "rotated state breaks an invariant");
-                    f.expect(belief_violation(rb, rs) == nullptr, "rotated belief is unsound");
+    for (const Variant variant : VARIANTS) {
+        Failure f;
+        long points = 0, masks = 0;
+        const uint64_t first = seed_base(variant) + 401;
+        for (uint64_t seed = first; seed < first + games() && f.ok(); ++seed) {
+            const Board board = board_for(seed, variant);
+            const int n = board.rules.num_players;
+            play_tracked(board, seed, [&](const GameState& s, const BeliefState& b,
+                                          const Decision& d) {
+                if (!f.ok()) return;
+                ++points;
+                const bool setup = s.pub.phase == Phase::SETUP;
+                array<Observation, NUM_PLAYERS> base;
+                for (uint8_t o = 0; o < n; ++o) base[o] = obs_of(board, s, b, o);
+                const MaskBuffer base_mask = mask_of(d);
+                for (int k = 1; k < n; ++k) {
+                    f.at(seed, s.pub.ply);
+                    const GameState rs = rotated(s, k, n);
+                    const BeliefState rb = rotated(b, k, n);
+                    // The helper itself: rotations compose to the identity and keep play legal.
+                    f.expect(same_bytes(rotated(rs, n - k, n), s) &&
+                                 same_bytes(rotated(rb, n - k, n), b),
+                             "rotation helper is not invertible");
+                    if (!setup) {
+                        const char* why = invariant_violation(board, rs);
+                        f.expect(why == nullptr, why ? why : "");
+                        f.expect(belief_violation(board, rb, rs) == nullptr,
+                                 "rotated belief is unsound");
+                    }
+                    for (uint8_t o = 0; o < n; ++o) {
+                        f.at(seed, s.pub.ply, o);
+                        f.same(obs_of(board, rs, rb, seat_at(o, k, n)), base[o],
+                               "rotating seats and observer changed the observation");
+                    }
+                    if (setup) continue;
+                    const Decision rd = next_decision(board, rs);
+                    ++masks;
+                    f.expect(rd.kind == d.kind && rd.phase == d.phase &&
+                                 rd.player == turned(d.player, k, n),
+                             "the rotated state's decider is not the decider + k");
+                    f.expect(mask_of(rd) == base_mask, "rotation changed the mask");
                 }
-                for (uint8_t o = 0; o < NUM_PLAYERS; ++o) {
-                    f.at(seed, s.pub.ply, o);
-                    f.same(obs_of(board, rs, rb, seat_at(o, k)), base[o],
-                           "rotating seats and observer changed the observation");
-                }
-                if (setup) continue;
-                const Decision rd = next_decision(board, rs);
-                ++masks;
-                f.expect(rd.kind == d.kind && rd.phase == d.phase &&
-                             rd.player == turned(d.player, k),
-                         "the rotated state's decider is not the decider + k");
-                f.expect(mask_of(rd) == base_mask, "rotation changed the mask");
-            }
-        });
+            });
+        }
+        INFO(variant_name(variant) << ": " << f.msg);
+        REQUIRE(f.ok());
+        INFO("points " << points << " masks " << masks);
+        REQUIRE(points >= static_cast<long>(games()) * 300);
+        REQUIRE(masks > points / 2);
     }
-    INFO(f.msg);
-    REQUIRE(f.ok());
-    INFO("points " << points << " masks " << masks);
-    REQUIRE(points >= static_cast<long>(games()) * 300);
-    REQUIRE(masks > points);
 }
 
 // ---- tiles ----------------------------------------------------------------------------------
@@ -1744,5 +1785,204 @@ TEST_CASE("mask: bits beyond a head's size are ignored", "[encode][mask]") {
     for (int i = 0; i < MASK_SIZE; ++i) {
         INFO("byte " << i);
         CHECK(out[i] == 1);
+    }
+}
+
+// ---- rules block ----------------------------------------------------------------------------
+
+namespace {
+
+RulesObservation rules_of_state(const Board& board, const PublicState& pub, uint8_t o) {
+    RulesObservation x;
+    x.fill(FILL);
+    encode_rules(board, pub, o, x);
+    return x;
+}
+
+uint8_t q255(uint32_t w, uint32_t total) {
+    return static_cast<uint8_t>((uint64_t{w} * 255 + total / 2) / total);
+}
+
+}  // namespace
+
+TEST_CASE("rules block: the standard game", "[encode][rules]") {
+    const Board& board = std_board();
+    GameState s = random_setup(board, 5);
+    set_main(s, 2);
+    s.pub.phase = Phase::ROLL;
+    s.pub.dice = 0;
+    const RulesObservation x = rules_of_state(board, s.pub, 1);
+    CHECK(x[RULES_NUM_PLAYERS] == 4);
+    CHECK(x[RULES_VP_TO_WIN] == 10);
+    CHECK(x[RULES_DISCARD_THRESHOLD] == 7);
+    CHECK(x[RULES_FRIENDLY_ROBBER_VP] == 0);
+    CHECK(x[RULES_BALANCED_DICE] == 0);
+    CHECK(x[RULES_NO_TRADE_BACK] == 0);
+    CHECK(x[RULES_ACTIONS_LEFT] == 0);
+    for (int i = RULES_PROTECTED; i < RULES_NEXT_ROLLER; ++i) CHECK(x[i] == 0);
+    CHECK(x[RULES_NEXT_ROLLER] == 1);  // seat 2 rolls, one after observer 1
+    for (int i = 0; i < NUM_SUMS; ++i) {
+        CHECK(x[RULES_NEXT_ROLL + i] == q255(DICE_TOTAL_COUNTS[i], 36));
+    }
+    for (int i = RULES_NEXT_ROLL + NUM_SUMS; i < RULES_FEATURES; ++i) CHECK(x[i] == 0);
+    // After the roll the next roller is the next seat; same odds.
+    s.pub.phase = Phase::MAIN;
+    s.pub.dice = 8;
+    CHECK(rules_of_state(board, s.pub, 1)[RULES_NEXT_ROLLER] == 2);
+    // No odds in SETUP or TERMINAL.
+    const GameState fresh = initial_state(board);
+    const RulesObservation y = rules_of_state(board, fresh.pub, 0);
+    for (int i = 0; i < NUM_SUMS; ++i) CHECK(y[RULES_NEXT_ROLL + i] == 0);
+}
+
+TEST_CASE("rules block: the dcog 1v1 game", "[encode][rules]") {
+    const Board board = standard_board(Variant::DCOG_1V1);
+    GameState s = random_setup(board, 5);
+    clear_board(s);
+    clear_hands(s);
+    set_main(s, 1);
+    place_settlement(s, 0, topology().hex_vertices[0][0]);
+    place_settlement(s, 0, topology().hex_vertices[2][0]);
+    place_settlement(s, 0, topology().hex_vertices[16][3]);  // seat 0: 3 VP, not protected
+    place_settlement(s, 1, topology().hex_vertices[18][3]);  // seat 1: 1 VP, protected
+    s.pub.traded_for = 0b10100;
+    s.pub.actions = 1000;
+    BalancedDice& bd = s.pub.balanced;
+    bd.left = {1, 2, 3, 4, 5, 4, 5, 4, 3, 2, 1};
+    bd.recent = {5, 5, 3, 0, 0};
+    bd.n_recent = 3;
+    bd.sevens = {2, 0, 0, 0};
+    bd.streak_seat = 0;
+    bd.streak = 2;
+    bd.rolled = 0b11;
+    s.pub.phase = Phase::ROLL;
+    s.pub.dice = 0;
+    REQUIRE(invariant_violation(board, s) == nullptr);
+
+    for (uint8_t o = 0; o < 2; ++o) {
+        INFO("observer " << int(o));
+        const RulesObservation x = rules_of_state(board, s.pub, o);
+        CHECK(x[RULES_NUM_PLAYERS] == 2);
+        CHECK(x[RULES_VP_TO_WIN] == 15);
+        CHECK(x[RULES_DISCARD_THRESHOLD] == 9);
+        CHECK(x[RULES_FRIENDLY_ROBBER_VP] == 3);
+        CHECK(x[RULES_BALANCED_DICE] == 1);
+        CHECK(x[RULES_NO_TRADE_BACK] == 1);
+        // Relative seats: 0 is the observer.
+        CHECK(x[RULES_PROTECTED + rel(1, o, 2)] == 1);
+        CHECK(x[RULES_PROTECTED + rel(0, o, 2)] == 0);
+        CHECK(x[RULES_PROTECTED + 2] == 0);
+        CHECK(x[RULES_PROTECTED + 3] == 0);
+        for (int r = 0; r < NUM_RES; ++r) CHECK(x[RULES_TRADED_FOR + r] == ((0b10100 >> r) & 1));
+        CHECK(x[RULES_ACTIONS_LEFT] == 2000 / 16);
+        for (int i = 0; i < NUM_SUMS; ++i) CHECK(x[RULES_DICE_LEFT + i] == bd.left[i]);
+        CHECK(x[RULES_DICE_CARDS] == 34);
+        CHECK(x[RULES_DICE_RECENT + 5] == 2);
+        CHECK(x[RULES_DICE_RECENT + 3] == 1);
+        CHECK(x[RULES_DICE_RECENT + 0] == 0);
+        CHECK(hot(x.data() + RULES_DICE_STREAK_SEAT, 4) == rel(0, o, 2));
+        CHECK(x[RULES_DICE_STREAK] == 2);
+        CHECK(x[RULES_DICE_SEVENS + rel(0, o, 2)] == 2);
+        CHECK(x[RULES_DICE_SEVENS + rel(1, o, 2)] == 0);
+        CHECK(x[RULES_DICE_ROLLED + 0] == 1);
+        CHECK(x[RULES_DICE_ROLLED + 1] == 1);
+        CHECK(x[RULES_DICE_ROLLED + 2] == 0);
+        CHECK(x[RULES_NEXT_ROLLER] == rel(1, o, 2));
+        const ChanceDist dist = dice_distribution(board, s.pub, 1);
+        int sum = 0;
+        for (int i = 0; i < NUM_SUMS; ++i) {
+            CHECK(x[RULES_NEXT_ROLL + i] == q255(dist.weight[i], dist.total));
+            sum += x[RULES_NEXT_ROLL + i];
+        }
+        CHECK(abs(sum - 255) <= 6);
+    }
+}
+
+TEST_CASE("rules block: random games", "[encode][rules]") {
+    // Every byte written; the odds are those of the next DICE chance; rotating the seats with
+    // the observer changes nothing; empty seats stay zero.
+    Failure f;
+    long dice = 0;
+    for (const Variant variant : VARIANTS) {
+        for (uint64_t seed = seed_base(variant) + 601;
+             seed <= seed_base(variant) + 600 + games() / 2 && f.ok(); ++seed) {
+            const Board board = board_for(seed, variant);
+            const int n = board.rules.num_players;
+            play_tracked(board, seed, [&](const GameState& s, const BeliefState&,
+                                          const Decision& d) {
+                if (!f.ok()) return;
+                f.at(seed, s.pub.ply);
+                for (uint8_t o = 0; o < n; ++o) {
+                    const RulesObservation x = rules_of_state(board, s.pub, o);
+                    RulesObservation y;
+                    y.fill(static_cast<uint8_t>(~FILL));
+                    encode_rules(board, s.pub, o, y);
+                    f.expect(x == y, "rules block depends on the buffer's previous contents");
+                    for (int k = n; k < NUM_PLAYERS; ++k) {
+                        f.expect(x[RULES_PROTECTED + k] == 0 && x[RULES_DICE_SEVENS + k] == 0 &&
+                                     x[RULES_DICE_ROLLED + k] == 0 &&
+                                     x[RULES_DICE_STREAK_SEAT + k] == 0,
+                                 "an empty seat has rules-block entries");
+                    }
+                    for (int k = 1; k < n; ++k) {
+                        const GameState r = rotated(s, k, n);
+                        f.expect(rules_of_state(board, r.pub, seat_at(o, k, n)) == x,
+                                 "rotating seats and observer changed the rules block");
+                    }
+                    if (d.kind == DecisionKind::CHANCE && d.chance.kind == ChanceKind::DICE) {
+                        ++dice;
+                        f.expect(x[RULES_NEXT_ROLLER] == rel(s.pub.current_player, o, n),
+                                 "the next roller is not the current player before the roll");
+                        for (int i = 0; i < NUM_SUMS; ++i) {
+                            f.expect(x[RULES_NEXT_ROLL + i] ==
+                                         q255(d.chance.weight[i], d.chance.total),
+                                     "the next-roll odds are not the pending roll's");
+                        }
+                    }
+                }
+            });
+        }
+    }
+    INFO(f.msg);
+    REQUIRE(f.ok());
+    CHECK(dice > 1000);
+}
+
+namespace {
+
+// dcog 1v1 games: every mask, and both observers' observation and rules block, at every decision.
+constexpr array<EncodeGolden, 2> DCOG_ENCODE_GOLDENS = {{
+    {1, false, 0x2df104081a1e9aa4ull, 2068},
+    {7, true, 0x20482142863fa814ull, 1178},
+}};
+
+}  // namespace
+
+TEST_CASE("golden: dcog1v1 observation, rules and mask streams are pinned", "[encode][golden]") {
+    const bool print = getenv("CATAN_ENCODE_GOLDEN_PRINT") != nullptr;
+    for (const EncodeGolden& g : DCOG_ENCODE_GOLDENS) {
+        const Board board = g.standard ? standard_board(Variant::DCOG_1V1)
+                                       : random_board(g.seed, Variant::DCOG_1V1);
+        uint64_t h = 0xCBF29CE484222325ull;
+        uint16_t ply = 0;
+        play_tracked(board, g.seed, [&](const GameState& s, const BeliefState& b,
+                                        const Decision& d) {
+            ply = s.pub.ply;
+            const MaskBuffer m = mask_of(d);
+            h = fnv(h, m.data(), m.size());
+            for (uint8_t o = 0; o < 2; ++o) {
+                const Observation x = obs_of(board, s, b, o);
+                h = fnv(h, x.data(), x.size());
+                const RulesObservation r = rules_of_state(board, s.pub, o);
+                h = fnv(h, r.data(), r.size());
+            }
+        });
+        if (print) {
+            printf("    {%llu, %s, 0x%016llxull, %u},\n", static_cast<unsigned long long>(g.seed),
+                   g.standard ? "true" : "false", static_cast<unsigned long long>(h), ply);
+        }
+        INFO("dcog1v1 seed " << g.seed << (g.standard ? " standard" : " random"));
+        CHECK(ply == g.ply);
+        CHECK(h == g.hash);
     }
 }

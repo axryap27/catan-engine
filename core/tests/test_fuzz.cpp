@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <string>
@@ -33,7 +34,11 @@ int fuzz_games() {
 }
 
 // Odd seeds play the beginner layout, even seeds a random one.
-Board board_for(uint64_t seed) { return seed % 2 ? standard_board() : random_board(seed); }
+Board board_for(uint64_t seed, Variant variant = Variant::STANDARD) {
+    return seed % 2 ? standard_board(variant) : random_board(seed, variant);
+}
+
+constexpr Variant VARIANTS[] = {Variant::STANDARD, Variant::DCOG_1V1};
 
 // Remembers the first failed check of a game; later ones are noise.
 struct Failure {
@@ -79,7 +84,7 @@ void check_player_decision(const Board& board, const GameState& before, const De
     if (d.phase != before.pub.phase) f.fail(ply, "decision phase differs from state phase");
     // The decider: whoever still owes a discard, else the current player.
     if (d.phase == Phase::DISCARD) {
-        if (d.player >= NUM_PLAYERS || before.pub.pending_discard[d.player] == 0)
+        if (d.player >= board.rules.num_players || before.pub.pending_discard[d.player] == 0)
             f.fail(ply, "discard decider owes nothing");
     } else if (d.player != before.pub.current_player) {
         f.fail(ply, "decider is not the current player");
@@ -113,12 +118,35 @@ void check_player_decision(const Board& board, const GameState& before, const De
     }
 }
 
-void check_chance_decision(const Decision& d, Failure& f, uint16_t ply) {
-    int sum = 0;
+void check_chance_decision(const Board& board, const GameState& before, const Decision& d,
+                           Failure& f) {
+    const uint16_t ply = before.pub.ply;
+    uint64_t sum = 0;
     for (int i = 0; i < d.chance.n_outcomes; ++i) sum += d.chance.weight[i];
     if (sum != d.chance.total) f.fail(ply, "chance weights do not sum to total");
     if (d.chance.total == 0) f.fail(ply, "chance total is zero");
-    if (d.chance.kind == ChanceKind::DICE && d.chance.total != 36) f.fail(ply, "dice total != 36");
+    if (d.chance.kind != ChanceKind::DICE) return;
+    if (!board.rules.balanced_dice) {
+        if (d.chance.total != 36) f.fail(ply, "dice total != 36");
+        return;
+    }
+    // Balanced dice: the exact integer weights against the floating-point statement.
+    const auto want = reference_balanced_dice(before.pub.balanced, before.pub.current_player);
+    for (int i = 0; i < 11; ++i) {
+        const double got = static_cast<double>(d.chance.weight[i]) / d.chance.total;
+        if (fabs(got - want[i]) > 1e-12 || (d.chance.weight[i] == 0) != (want[i] < 1e-15)) {
+            f.fail(ply, "balanced dice weight of " + to_string(i + 2) + " is " + to_string(got) +
+                            ", reference " + to_string(want[i]));
+        }
+    }
+}
+
+// The dcog engine counts one action per decision, except that our continuations (the bank
+// trade's receive pick, Year of Plenty and Monopoly picks, the steal) finish the action the
+// previous decision began.
+bool dcog_counts(Phase phase) {
+    return phase != Phase::EXCHANGE_RECV && phase != Phase::YOP_PICK &&
+           phase != Phase::MONOPOLY_PICK && phase != Phase::STEAL;
 }
 
 void check_transition(const Board& board, const GameState& before, const Decision& d,
@@ -129,12 +157,18 @@ void check_transition(const Board& board, const GameState& before, const Decisio
     if (after.pub.ply != before.pub.ply + 1) f.fail(ply, "ply did not advance by one");
 
     if (d.kind == DecisionKind::CHANCE) {
-        check_chance_decision(d, f, ply);
+        check_chance_decision(board, before, d, f);
         const uint8_t o = sample_chance(d.chance, before, seed);
         if (o >= d.chance.n_outcomes || d.chance.weight[o] == 0)
             f.fail(ply, "sampled a zero-weight outcome");
     } else {
         check_player_decision(board, before, d, f);
+    }
+
+    // The action count moves as the dcog engine's would; chance never counts.
+    if (board.rules.action_cap != 0) {
+        const int counted = d.kind == DecisionKind::PLAYER && dcog_counts(before.pub.phase);
+        if (after.pub.actions != before.pub.actions + counted) f.fail(ply, "action count");
     }
 
     // Hands and dev counts change exactly as the events say.
@@ -165,8 +199,8 @@ void check_transition(const Board& board, const GameState& before, const Decisio
 
 // Plays one full game checking every step; returns the failure ("" if none). Fills the final
 // hash and ply for the determinism check.
-string fuzz_game(uint64_t seed, uint64_t& hash, uint16_t& ply_out) {
-    const Board board = board_for(seed);
+string fuzz_game(uint64_t seed, Variant variant, uint64_t& hash, uint16_t& ply_out) {
+    const Board board = board_for(seed, variant);
     GameState s = initial_state(board);
     Failure f;
     if (const char* v = invariant_violation(board, s)) f.fail(0, string("initial: ") + v);
@@ -195,13 +229,17 @@ string fuzz_game(uint64_t seed, uint64_t& hash, uint16_t& ply_out) {
         }
     }
     if (!over_in_last || game_overs != 1) f.fail(ply, "GAME_OVER not exactly once, in last step");
+    if (winner != ::catan::winner(board, s.pub)) f.fail(ply, "winner() differs from GAME_OVER");
     if (winner != NONE) {
         const int vp =
             s.pub.public_vp[winner] + s.hid.dev_held[winner][idx(DevCard::VICTORY_POINT)];
-        if (vp < VICTORY_POINTS_TO_WIN) f.fail(ply, "winner has fewer than 10 VP");
+        if (vp < board.rules.vp_to_win) f.fail(ply, "winner has fewer than vp_to_win VP");
         if (winner != s.pub.current_player) f.fail(ply, "winner is not the current player");
-    } else if (s.pub.turn < TURN_CAP) {
-        f.fail(ply, "no winner before the turn cap");
+        if (ended_by_cap(board, s.pub)) f.fail(ply, "a won game is marked capped");
+    } else if (!ended_by_cap(board, s.pub)) {
+        f.fail(ply, "no winner before a cap");
+    } else if (board.rules.action_cap != 0 && s.pub.actions != board.rules.action_cap) {
+        f.fail(ply, "the action cap ended the game early");
     }
     hash = state_hash(s);
     ply_out = s.pub.ply;
@@ -212,53 +250,60 @@ string fuzz_game(uint64_t seed, uint64_t& hash, uint16_t& ply_out) {
 
 TEST_CASE("fuzz: random games satisfy every per-step check", "[fuzz]") {
     const int games = fuzz_games();
-    for (int i = 1; i <= games; ++i) {
-        const uint64_t seed = static_cast<uint64_t>(i);
-        uint64_t hash = 0;
-        uint16_t ply = 0;
-        const string msg = fuzz_game(seed, hash, ply);
-        if (!msg.empty()) FAIL("seed " << seed << " (" << (seed % 2 ? "standard" : "random")
-                                       << " board), " << msg);
+    for (const Variant variant : VARIANTS) {
+        for (int i = 1; i <= games; ++i) {
+            const uint64_t seed = static_cast<uint64_t>(i);
+            uint64_t hash = 0;
+            uint16_t ply = 0;
+            const string msg = fuzz_game(seed, variant, hash, ply);
+            if (!msg.empty())
+                FAIL(variant_name(variant) << " seed " << seed << " ("
+                                           << (seed % 2 ? "standard" : "random") << " board), "
+                                           << msg);
 
-        // Replaying the same seed reproduces the game exactly.
-        const Board board = board_for(seed);
-        GameState again = initial_state(board);
-        play_random(board, again, seed);
-        if (state_hash(again) != hash || again.pub.ply != ply)
-            FAIL("seed " << seed << ": replay diverged");
+            // Replaying the same seed reproduces the game exactly.
+            const Board board = board_for(seed, variant);
+            GameState again = initial_state(board);
+            play_random(board, again, seed);
+            if (state_hash(again) != hash || again.pub.ply != ply)
+                FAIL(variant_name(variant) << " seed " << seed << ": replay diverged");
+        }
     }
 }
 
 TEST_CASE("fuzz: games reach every phase and every action type", "[fuzz]") {
-    array<bool, 11> phase_seen{};
-    array<bool, NUM_ACTION_TYPES> type_seen{};
-    array<bool, 4> chance_seen{};
-    const int games = 100;
-    for (int i = 1; i <= games; ++i) {
-        const uint64_t seed = static_cast<uint64_t>(i);
-        const Board board = board_for(seed);
-        GameState s = initial_state(board);
-        play_random(board, s, seed, 1 << 30,
-                    [&](const GameState& before, const Decision& d, const GameState&,
-                        const EventList&) {
-                        phase_seen[static_cast<int>(before.pub.phase)] = true;
-                        if (d.kind == DecisionKind::CHANCE)
-                            chance_seen[static_cast<int>(d.chance.kind)] = true;
-                        else
-                            for (int t = 0; t < NUM_ACTION_TYPES; ++t)
-                                if (type_legal(d.mask, static_cast<ActionType>(t)))
-                                    type_seen[t] = true;
-                    });
-        phase_seen[static_cast<int>(s.pub.phase)] = true;
+    for (const Variant variant : VARIANTS) {
+        INFO(variant_name(variant));
+        array<bool, 11> phase_seen{};
+        array<bool, NUM_ACTION_TYPES> type_seen{};
+        array<bool, 4> chance_seen{};
+        const int games = 100;
+        for (int i = 1; i <= games; ++i) {
+            const uint64_t seed = static_cast<uint64_t>(i);
+            const Board board = board_for(seed, variant);
+            GameState s = initial_state(board);
+            play_random(board, s, seed, 1 << 30,
+                        [&](const GameState& before, const Decision& d, const GameState&,
+                            const EventList&) {
+                            phase_seen[static_cast<int>(before.pub.phase)] = true;
+                            if (d.kind == DecisionKind::CHANCE)
+                                chance_seen[static_cast<int>(d.chance.kind)] = true;
+                            else
+                                for (int t = 0; t < NUM_ACTION_TYPES; ++t)
+                                    if (type_legal(d.mask, static_cast<ActionType>(t)))
+                                        type_seen[t] = true;
+                        });
+            phase_seen[static_cast<int>(s.pub.phase)] = true;
+        }
+        for (int p = 0; p < 11; ++p) CHECK(phase_seen[p]);
+        // PROPOSE_TRADE and RESPOND_TRADE are declared but always masked.
+        for (int t = 0; t < NUM_ACTION_TYPES; ++t) {
+            const bool trade =
+                t == idx(ActionType::PROPOSE_TRADE) || t == idx(ActionType::RESPOND_TRADE);
+            CHECK(type_seen[t] == !trade);
+        }
+        CHECK(chance_seen[static_cast<int>(ChanceKind::DICE)]);
+        CHECK(chance_seen[static_cast<int>(ChanceKind::DEV_DRAW)]);
+        CHECK(chance_seen[static_cast<int>(ChanceKind::STEAL)]);
     }
-    for (int p = 0; p < 11; ++p) CHECK(phase_seen[p]);
-    // PROPOSE_TRADE and RESPOND_TRADE are declared but always masked.
-    for (int t = 0; t < NUM_ACTION_TYPES; ++t) {
-        const bool trade =
-            t == idx(ActionType::PROPOSE_TRADE) || t == idx(ActionType::RESPOND_TRADE);
-        CHECK(type_seen[t] == !trade);
-    }
-    CHECK(chance_seen[static_cast<int>(ChanceKind::DICE)]);
-    CHECK(chance_seen[static_cast<int>(ChanceKind::DEV_DRAW)]);
-    CHECK(chance_seen[static_cast<int>(ChanceKind::STEAL)]);
 }

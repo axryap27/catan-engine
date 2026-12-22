@@ -4,6 +4,7 @@
 #include <bit>
 
 #include "catan/check.h"
+#include "catan/rules.h"
 #include "catan/topology.h"
 
 using namespace std;
@@ -11,17 +12,33 @@ using namespace std;
 namespace catan {
 namespace {
 
-static_assert(NUM_PLAYERS == 4, "relative seats use a mask instead of a modulo");
 static_assert(sizeof(Phase) == 1 && static_cast<int>(Phase::TERMINAL) == 10,
               "GLOBAL_PHASE holds one flag per Phase");
 
 constexpr int VP_CARD = idx(DevCard::VICTORY_POINT);
 constexpr int NUM_TOKENS = static_cast<int>(TOKEN_VALUES.size());
 
-// Seat of absolute seat `seat` as the observer sees it: 0 is the observer, k is k places
-// clockwise after it. (Not action.h's relative_from_seat, which skips the decider.)
-constexpr uint8_t rel_seat(uint8_t seat, uint8_t observer) {
-    return static_cast<uint8_t>((seat + NUM_PLAYERS - observer) & (NUM_PLAYERS - 1));
+// Seats as the observer sees them, for a game of n players: rel[seat] is 0 for the observer and
+// k for the seat k places clockwise after it; abs[k] is the seat at relative k (k < n). Seats
+// at or above n are empty and never looked up. (Not action.h's relative_from_seat, which skips
+// the decider.) A table, so the hot loops need no division.
+struct Seats {
+    int n;
+    array<uint8_t, NUM_PLAYERS> rel;
+    array<uint8_t, NUM_PLAYERS> abs;
+};
+
+Seats seats_of(const Board& board, uint8_t observer) {
+    Seats s;
+    s.n = board.rules.num_players;
+    s.rel.fill(NONE);
+    s.abs.fill(NONE);
+    for (int k = 0; k < s.n; ++k) {
+        const auto seat = static_cast<uint8_t>((observer + k) % s.n);
+        s.abs[k] = seat;
+        s.rel[seat] = static_cast<uint8_t>(k);
+    }
+    return s;
 }
 
 // Position of a dice token in TOKEN_VALUES: 2..6 -> 0..4, 8..12 -> 5..9.
@@ -60,11 +77,11 @@ constexpr Word low_bits(Word bits, int n) {
 // Relative owner of every road, NONE where an edge is empty.
 using EdgeOwners = array<uint8_t, NUM_EDGES>;
 
-EdgeOwners road_owners(const PublicState& pub, uint8_t observer) {
+EdgeOwners road_owners(const PublicState& pub, const Seats& seats) {
     EdgeOwners owner;
     owner.fill(NONE);
-    for (int p = 0; p < NUM_PLAYERS; ++p) {
-        const uint8_t rel = rel_seat(static_cast<uint8_t>(p), observer);
+    for (int p = 0; p < seats.n; ++p) {
+        const uint8_t rel = seats.rel[p];
         for (int w = 0; w < 2; ++w) {
             uint64_t bits = pub.roads[p][w];
             while (bits != 0) {
@@ -76,9 +93,9 @@ EdgeOwners road_owners(const PublicState& pub, uint8_t observer) {
     return owner;
 }
 
-void encode_tiles(const Board& board, const PublicState& pub, uint8_t observer, uint8_t* out) {
+void encode_tiles(const Board& board, const PublicState& pub, const Seats& seats, uint8_t* out) {
     const Topology& topo = topology();
-    const EdgeOwners road = road_owners(pub, observer);
+    const EdgeOwners road = road_owners(pub, seats);
 
     for (int h = 0; h < NUM_HEXES; ++h) {
         uint8_t* t = out + h * TILE_FEATURES;
@@ -93,7 +110,7 @@ void encode_tiles(const Board& board, const PublicState& pub, uint8_t observer, 
         for (int i = 0; i < 6; ++i) {
             const uint8_t vertex = pub.vertex[topo.hex_vertices[h][i]];
             if (vertex_occupied(vertex)) {
-                const int rel = rel_seat(vertex_owner(vertex), observer);
+                const int rel = seats.rel[vertex_owner(vertex)];
                 t[TILE_CORNERS + 8 * i + 2 * rel + (vertex_is_city(vertex) ? 1 : 0)] = 1;
             }
             const uint8_t owner = road[topo.hex_edges[h][i]];
@@ -101,9 +118,9 @@ void encode_tiles(const Board& board, const PublicState& pub, uint8_t observer, 
         }
     }
 
-    // A harbor sits on one coastal edge of one land hex.
+    // A harbor sits on one coastal edge of one land hex (wherever the board's frame puts it).
     for (int s = 0; s < NUM_PORTS; ++s) {
-        const PortSlot& slot = topo.port_slots[s];
+        const PortSlot& slot = board.ports[s];
         uint8_t* t = out + slot.hex * TILE_FEATURES;
         CATAN_CHECK(all_of(t + TILE_PORT_TYPE, t + TILE_FEATURES,
                            [](uint8_t b) { return b == 0; }));  // at most one harbor per tile
@@ -129,11 +146,12 @@ void encode_self(const PublicState& pub, const PrivateView& own, uint8_t observe
 }
 
 void encode_players(const Board& board, const PublicState& pub, const BeliefState& belief,
-                    const PrivateView& own, uint8_t observer, uint8_t* out) {
+                    const PrivateView& own, uint8_t observer, const Seats& seats, uint8_t* out) {
     const Topology& topo = topology();
 
-    for (int k = 0; k < NUM_PLAYERS; ++k) {
-        const uint8_t p = static_cast<uint8_t>((observer + k) & (NUM_PLAYERS - 1));
+    // Rows at or above the player count stay zero.
+    for (int k = 0; k < seats.n; ++k) {
+        const uint8_t p = seats.abs[k];
         uint8_t* row = out + k * PLAYER_FEATURES;
         for (int r = 0; r < NUM_RES; ++r) {
             if (k == 0) {  // the observer's own hand is exact whatever the belief says
@@ -162,7 +180,7 @@ void encode_players(const Board& board, const PublicState& pub, const BeliefStat
     for (int v = 0; v < NUM_VERTICES; ++v) {
         const uint8_t vertex = pub.vertex[v];
         if (!vertex_occupied(vertex)) continue;
-        uint8_t* row = out + rel_seat(vertex_owner(vertex), observer) * PLAYER_FEATURES;
+        uint8_t* row = out + seats.rel[vertex_owner(vertex)] * PLAYER_FEATURES;
 
         const uint8_t port = board.vertex_port[v];
         if (port != NONE) row[PLAYER_PORTS + port] = 1;
@@ -214,15 +232,64 @@ void encode(const Board& board, const PublicState& pub, const BeliefState& belie
             const PrivateView& own, uint8_t observer, Observation& out) {
     out.fill(0);
     uint8_t* const base = out.data();
-    encode_tiles(board, pub, observer, base + OBS_TILES);
+    const Seats seats = seats_of(board, observer);
+    encode_tiles(board, pub, seats, base + OBS_TILES);
     encode_self(pub, own, observer, base + OBS_SELF);
-    encode_players(board, pub, belief, own, observer, base + OBS_PLAYERS);
+    encode_players(board, pub, belief, own, observer, seats, base + OBS_PLAYERS);
     encode_global(pub, belief, base + OBS_GLOBAL);
 }
 
 void encode(const Board& board, const GameState& state, const BeliefState& belief,
             uint8_t observer, Observation& out) {
     encode(board, state.pub, belief, private_view(state, observer), observer, out);
+}
+
+void encode_rules(const Board& board, const PublicState& pub, uint8_t observer,
+                  RulesObservation& out) {
+    out.fill(0);
+    const Rules& rules = board.rules;
+    const Seats seats = seats_of(board, observer);
+    out[RULES_NUM_PLAYERS] = rules.num_players;
+    out[RULES_VP_TO_WIN] = rules.vp_to_win;
+    out[RULES_DISCARD_THRESHOLD] = rules.discard_threshold;
+    out[RULES_FRIENDLY_ROBBER_VP] = rules.friendly_robber_vp;
+    out[RULES_BALANCED_DICE] = rules.balanced_dice;
+    out[RULES_NO_TRADE_BACK] = rules.no_trade_back;
+    for (int k = 0; k < seats.n; ++k) {
+        out[RULES_PROTECTED + k] = robber_protected(board, pub, seats.abs[k]);
+    }
+    for (int r = 0; r < NUM_RES; ++r) out[RULES_TRADED_FOR + r] = (pub.traded_for >> r) & 1;
+    if (rules.action_cap != 0) {
+        out[RULES_ACTIONS_LEFT] =
+            static_cast<uint8_t>(min(255, max(0, rules.action_cap - pub.actions) / 16));
+    }
+
+    // The dice: the deck state (balanced dice only) and, for any dice, the next roll's odds.
+    if (rules.balanced_dice) {
+        const BalancedDice& bd = pub.balanced;
+        int cards = 0;
+        for (int i = 0; i < 11; ++i) {
+            out[RULES_DICE_LEFT + i] = bd.left[i];
+            cards += bd.left[i];
+        }
+        out[RULES_DICE_CARDS] = static_cast<uint8_t>(cards);
+        for (int i = 0; i < bd.n_recent; ++i) ++out[RULES_DICE_RECENT + bd.recent[i]];
+        if (bd.streak_seat != NONE) out[RULES_DICE_STREAK_SEAT + seats.rel[bd.streak_seat]] = 1;
+        out[RULES_DICE_STREAK] = bd.streak;
+        for (int k = 0; k < seats.n; ++k) {
+            out[RULES_DICE_SEVENS + k] = bd.sevens[seats.abs[k]];
+            out[RULES_DICE_ROLLED + k] = (bd.rolled >> seats.abs[k]) & 1;
+        }
+    }
+    if (pub.phase != Phase::SETUP && pub.phase != Phase::TERMINAL) {
+        const uint8_t roller = next_roller(board, pub);
+        out[RULES_NEXT_ROLLER] = seats.rel[roller];
+        const ChanceDist dist = dice_distribution(board, pub, roller);
+        for (int i = 0; i < 11; ++i) {
+            const uint64_t q = (uint64_t{dist.weight[i]} * 255 + dist.total / 2) / dist.total;
+            out[RULES_NEXT_ROLL + i] = static_cast<uint8_t>(q);
+        }
+    }
 }
 
 void encode_mask(const Decision& decision, MaskBuffer& out) {

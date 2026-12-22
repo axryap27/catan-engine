@@ -23,6 +23,13 @@ namespace catan {
 //     pending, pending_discard nonzero only in DISCARD, free_roads only in ROAD_BUILDING,
 //     yop_remaining only in YOP_PICK, exchange_give set iff EXCHANGE_RECV, dice == 0 in SETUP
 //     and before the roll, dev_bought_this_turn <= current player's dev_held
+//   - seats: seats at or above board.rules.num_players hold nothing (cards, pieces, points);
+//     current_player, the steal victim and the deciding player are below num_players; in
+//     setup, the current player is setup_player(step) for that player count
+//   - variant block: zero for rules that do not use it; balanced dice in range (deck counts
+//     within the 36-card deck, at least 12 cards, recent totals, streak and 7 counts
+//     consistent, rolled only by real seats); traded_for only with no_trade_back; the action
+//     count only with an action cap, never above it; action_capped only when TERMINAL
 //   - liveness: if the next decision is a PLAYER decision, it has at least one legal action
 const char* invariant_violation(const Board& board, const GameState& state);
 
