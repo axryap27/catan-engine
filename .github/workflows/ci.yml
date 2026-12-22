@@ -87,9 +87,9 @@ jobs:
       # The trainer (train/) needs PyTorch; the CPU-only wheel keeps the Linux download small.
       - name: Install PyTorch (Linux)
         if: runner.os == 'Linux'
-        run: .venv/bin/python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+        run: .venv/bin/python -m pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
       - name: Install PyTorch (macOS)
         if: runner.os == 'macOS'
-        run: .venv/bin/python -m pip install torch
+        run: .venv/bin/python -m pip install torch==2.15.0
       - name: Test trainer
         run: .venv/bin/python -m pytest train/tests -q -p no:cacheprovider

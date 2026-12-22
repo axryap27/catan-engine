@@ -1,3 +1,3 @@
 numpy
 pytest
-torch
+torch==2.15.0  # 2.16 changes MPS rounding; test_devices compares CPU and MPS updates
