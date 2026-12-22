@@ -37,6 +37,11 @@ The board map (tiles.board_map(), which board logit each tile score feeds) is no
 it is a constant of the topology, and the C++ code builds the same matrix from its own
 topology (ce.TileNet.board_map() returns it).
 
+The board-graph network (graphnet.GraphNet) has a format of its own (magic b"CATANGRF", the
+format of infer/include/catan/graphnet.h), written by graphnet_export.py: to_bytes and write
+dispatch there for a GraphNet, and header() reads it. It is not loadable from Python yet (the
+module does not expose catan::GraphNet); infer/'s graphnet_eval tool runs it.
+
 The header says which network the numbers belong to, and the C++ reader checks it against its
 own build (format version, the observation encoding's version, OBS_SIZE and MASK_SIZE) and the
 file's length against the shape, so a file from another build or a truncated file is refused
@@ -50,8 +55,9 @@ from pathlib import Path
 import torch
 from torch import nn
 
-from catan_rl import tiles
+from catan_rl import graphnet_export, tiles
 from catan_rl.engine import ce
+from catan_rl.graphnet import GraphNet
 from catan_rl.policy import PolicyNet
 from catan_rl.tiles import TileNet
 
@@ -179,8 +185,10 @@ def _floats(tensors: list[torch.Tensor]) -> bytes:
 
 def to_bytes(net: nn.Module) -> bytes:
     """The weights file of `net` (a PolicyNet or ActorCriticNet: the MLP format; a TileNet or
-    TileActorCriticNet: the tiles format; on any device), as bytes. ValueError for any other
-    network."""
+    TileActorCriticNet: the tiles format; a GraphNet: graphnet_export's format; on any device),
+    as bytes. ValueError for any other network."""
+    if isinstance(net, GraphNet):
+        return graphnet_export.to_bytes(net)
     if isinstance(net, TileNet):
         fields, tensors = _tiles_tensors(net)
         header = TILES_HEADER.pack(TILES_MAGIC, TILES_VERSION, ce.ENCODE_VERSION, ce.OBS_SIZE,
@@ -206,7 +214,11 @@ def write(net: nn.Module, path: str | Path) -> None:
 
 def from_bytes(data: bytes) -> "ce.Network":
     """The C++ network of a weights file's bytes: a ce.TileNet for the tiles format, else a
-    ce.MlpNet (which refuses anything that is not an MLP file, saying why)."""
+    ce.MlpNet (which refuses anything that is not an MLP file, saying why). ValueError for a
+    GraphNet file, which the Python module cannot load yet."""
+    if bytes(data[:len(graphnet_export.MAGIC)]) == graphnet_export.MAGIC:
+        raise ValueError("GraphNet weights cannot be loaded into Python yet (no ce.GraphNet); "
+                         "infer/'s graphnet_eval tool runs them")
     if bytes(data[:len(TILES_MAGIC)]) == TILES_MAGIC:
         return ce.TileNet(data)
     return ce.MlpNet(data)
@@ -220,7 +232,10 @@ def to_cpp(net: nn.Module) -> "ce.Network":
 
 def header(data: bytes) -> dict[str, int | bytes]:
     """The header fields of a weights file (for inspection; the C++ reader does the checks):
-    the tiles format's if it starts with TILES_MAGIC, else the MLP format's."""
+    the tiles format's if it starts with TILES_MAGIC, a GraphNet's (with its mask sections) if it
+    starts with graphnet_export.MAGIC, else the MLP format's."""
+    if bytes(data[:len(graphnet_export.MAGIC)]) == graphnet_export.MAGIC:
+        return graphnet_export.header(data)
     if bytes(data[:len(TILES_MAGIC)]) == TILES_MAGIC:
         return dict(zip(_TILES_FIELDS, TILES_HEADER.unpack_from(data)))
     return dict(zip(_FIELDS, HEADER.unpack_from(data)))

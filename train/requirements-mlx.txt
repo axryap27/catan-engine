@@ -1,0 +1,4 @@
+# MLX stack for catan_rl.mlx_net (Apple silicon, macOS only). Install on top of requirements.txt:
+#   .venv/bin/python -m pip install -r train/requirements-mlx.txt
+# Tested with mlx 0.33.0 on Python 3.14 (jvstokes/catan's kernels were written against 0.32.4).
+mlx>=0.32
