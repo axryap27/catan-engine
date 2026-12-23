@@ -1,7 +1,7 @@
 """MLX PPO CLI.
 
     python train_mlx.py train --run-dir runs/mlx1 [--updates N --games-per-update G ...] [--source fake|cpp]
-    python train_mlx.py bench [--n 262144] [--minibatch 16384] [--epochs 1]
+    python train_mlx.py bench [--n 262144] [--minibatch 16384] [--epochs 1] [--compute-dtype float16]
     python train_mlx.py az --run-dir runs/1v1/az1 --init runs/1v1/ppo1/checkpoint.safetensors [--sims 200 ...]
 
 `train` resumes run-dir/checkpoint.safetensors if present (config must match, except updates /
@@ -109,7 +109,8 @@ def cmd_bench(args) -> None:
 
     gc = graph_config(args)
     tables = PolicyTables.from_engine(gc)
-    cfg = PPO.PPOConfig(minibatch=args.minibatch, epochs=args.epochs, target_kl=0.0)
+    cfg = PPO.PPOConfig(minibatch=args.minibatch, epochs=args.epochs, target_kl=0.0,
+                        compute_dtype=args.compute_dtype)
     rng = np.random.default_rng(0)
     n = args.n
     with tempfile.TemporaryDirectory() as d:
@@ -155,6 +156,7 @@ def main() -> None:
     b = sub.choices["bench"]
     b.add_argument("--n", type=int, default=262144)
     b.add_argument("--minibatch", type=int, default=16384)
+    b.add_argument("--compute-dtype", default="float32", choices=("float32", "float16"))
     b.add_argument("--epochs", type=int, default=1)
     b.add_argument("--reps", type=int, default=2)
     a = sub.choices["az"]

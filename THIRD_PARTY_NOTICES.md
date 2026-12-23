@@ -14,7 +14,7 @@ From `catan/kernels.py`:
 - the Metal kernel sources: LayerNorm forward and backward; the fused node and tile updates and their backward kernels; the readout and edge-readout kernels and their backward kernels; the erf/GELU helpers;
 - the `mx.custom_function` wrappers: `Fused` and the norm VJP.
 
-The RMSNorm kernel pair and the table builder that uses our topology are ours.
+We changed the dispatch grid of the block and backward kernels, and rewrote the LayerNorm pair (4-wide loads, RMSNorm as a second case, gradient sums inside the kernel). Those changes, the float16 training path and the table builder that uses our topology are ours.
 
 ### `train/catan_rl/mlx_net/model.py`
 

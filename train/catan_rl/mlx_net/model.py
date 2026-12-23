@@ -16,9 +16,13 @@ Two execution paths, numerically equivalent (tests/test_mlx_net.py checks forwar
                      catan/model.py, adapted here): merged input multiplies, fused node/tile
                      update kernels, residual folded into mx.addmm with its bias carried as a
                      per-feature "shift" into the next norm, and fused readout kernels for the
-                     corner, edge and tile heads. Their one-thread-per-vector norm kernels (which
-                     add the shift while reading) are optional (norm_kernels=True); by default
-                     the norms are mx.fast's, which measured as fast or faster here.
+                     corner, edge and tile heads. In float16 the corner and tile norms use the
+                     kernels of kernels.norm, which add the shift while reading; in float32
+                     mx.fast's after an explicit add, which are as fast (norm_kernels).
+
+compute_dtype = mx.float16 (train.set_compute_dtype) runs forward and backward in half precision
+under float32 weights, losses and gradients; see GraphNet.outputs. It applies to any trainer that
+differentiates outputs(). Off by default.
 
 Block structure. Our HexBlock is theirs one-for-one (self_c/msg_c/tile_c/self_t/corner_t/glob ~
 their self_n/msg_n/tile_n/self_t/node_t/glob), so no change to the block was needed for the
@@ -40,7 +44,7 @@ from pathlib import Path
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
-from mlx.utils import tree_flatten, tree_unflatten
+from mlx.utils import tree_flatten, tree_map, tree_unflatten
 
 from catan_rl import topology_tensors as topo
 from catan_rl.graphnet import (BOARD_SECTIONS, OWN_CORNER_CLASSES, OWN_EDGE_CLASSES, GraphConfig,
@@ -69,7 +73,7 @@ class Norm(nn.Module):
         self.eps = LN_EPS if kind == "layer" else F32_EPS
 
     def __call__(self, x, shift=None, fused: bool = False):
-        if fused:
+        if fused and x.ndim == 3 and x.shape[-1] % 4 == 0 and x.shape[-1] >= 8:
             b = self.bias if self.kind == "layer" else mx.zeros_like(self.weight)
             s = mx.zeros_like(self.weight) if shift is None else shift
             return K.norm(self.kind, self.eps)(x, self.weight, b, s)
@@ -78,6 +82,30 @@ class Norm(nn.Module):
         if self.kind == "layer":
             return mx.fast.layer_norm(x, self.weight, self.bias, self.eps)
         return mx.fast.rms_norm(x, self.weight, self.eps)
+
+
+def _to_compute(p: mx.array, dtype, scale: float) -> mx.array:
+    """p cast to dtype; its gradient comes back as float32, divided by scale."""
+    @mx.custom_function
+    def cast(p):
+        return p.astype(dtype)
+
+    @cast.vjp
+    def cast_vjp(p, cotangent, output):
+        return cotangent.astype(p.dtype) / scale
+    return cast(p)
+
+
+def _from_compute(y: mx.array, scale: float) -> mx.array:
+    """y cast to float32; its gradient is multiplied by scale, then cast to y's dtype."""
+    @mx.custom_function
+    def cast(y):
+        return y.astype(mx.float32)
+
+    @cast.vjp
+    def cast_vjp(y, cotangent, output):
+        return (cotangent * scale).astype(y.dtype)
+    return cast(y)
 
 
 def _orthogonal(layer: nn.Linear, gain: float, rng: np.random.Generator) -> nn.Linear:
@@ -204,17 +232,18 @@ class GraphNet(nn.Module):
 
     use_kernels: True runs the fused Metal path where available (GPU, float32/float16, B > 0);
     False forces plain MLX. Can be changed at any time (net.use_kernels = False).
-    norm_kernels: in the fused path, also use the custom one-thread-per-vector norm kernels
-    (kernels.norm) instead of mx.fast.layer_norm / rms_norm after an explicit shift add. Off by
-    default: on an M3 Pro with mlx 0.33 they are no faster forward and slower backward than
-    mx.fast's (bench.py --micro); jvstokes measured them against a non-fused LayerNorm."""
+    norm_kernels: in the fused path, use kernels.norm for the corner and tile norms instead of
+    mx.fast.layer_norm / rms_norm after an explicit shift add. None: in float16 only, where training
+    steps are 4 to 8% faster with them; in float32 they are not (M3 Pro, mlx 0.33)."""
 
     def __init__(self, cfg: GraphConfig, use_kernels: bool = True, seed: int = 0,
-                 norm_kernels: bool = False):
+                 norm_kernels: bool | None = None):
         super().__init__()
         self.cfg = cfg
         self.use_kernels = use_kernels
         self.norm_kernels = norm_kernels
+        self.compute_dtype = None
+        self.grad_scale = 1.0
         rng = np.random.default_rng(seed)
         mx.random.seed(seed)
         d, h, dg = cfg.width, cfg.hidden, cfg.global_width
@@ -265,9 +294,9 @@ class GraphNet(nn.Module):
         if isinstance(x, (mx.array, np.ndarray)):
             x = self.split_flat(mx.array(x))
         x = GraphInputs(*(mx.array(t) if not isinstance(t, mx.array) else t for t in x))
-        dtype = self.emb_c.weight.dtype
+        dtype = self.compute_dtype or self.emb_c.weight.dtype
         if self.cfg.input_transform == "log1p":
-            return GraphInputs(*(mx.log1p(t.astype(dtype)) for t in x))
+            return GraphInputs(*(mx.log1p(t.astype(mx.float32)).astype(dtype) for t in x))
         return GraphInputs(*(t.astype(dtype) for t in x))
 
     # ---- body -----------------------------------------------------------------------------------
@@ -292,7 +321,8 @@ class GraphNet(nn.Module):
     def _body(self, x: GraphInputs):
         """-> (ac, at, ag, ze, z, fused?) as graphnet.GraphNet._body plus the path flag."""
         fused = self.kernels_active(x)
-        nk = fused and self.norm_kernels
+        nk = self.norm_kernels if self.norm_kernels is not None else x.corners.dtype == mx.float16
+        nk = fused and nk
         hc = self.emb_c(x.corners.swapaxes(0, 1))  # (C, B, d)
         ht = self.emb_t(x.tiles.swapaxes(0, 1))
         ze = self.emb_e(x.edges.swapaxes(0, 1))    # (E, B, h)
@@ -345,6 +375,25 @@ class GraphNet(nn.Module):
         return corner, edge, tile
 
     def outputs(self, x, aux: bool = True) -> dict[str, mx.array]:
+        """logits, value_logit, value (and the aux heads). With compute_dtype set, the network
+        runs in that dtype on casts of its parameters; outputs and gradients are float32."""
+        dt = self.compute_dtype
+        if dt is None or dt == self.emb_c.weight.dtype:
+            return self._outputs(x, aux)
+        # Backward, the network sees the gradient of `scale` times the loss: at a batch mean the
+        # gradient of one row is 1/B of its own size, below float16's range for a large B.
+        scale = float((x[0] if isinstance(x, (tuple, list)) else x).shape[0]) * self.grad_scale
+        master = self.parameters()
+        self.update(tree_map(lambda p: _to_compute(p, dt, scale), master))
+        try:
+            out = self._outputs(x, aux)
+        finally:
+            self.update(master)
+        out = {k: _from_compute(v, scale) for k, v in out.items() if k != "value"}
+        out["value"] = mx.sigmoid(out["value_logit"])
+        return out
+
+    def _outputs(self, x, aux: bool) -> dict[str, mx.array]:
         ac, at, ag, ze, z, fused = self._body(self._inputs(x))
         corner, edge, tile = self._board_heads(ac, at, ag, ze, fused)
         glob = self.o_glob(z)

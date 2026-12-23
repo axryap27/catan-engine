@@ -16,7 +16,7 @@ import torch
 mx = pytest.importorskip("mlx.core")
 import mlx.nn as nn  # noqa: E402
 import mlx.optimizers as optim  # noqa: E402
-from mlx.utils import tree_flatten  # noqa: E402
+from mlx.utils import tree_flatten, tree_map  # noqa: E402
 
 from catan_rl import actions  # noqa: E402
 from catan_rl import graphnet as G  # noqa: E402
@@ -363,12 +363,13 @@ def test_save_load_round_trip(tmp_path, kw):
         M.load(tmp_path / "bad")
 
 
-@pytest.mark.parametrize("use_kernels", [True, False, "norm"])
+@pytest.mark.parametrize("use_kernels", [True, False, "norm", "float16"])
 def test_tiny_overfit_with_train_step(use_kernels):
     """32 random positions, a random legal move and result each: the compiled MLX train step
     (Adam) learns to pick each move and predict each result (graphnet's test_tiny_overfit)."""
     net = M.GraphNet(cfg(depth=2), use_kernels=bool(use_kernels), seed=0,
-                     norm_kernels=use_kernels == "norm")
+                     norm_kernels=use_kernels in ("norm", "float16"))
+    TR.set_compute_dtype(net, "float16" if use_kernels == "float16" else "float32")
     b, size = 32, net.cfg.mask_size
     x = torch_inputs(net.cfg, b, seed=9)
     g = torch.Generator().manual_seed(2)
@@ -412,3 +413,79 @@ def test_float16_inference_close():
     assert half.kernels_active(half._inputs(x))
     got = np.array(half(x).astype(mx.float32))
     assert np.abs(got - ref).max() < 0.02 * max(1.0, np.abs(ref).max())
+
+
+# ---- training-step kernels and half precision -------------------------------------------------------
+
+@needs_gpu
+@pytest.mark.parametrize("batch", [1, 31, 32, 33, 300])
+def test_kernels_match_plain_at_every_chunk_boundary(batch):
+    """The block kernels dispatch CHUNK = 32 boards at a time and the norm kernel sums gradients
+    over groups of 256 rows: batches around both sizes, forward and gradients."""
+    _, net = pair()
+    x = to_mx(torch_inputs(net.cfg, batch))
+    w = mx.array(np.random.default_rng(0).normal(size=(batch, net.cfg.mask_size)).astype(np.float32))
+    out = {}
+    for uk in (False, True):
+        net.use_kernels = uk
+        (loss, g) = nn.value_and_grad(net, lambda m: all_heads_loss(m.outputs(x), w))(net)
+        out[uk] = (np.array(net(x)), {k: np.array(v) for k, v in tree_flatten(g)})
+    np.testing.assert_allclose(out[True][0], out[False][0], atol=2e-5, rtol=1e-5)
+    for k, ref in out[False][1].items():
+        np.testing.assert_allclose(out[True][1][k], ref, rtol=1e-3, atol=1e-4 * np.abs(ref).max(), err_msg=k)
+
+
+@needs_gpu
+@pytest.mark.parametrize("kw", [{}, {"input_transform": "log1p"}, {"norm": "rms", "attention_layers": 1}])
+def test_half_precision_training_gradients(kw):
+    """compute_dtype = float16: float32 outputs and gradients close to the float32 network's, at
+    a batch mean whose per-row gradients would underflow without the internal scale; the
+    parameters stay float32 and untouched."""
+    _, net = pair(**kw)
+    b = 512
+    x = to_mx(torch_inputs(net.cfg, b))
+    w = mx.array(np.random.default_rng(0).normal(size=(b, net.cfg.mask_size)).astype(np.float32))
+    grad = nn.value_and_grad(net, lambda m: all_heads_loss(m.outputs(x), w))
+    before = {k: np.array(v) for k, v in tree_flatten(net.parameters())}
+    _, ref = grad(net)
+    TR.set_compute_dtype(net, "float16")
+    out = net.outputs(x)
+    assert all(v.dtype == mx.float32 for v in out.values())
+    _, got = grad(net)
+    for (k, r), (_, g) in zip(tree_flatten(ref), tree_flatten(got)):
+        assert g.dtype == mx.float32
+        r, g = np.array(r), np.array(g)
+        assert np.linalg.norm(g - r) < 0.03 * np.linalg.norm(r), k
+    for k, v in tree_flatten(net.parameters()):
+        assert v.dtype == mx.float32
+        np.testing.assert_array_equal(np.array(v), before[k])
+    with pytest.raises(ValueError):
+        TR.set_compute_dtype(net, "bfloat16")
+
+
+@pytest.mark.parametrize("bad", [False, True])
+def test_guarded_update_skips_non_finite_gradients(bad):
+    from functools import partial
+    nets = [M.GraphNet(cfg(depth=2)) for _ in range(2)]
+    grads = [tree_map(lambda p: mx.ones_like(p) * 0.1, net.trainable_parameters()) for net in nets]
+    opts = [optim.Adam(learning_rate=1e-2) for _ in nets]
+    for net, opt, g in zip(nets, opts, grads):
+        opt.init(net.trainable_parameters())
+        opt.update(net, g)                       # non-trivial moments
+    before = [np.array(v) for _, v in tree_flatten([nets[0].parameters(), opts[0].state])]
+    state = [nets[0].state, opts[0].state]
+    step = partial(mx.compile, inputs=state, outputs=state)(
+        lambda g: TR.guarded_update(nets[0], opts[0], g))
+    if bad:
+        grads[0]["o_value"]["bias"] = mx.array([float("inf")])
+    skipped = float(step(grads[0]))
+    after = [np.array(v) for _, v in tree_flatten([nets[0].parameters(), opts[0].state])]
+    if bad:
+        assert skipped == 1
+        for a, b in zip(after, before):
+            np.testing.assert_array_equal(a, b)
+    else:
+        assert skipped == 0
+        opts[1].update(nets[1], grads[1])
+        for a, (_, b) in zip(after, tree_flatten([nets[1].parameters(), opts[1].state])):
+            np.testing.assert_allclose(a, np.array(b), rtol=1e-6)

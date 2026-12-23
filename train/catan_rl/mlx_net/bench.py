@@ -11,7 +11,7 @@ every configuration, then prints median and spread (min-max across reps) per cel
 
 Configurations: torch-eager, torch-compile (torch.compile, inductor on MPS), mlx-plain,
 mlx-plain-compile (mx.compile), mlx-kernels-compile, mlx-kernels (no compile),
-mlx-kernels-normk-compile (also jvstokes' norm kernels instead of mx.fast norms),
+mlx-kernels-normk-compile (also kernels.norm instead of mx.fast's norms),
 mlx-trainstep (catan_rl.mlx_net.train.make_train_step: kernels + compile, the real two-part
 masked policy loss), mlx-kernels-compile-fp16 (forward only, weights and activations float16),
 and jvstokes-{plain,kernels}-compile[-fp16] (their HexNet with their released config, blocks 6,

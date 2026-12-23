@@ -1,11 +1,14 @@
 """Custom Metal kernels for the MLX GraphNet, with hand-written backward kernels.
 
 Adapted from jvstokes/catan, catan/kernels.py (MIT License, Copyright (c) 2026 Jackson Stokes;
-see THIRD_PARTY_NOTICES.md at the repository root). The Metal sources of the LayerNorm, block
-update, gradient and readout kernels are theirs, unchanged except for formatting. What is ours:
+see THIRD_PARTY_NOTICES.md at the repository root). The Metal sources of the block update,
+gradient and readout kernels are theirs except as listed here. What is ours:
 
-  * an RMSNorm kernel pair (forward, backward) in the same one-thread-per-vector style, with the
-    same "shift" input, so GraphConfig(norm="rms") gets the fused path too;
+  * the dispatch grid of the block and backward kernels (ROW_CHUNK), instead of dividing one flat
+    index by run-time sizes;
+  * in the VJPs, a bias gradient is summed from the per-board sum already made, not from the
+    whole tensor again, and sums are accumulated in float32;
+  * the norm kernels (rewritten from their LayerNorm pair, see there), which also cover RMSNorm;
   * the index tables are built from catan_rl.topology_tensors (our corner / edge / tile ids, which
     are topology.h's) instead of their engine's topology;
   * `available()` takes an explicit flag (the model's use_kernels) instead of an env variable;
@@ -18,10 +21,8 @@ Linear, residual), so the block and readout kernels apply without changes; see m
 Kernels (all fp32 arithmetic whatever the storage dtype; float32 and float16 supported):
 
   norm (layer / rms)  one thread per vector: y = Norm(x + s) where s is a per-feature shift
-                      (the residual biases carried instead of added); backward kernel writes dx
-                      and the per-element weight-gradient term. Used only with
-                      GraphNet(norm_kernels=True): on an M3 Pro / mlx 0.33, mx.fast's norms plus
-                      one add are as fast forward and faster backward (bench.py --micro).
+                      (the residual biases carried instead of added); backward: dx and partial
+                      sums of the weight, bias and shift gradients.
   block               node_update: u_v = GELU(self + mean_u GELU(msg_u + z_uv) + mean_t tile_t
                       + bias + g); tile_update: u_t = GELU(self + mean_v corner_v + bias + g).
                       One thread per output element, no 2E-row message tensor is written.
@@ -34,6 +35,7 @@ Kernels (all fp32 arithmetic whatever the storage dtype; float32 and float16 sup
 from __future__ import annotations
 
 import os
+import re
 
 import mlx.core as mx
 import numpy as np
@@ -56,15 +58,11 @@ inline float dgelu(float x) { return 0.5f * (1.0f + erf_approx(x * 0.70710678f))
 """
 
 _NODE_PRE = """
-    uint idx = thread_position_in_grid.x;
     uint B = y_shape[1];
     uint H = gb_shape[1];
     uint YW = y_shape[2];
     uint TW = t_shape[2];
-    uint row = idx / H;
-    uint h = idx - row * H;
-    uint v = row / B;
-    uint b = row - v * B;
+    ROW_CHUNK(H, h, v)
     float acc = (float)y[row * YW + h] + (float)bias[h] + (float)gb[b * H + h];
     for (uint k = 0; k < 3; k++) {
         float w = nbw[v * 3 + k];
@@ -77,28 +75,20 @@ _NODE_PRE = """
     }
 """
 _TILE_PRE = """
-    uint idx = thread_position_in_grid.x;
     uint B = y_shape[1];
     uint H = gb_shape[1];
     uint YW = y_shape[2];
     uint TW = t_shape[2];
-    uint row = idx / H;
-    uint h = idx - row * H;
-    uint q = row / B;
-    uint b = row - q * B;
+    ROW_CHUNK(H, h, q)
     float s = 0.0f;
     for (uint k = 0; k < 6; k++) s += (float)y[((uint)tn[q * 6 + k] * B + b) * YW + 2 * H + h];
     float acc = (float)t[row * TW + h] + (float)bias[h] + (float)gb[b * H + h] + s / 6.0f;
 """
 _GRAD_Y = """
-    uint idx = thread_position_in_grid.x;
     uint B = du_shape[1];
     uint H = du_shape[2];
     uint YW = y_shape[2];
-    uint row = idx / YW;
-    uint j = idx - row * YW;
-    uint v = row / B;
-    uint b = row - v * B;
+    ROW_CHUNK(YW, j, v)
     float acc = 0.0f;
     if (j < H) {
         acc = (float)du[row * H + j];
@@ -118,13 +108,9 @@ _GRAD_Y = """
     out[idx] = (T)acc;
 """
 _GRAD_T = """
-    uint idx = thread_position_in_grid.x;
     uint B = du_shape[1];
     uint H = du_shape[2];
-    uint row = idx / (2 * H);
-    uint j = idx - row * 2 * H;
-    uint q = row / B;
-    uint b = row - q * B;
+    ROW_CHUNK((2 * H), j, q)
     float acc = 0.0f;
     if (j < H) {
         acc = (float)dt[row * H + j];
@@ -135,14 +121,10 @@ _GRAD_T = """
     out[idx] = (T)acc;
 """
 _GRAD_ZE = """
-    uint idx = thread_position_in_grid.x;
     uint B = du_shape[1];
     uint H = du_shape[2];
     uint YW = y_shape[2];
-    uint row = idx / H;
-    uint h = idx - row * H;
-    uint e = row / B;
-    uint b = row - e * B;
+    ROW_CHUNK(H, h, e)
     uint na = (uint)ends[e * 2];
     uint nc = (uint)ends[e * 2 + 1];
     float z = (float)ze[idx];
@@ -186,16 +168,12 @@ _READ_EDGE = """
     out[idx] = (T)acc;
 """
 _READ_BACK = """
-    uint idx = thread_position_in_grid.x;
     uint J = wo_shape[0];
     uint H = wo_shape[1];
     uint B = cg_shape[0];
     uint K = p_shape[0];
     uint PW = p_shape[2];
-    uint row = idx / H;
-    uint h = idx - row * H;
-    uint v = row / B;
-    uint b = row - v * B;
+    ROW_CHUNK(H, h, v)
     float u = (float)p[row * PW + h] + (float)bh[h] + (float)cg[b * H + h];
     float s = 0.0f;
     for (uint j = 0; j < J; j++) s += (float)wo[j * H + h] * (float)cot[(b * K + v) * J + j];
@@ -203,16 +181,12 @@ _READ_BACK = """
     act[idx] = (T)gelu(u);
 """
 _READ_EDGE_BACK = """
-    uint idx = thread_position_in_grid.x;
     uint J = wo_shape[0];
     uint H = wo_shape[1];
     uint B = cg_shape[0];
     uint K = f_shape[0];
     uint PW = p_shape[2];
-    uint row = idx / H;
-    uint h = idx - row * H;
-    uint e = row / B;
-    uint b = row - e * B;
+    ROW_CHUNK(H, h, e)
     float u = (float)p[((uint)ends[e * 2] * B + b) * PW + H + h] + (float)p[((uint)ends[e * 2 + 1] * B + b) * PW + H + h]
         + (float)f[idx] + (float)bh[h] + (float)cg[b * H + h];
     float s = 0.0f;
@@ -221,13 +195,9 @@ _READ_EDGE_BACK = """
     act[idx] = (T)gelu(u);
 """
 _GRAD_P = """
-    uint idx = thread_position_in_grid.x;
     uint B = dn_shape[1];
     uint H = dn_shape[2];
-    uint row = idx / (2 * H);
-    uint j = idx - row * 2 * H;
-    uint v = row / B;
-    uint b = row - v * B;
+    ROW_CHUNK((2 * H), j, v)
     float acc = 0.0f;
     if (j < H) {
         acc = (float)dn[row * H + j];
@@ -238,68 +208,53 @@ _GRAD_P = """
     }
     out[idx] = (T)acc;
 """
-_LN_STATS = """
-    uint row = thread_position_in_grid.x;
-    uint d = w_shape[0];
-    uint o = row * d;
-    float m = 0.0f;
-    for (uint i = 0; i < d; i++) m += X(i);
-    m /= (float)d;
-    float v = 0.0f;
-    for (uint i = 0; i < d; i++) { float c = X(i) - m; v += c * c; }
-    float r = metal::rsqrt(v / (float)d + EPS);
-"""
-_LN_FWD = _LN_STATS + """
-    for (uint i = 0; i < d; i++) out[o + i] = (T)((X(i) - m) * r * (float)w[i] + (float)b[i]);
-"""
-_LN_BACK = _LN_STATS + """
-    float gm = 0.0f;
-    float gx = 0.0f;
-    for (uint i = 0; i < d; i++) { float g = (float)cot[o + i] * (float)w[i]; gm += g; gx += g * (X(i) - m) * r; }
-    gm /= (float)d;
-    gx /= (float)d;
-    for (uint i = 0; i < d; i++) {
-        float xh = (X(i) - m) * r;
-        dx[o + i] = (T)(r * ((float)cot[o + i] * (float)w[i] - gm - xh * gx));
-        cx[o + i] = (T)((float)cot[o + i] * xh);
-    }
-"""
 
-# ---- RMSNorm kernels (ours, same pattern as the LayerNorm pair above) --------------------------
+# ROW_CHUNK(W, j, v) in a source: this thread writes column j of the W columns of entity v, board
+# b, and `row` = v * B + b, `idx` = row * W + j index the entity-major tensors. The grid is
+# (W * CHUNK, entities, ceil(B / CHUNK)), dispatched x first, then y, then z: all entities of
+# CHUNK boards, then the next CHUNK boards. What this buys over a 1-D grid that divides one index
+# by H and B: no integer division by a run-time value (the kernels ran 1.3 to 2.4 times as long
+# with it), and an element's neighbour rows, B rows apart in memory, are read close in time.
+CHUNK = 32
+_ROW_CHUNK = """uint cj = thread_position_in_grid.x / {w};
+    uint {j} = thread_position_in_grid.x - cj * {w};
+    uint b = thread_position_in_grid.z * (threads_per_grid.x / {w}) + cj;
+    if (b >= B) return;
+    uint {v} = thread_position_in_grid.y;
+    uint row = {v} * B + b;
+    uint idx = row * {w} + {j};"""
 
-_RMS_STATS = """
-    uint row = thread_position_in_grid.x;
-    uint d = w_shape[0];
-    uint o = row * d;
-    float q = 0.0f;
-    for (uint i = 0; i < d; i++) { float c = X(i); q += c * c; }
-    float r = metal::rsqrt(q / (float)d + EPS);
-"""
-_RMS_FWD = _RMS_STATS + """
-    for (uint i = 0; i < d; i++) out[o + i] = (T)(X(i) * r * (float)w[i]);
-"""
-_RMS_BACK = _RMS_STATS + """
-    float gx = 0.0f;
-    for (uint i = 0; i < d; i++) gx += (float)cot[o + i] * (float)w[i] * X(i) * r;
-    gx /= (float)d;
-    for (uint i = 0; i < d; i++) {
-        float xh = X(i) * r;
-        dx[o + i] = (T)(r * ((float)cot[o + i] * (float)w[i] - xh * gx));
-        cx[o + i] = (T)((float)cot[o + i] * xh);
-    }
-"""
+
+def _chunked(width: int, entities: int, b: int) -> tuple[int, int, int]:
+    """The dispatch grid of a ROW_CHUNK kernel."""
+    c = min(CHUNK, b)
+    return width * c, entities, -(-b // c)
 
 
 def _kernel(name, inputs, outputs, source, header=_HEADER):
+    """run(arrays, shapes, grid, dtypes=None): grid is an int (1-D) or a _chunked tuple; outputs
+    have arrays[0]'s dtype T unless dtypes says otherwise."""
+    source = re.sub(r"ROW_CHUNK\((.+), (\w+), (\w+)\)",
+                    lambda m: _ROW_CHUNK.format(w=m[1], j=m[2], v=m[3]), source)
     k = mx.fast.metal_kernel(name=name, input_names=inputs, output_names=outputs, source=source,
                              header=header)
 
-    def run(arrays, shapes, grid):
+    def run(arrays, shapes, grid, dtypes=None):
         dt = arrays[0].dtype
-        return k(inputs=arrays, template=[("T", dt)], grid=(grid, 1, 1), threadgroup=(256, 1, 1),
-                 output_shapes=shapes, output_dtypes=[dt] * len(shapes))
+        return k(inputs=arrays, template=[("T", dt)], threadgroup=(256, 1, 1),
+                 grid=grid if isinstance(grid, tuple) else (grid, 1, 1),
+                 output_shapes=shapes, output_dtypes=dtypes or [dt] * len(shapes))
 
     return run
+
+
+def _sum(x: mx.array, axes=0) -> mx.array:
+    """x.sum(axes) accumulated in float32 (float16 sums over many rows lose small terms)."""
+    return x.astype(mx.float32).sum(axes)
+
+
+def _like(g: mx.array, primal: mx.array) -> mx.array:
+    return g.astype(primal.dtype)
 
 
 def available(x: mx.array, use_kernels: bool = True) -> bool:
@@ -308,40 +263,97 @@ def available(x: mx.array, use_kernels: bool = True) -> bool:
             and mx.default_device() == mx.gpu and x.size > 0)
 
 
-# ---- norms -------------------------------------------------------------------------------------
+# ---- norms ---------------------------------------------------------------------------------------
+# After jvstokes' one-thread-per-vector LayerNorm pair (MIT): the same formulas and shift input.
+# Ours: 4-wide loads, RMSNorm as the uncentred case, and a backward kernel that sums the weight,
+# bias and shift gradients over each SIMD group (32 rows) itself, in float32, so no per-row
+# weight-gradient tensor is written and dx and cot are not read again to be summed.
 
+_NORM_HEAD = """
+#define X(i) (float4(((const device vec<T, 4>*)(x + o))[i]) + float4(((const device vec<T, 4>*)s)[i]))
+#define W(i) float4(((const device vec<T, 4>*)w)[i])
+#define G(i) float4(((const device vec<T, 4>*)(cot + o))[i])
+"""
+_NORM_STATS = """
+        float m = 0.0f;
+        if (CENTER) {
+            float4 a = 0.0f;
+            for (uint i = 0; i < q; i++) a += X(i);
+            m = (a.x + a.y + a.z + a.w) / (float)d;
+        }
+        float4 v = 0.0f;
+        for (uint i = 0; i < q; i++) { float4 c = X(i) - m; v += c * c; }
+        float r = metal::rsqrt((v.x + v.y + v.z + v.w) / (float)d + EPS);
+"""
+_NORM_FWD = """
+    uint d = x_shape[1], q = d / 4, o = thread_position_in_grid.x * d;
+""" + _NORM_STATS + """
+    for (uint i = 0; i < q; i++)
+        ((device vec<T, 4>*)(out + o))[i] = vec<T, 4>((X(i) - m) * r * W(i) + float4(((const device vec<T, 4>*)b)[i]));
+"""
+_NORM_BACK = """
+    uint d = x_shape[1], q = d / 4, row = thread_position_in_grid.x, o = row * d;
+    uint part = threadgroup_position_in_grid.x * 8 + simdgroup_index_in_threadgroup;
+    bool on = row < (uint)x_shape[0];
+    float mean = 0.0f, rs = 0.0f, gm = 0.0f, gx = 0.0f;
+    if (on) {
+""" + _NORM_STATS + """
+        float4 am = 0.0f, ax = 0.0f;
+        for (uint i = 0; i < q; i++) { float4 g = G(i) * W(i); am += g; ax += g * (X(i) - m) * r; }
+        if (CENTER) gm = (am.x + am.y + am.z + am.w) / (float)d;
+        gx = (ax.x + ax.y + ax.z + ax.w) / (float)d;
+        mean = m;
+        rs = r;
+    }
+    for (uint i = 0; i < q; i++) {
+        float4 dw = 0.0f, db = 0.0f, ds = 0.0f;
+        if (on) {
+            float4 xh = (X(i) - mean) * rs;
+            db = G(i);
+            dw = db * xh;
+            ds = rs * (db * W(i) - gm - xh * gx);
+            ((device vec<T, 4>*)(dx + o))[i] = vec<T, 4>(ds);
+        }
+        dw = metal::simd_sum(dw);
+        db = metal::simd_sum(db);
+        ds = metal::simd_sum(ds);
+        if (metal::simd_is_first()) {
+            device float4* p = (device float4*)(sums + part * 3 * d);
+            p[i] = dw;
+            p[q + i] = db;
+            p[2 * q + i] = ds;
+        }
+    }
+"""
 _NORMS: dict = {}
 
 
 def norm(kind: str, eps: float):
-    """A custom_function f(x, w, b, s) = Norm(x + s) over the last axis, kind "layer" (weight w,
-    bias b) or "rms" (weight w; b is ignored and gets a zero gradient). s is a (d,) shift."""
+    """A custom_function f(x, w, b, s) = Norm(x + s) over the last axis (a multiple of 4, at least
+    8), kind "layer" (weight w, bias b) or "rms" (weight w; b must be zeros and gets a zero
+    gradient). s is a (d,) shift."""
     key = (kind, eps)
     if key not in _NORMS:
-        head = "#define X(i) ((float)x[o + i] + (float)s[i])\n"
-        e = f"{eps:.9g}f"
-        if kind == "layer":
-            fwd = _kernel("layer_norm_rows", ["x", "w", "b", "s"], ["out"],
-                          _LN_FWD.replace("EPS", e), head)
-            back = _kernel("layer_norm_back", ["x", "w", "s", "cot"], ["dx", "cx"],
-                           _LN_BACK.replace("EPS", e), head)
-        else:
-            fwd = _kernel("rms_norm_rows", ["x", "w", "b", "s"], ["out"],
-                          _RMS_FWD.replace("EPS", e), head)
-            back = _kernel("rms_norm_back", ["x", "w", "s", "cot"], ["dx", "cx"],
-                           _RMS_BACK.replace("EPS", e), head)
+        sub = lambda src: src.replace("EPS", f"{eps:.9g}f").replace("CENTER", str(int(kind == "layer")))  # noqa: E731
+        fwd = _kernel(f"{kind}_norm_fwd", ["x", "w", "b", "s"], ["out"], sub(_NORM_FWD), _NORM_HEAD)
+        back = _kernel(f"{kind}_norm_back", ["x", "w", "s", "cot"], ["dx", "sums"], sub(_NORM_BACK), _NORM_HEAD)
 
         @mx.custom_function
         def forward(x, w, b, s):
-            return fwd([x, w, b, s], [x.shape], x.size // x.shape[-1])[0]
+            r = x.reshape(-1, x.shape[-1])
+            return fwd([r, w, b, s], [r.shape], r.shape[0])[0].reshape(x.shape)
 
         @forward.vjp
         def forward_vjp(primals, cotangent, output):
             x, w, b, s = primals
-            dx, cx = back([x, w, s, cotangent], [x.shape, x.shape], x.size // x.shape[-1])
-            axes = tuple(range(x.ndim - 1))
-            db = cotangent.sum(axes) if kind == "layer" else mx.zeros_like(b)
-            return dx, cx.sum(axes), db, dx.sum(axes)
+            d = x.shape[-1]
+            r = x.reshape(-1, d)
+            groups = -(-r.shape[0] // 256)
+            dx, sums = back([r, w, s, cotangent.reshape(-1, d)], [r.shape, (groups * 8, 3, d)],
+                            groups * 256, [x.dtype, mx.float32])
+            dw, db, ds = sums.sum(0)
+            return (dx.reshape(x.shape), _like(dw, w), _like(db, b) if kind == "layer" else mx.zeros_like(b),
+                    _like(ds, s))
 
         _NORMS[key] = forward
     return _NORMS[key]
@@ -419,19 +431,22 @@ class Fused:
         def block(y, t, ze, gb, bn, bt):
             h = gb.shape[1]
             sn, st = (y.shape[0], y.shape[1], h), (t.shape[0], t.shape[1], h)
-            return (k_node([y, t, ze, gb, bn, nbn, nbe, nbw, nti, ntw], [sn], y.size // 3)[0],
-                    k_tile([y, t, gb, bt, tn], [st], t.size // 2)[0])
+            return (k_node([y, t, ze, gb, bn, nbn, nbe, nbw, nti, ntw], [sn], _chunked(h, sn[0], sn[1]))[0],
+                    k_tile([y, t, gb, bt, tn], [st], _chunked(h, st[0], st[1]))[0])
 
         @block.vjp
         def block_vjp(primals, cotangents, outputs):
             y, t, ze, gb, bn, bt = primals
             cn, ct = cotangents
-            du = k_node_b([y, t, ze, gb, bn, nbn, nbe, nbw, nti, ntw, cn], [cn.shape], cn.size)[0]
-            dt = k_tile_b([y, t, gb, bt, tn, ct], [ct.shape], ct.size)[0]
-            gy = k_gy([y, ze, du, dt, nbn, nbe, nbr, nti, ntm], [y.shape], y.size)[0]
-            gt = k_gt([du, dt, tn, tnw], [t.shape], t.size)[0]
-            gze = k_gze([y, ze, du, ends, ew], [ze.shape], ze.size)[0]
-            return gy, gt, gze, du.sum(0) + dt.sum(0), du.sum((0, 1)), dt.sum((0, 1))
+            b, h = gb.shape
+            du = k_node_b([y, t, ze, gb, bn, nbn, nbe, nbw, nti, ntw, cn], [cn.shape], _chunked(h, cn.shape[0], b))[0]
+            dt = k_tile_b([y, t, gb, bt, tn, ct], [ct.shape], _chunked(h, ct.shape[0], b))[0]
+            gy = k_gy([y, ze, du, dt, nbn, nbe, nbr, nti, ntm], [y.shape],
+                      _chunked(3 * h, y.shape[0], b))[0]
+            gt = k_gt([du, dt, tn, tnw], [t.shape], _chunked(2 * h, t.shape[0], b))[0]
+            gze = k_gze([y, ze, du, ends, ew], [ze.shape], _chunked(h, ze.shape[0], b))[0]
+            su, st = _sum(du), _sum(dt)     # per board; the biases' gradients are sums of these
+            return gy, gt, gze, _like(su + st, gb), _like(su.sum(0), bn), _like(st.sum(0), bt)
 
         def out_shape(n, cg, wo):
             return (cg.shape[0], n, wo.shape[0])
@@ -449,9 +464,10 @@ class Fused:
         def readout_vjp(primals, cotangent, output):
             p, cg, bh, wo, bo = primals
             shape = (p.shape[0], p.shape[1], wo.shape[1])
-            du, act = k_read_b([p, cg, bh, wo, cotangent], [shape, shape],
-                               p.shape[0] * p.shape[1] * wo.shape[1])
-            return du, du.sum(0), du.sum((0, 1)), weight_grad(cotangent, act), cotangent.sum((0, 1))
+            du, act = k_read_b([p, cg, bh, wo, cotangent], [shape, shape], _chunked(shape[2], *shape[:2]))
+            s = _sum(du)
+            return (du, _like(s, cg), _like(s.sum(0), bh), weight_grad(cotangent, act),
+                    _like(_sum(cotangent, (0, 1)), bo))
 
         @mx.custom_function
         def readouts(p, f, cg, bhn, won, bon, bhe, woe, boe):
@@ -465,11 +481,14 @@ class Fused:
             cn, ce = cotangents
             h = won.shape[1]
             sn = (p.shape[0], p.shape[1], h)
-            dn, an = k_read_b([p, cg, bhn, won, cn], [sn, sn], sn[0] * sn[1] * h)
-            de, ae = k_edge_b([p, f, cg, bhe, woe, ce, ends], [f.shape, f.shape], f.size)
-            gp = k_gp([dn, de, nbe, nbm], [p.shape], p.size)[0]
-            return (gp, de, dn.sum(0) + de.sum(0), dn.sum((0, 1)), weight_grad(cn, an),
-                    cn.sum((0, 1)), de.sum((0, 1)), weight_grad(ce, ae), ce.sum((0, 1)))
+            dn, an = k_read_b([p, cg, bhn, won, cn], [sn, sn], _chunked(h, *sn[:2]))
+            de, ae = k_edge_b([p, f, cg, bhe, woe, ce, ends], [f.shape, f.shape],
+                              _chunked(h, *f.shape[:2]))
+            gp = k_gp([dn, de, nbe, nbm], [p.shape], _chunked(2 * h, *p.shape[:2]))[0]
+            sn, se = _sum(dn), _sum(de)
+            return (gp, de, _like(sn + se, cg), _like(sn.sum(0), bhn), weight_grad(cn, an),
+                    _like(_sum(cn, (0, 1)), bon), _like(se.sum(0), bhe), weight_grad(ce, ae),
+                    _like(_sum(ce, (0, 1)), boe))
 
         self.block, self.readout, self.readouts = block, readout, readouts
 

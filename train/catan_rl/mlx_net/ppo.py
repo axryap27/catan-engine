@@ -46,7 +46,7 @@ from mlx.utils import tree_flatten, tree_unflatten
 
 from catan_rl import graphnet as G
 from catan_rl.mlx_net import convert, model as M, policy as P, rollout as R
-from catan_rl.mlx_net.train import PolicyTables, aux_loss
+from catan_rl.mlx_net.train import PolicyTables, aux_loss, guarded_update, set_compute_dtype
 
 
 @dataclass(frozen=True)
@@ -85,6 +85,7 @@ class PPOConfig:
     checkpoint_every: int = 10
     feature_version: int = 0         # graphnet_export.write feature_version
     compile: bool = True
+    compute_dtype: str = "float32"   # float16: half-precision network, float32 weights and loss
 
     def lr_at(self, update: int) -> float:
         if not self.lr_decay_updates:
@@ -143,6 +144,7 @@ def make_update(net, optimizer, tables: PolicyTables, cfg: PPOConfig, aux: bool 
     """update(batch) -> metrics (mx arrays, unevaluated). Compiled (if cfg.compile) with the
     net's and optimizer's state as implicit inputs and outputs. optimizer.state must exist
     (optimizer.init) and must not be REPLACED afterwards (mutate or load it first)."""
+    half = net.compute_dtype is not None
     grad_fn = nn.value_and_grad(net, lambda m, b: ppo_loss(m, b, tables, cfg, aux))
 
     def update(batch):
@@ -150,7 +152,10 @@ def make_update(net, optimizer, tables: PolicyTables, cfg: PPOConfig, aux: bool 
         if cfg.max_grad_norm is not None:
             grads, norm = optim.clip_grad_norm(grads, cfg.max_grad_norm)
             metrics["grad_norm"] = norm
-        optimizer.update(net, grads)
+        if half:
+            metrics["skipped"] = guarded_update(net, optimizer, grads)
+        else:
+            optimizer.update(net, grads)
         return metrics
 
     if cfg.compile:
@@ -162,7 +167,8 @@ def make_update(net, optimizer, tables: PolicyTables, cfg: PPOConfig, aux: bool 
 # ---- trainer -------------------------------------------------------------------------------------
 
 _RESUME_FREE = {"updates", "checkpoint_every", "compile",   # may differ when resuming
-                "games_per_update", "minibatch"}         # throughput knobs, same objective
+                "games_per_update", "minibatch",         # throughput knobs, same objective
+                "compute_dtype"}
 
 
 class PPOTrainer:
@@ -192,6 +198,7 @@ class PPOTrainer:
         if graph_cfg is None and net is None:
             raise ValueError("graph_cfg is required for a new run")
         self.net = net or M.GraphNet(graph_cfg, seed=config.seed)
+        set_compute_dtype(self.net, config.compute_dtype)
         self.graph_cfg = self.net.cfg
         self.tables = tables or PolicyTables.from_engine(self.graph_cfg)
         self.aux = config.aux_coef > 0 and self.graph_cfg.aux_heads
@@ -319,6 +326,9 @@ class PPOTrainer:
         data = {"x": mx.array(r.x), "mask": mx.array(r.mask), "phase": mx.array(r.phase.astype(np.int32)),
                 "type": mx.array(r.type.astype(np.int32)), "arg": mx.array(r.arg.astype(np.int32)),
                 "logp": mx.array(r.logp), "adv": mx.array(prep["adv"]), "vtarget": mx.array(prep["vtarget"])}
+        if self.net.compute_dtype is not None:       # what the net casts it to anyway, at half the size
+            data["x"] = data["x"].astype(self.net.compute_dtype)
+            mx.eval(data["x"])
         for k in AUX_KEYS if self.aux else ():
             data[k] = mx.array(r.extra[k])
         nb = -(-n // bsz)

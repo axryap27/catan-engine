@@ -40,6 +40,7 @@ from functools import partial
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
+from mlx.utils import tree_flatten, tree_map
 
 from catan_rl.graphnet import AUX_WEIGHTS, GraphConfig, GraphInputs
 
@@ -169,6 +170,34 @@ def _as_batch(batch: dict) -> dict:
     return out
 
 
+def set_compute_dtype(net, name: str) -> None:
+    """Runs net's forward and backward in `name` ("float32" or "float16"); its parameters, outputs
+    and gradients stay float32 (GraphNet.outputs)."""
+    if name not in ("float32", "float16"):
+        raise ValueError(f"compute_dtype {name!r}: want float32 or float16")
+    net.compute_dtype = mx.float16 if name == "float16" else None
+
+
+def guarded_update(net, optimizer, grads) -> mx.array:
+    """optimizer.update(net, grads) unless a gradient is not finite (a float16 overflow): then
+    the weights and the optimizer's state stay as they are. Returns 1.0 if skipped, else 0.0."""
+    ok = mx.all(mx.stack([mx.isfinite(g).all() for _, g in tree_flatten(grads)]))
+    params, state = net.trainable_parameters(), tree_map(lambda v: v, optimizer.state)
+    optimizer.update(net, grads)
+    net.update(tree_map(lambda new, old: mx.where(ok, new, old), net.trainable_parameters(), params))
+
+    # In place: a compiled step has captured the state's own dicts. Over old's entries: the first
+    # update after loading a state appends empty ones for layers without parameters.
+    def restore(live, old):
+        for k in old if isinstance(old, dict) else range(len(old)):
+            if isinstance(live[k], mx.array):
+                live[k] = mx.where(ok, live[k], old[k])
+            else:
+                restore(live[k], old[k])
+    restore(optimizer.state, state)
+    return 1.0 - ok.astype(mx.float32)
+
+
 def make_train_step(net, optimizer, tables: PolicyTables, cfg: LossConfig | None = None,
                     aux: bool = True, compile: bool = True, max_grad_norm: float | None = 1.0):
     """Returns step(batch) -> dict[str, float]: one update of `net` with `optimizer` (an
@@ -191,7 +220,10 @@ def make_train_step(net, optimizer, tables: PolicyTables, cfg: LossConfig | None
         if max_grad_norm is not None:
             grads, norm = optim.clip_grad_norm(grads, max_grad_norm)
             metrics["grad_norm"] = norm
-        optimizer.update(net, grads)
+        if net.compute_dtype is not None:
+            metrics["skipped"] = guarded_update(net, optimizer, grads)
+        else:
+            optimizer.update(net, grads)
         return metrics
 
     if compile:

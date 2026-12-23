@@ -303,6 +303,30 @@ def test_resume_is_bit_exact(tmp_path):
         make_trainer(tmp_path / "b", 4, seed=1)
 
 
+def test_half_precision_trainer(tmp_path):
+    """compute_dtype float16: float32 weights, Adam state and export; no skipped steps; exact
+    resume; and a float32 run (or one saved before the setting existed) can be continued in it."""
+    straight = make_trainer(tmp_path / "a", 4, compute_dtype="float16")
+    straight.run()
+    make_trainer(tmp_path / "b", 2, compute_dtype="float16").run()
+    second = make_trainer(tmp_path / "b", 4, compute_dtype="float16")
+    second.run()
+    sa, sb = state_arrays(straight), state_arrays(second)
+    for k in sa:
+        assert sa[k].dtype != np.float16 and np.array_equal(sa[k], sb[k]), k
+    rows = [json.loads(ln) for ln in (tmp_path / "a" / "metrics.jsonl").read_text().splitlines()]
+    assert all(r["skipped"] == 0 and np.isfinite(r["loss"]) for r in rows)
+    full = make_trainer(tmp_path / "c", 2)
+    assert full.net.compute_dtype is None
+    full.run()
+    saved = dataclasses.asdict(full.config)
+    del saved["compute_dtype"]
+    PPO._check_resume(full.config, saved)
+    cont = make_trainer(tmp_path / "c", 3, compute_dtype="float16")
+    assert cont.update_count == 2 and cont.net.compute_dtype == mx.float16
+    cont.run()
+
+
 def test_lr_schedule_and_entropy_schedule():
     c = PPO.PPOConfig(lr=1e-3, lr_final=1e-4, lr_decay_updates=10, ent_start=.01, ent_end=.003, ent_decay_updates=10)
     assert c.lr_at(0) == pytest.approx(1e-3) and c.lr_at(10) == pytest.approx(1e-4)
