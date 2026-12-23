@@ -158,6 +158,29 @@ TEST_CASE("evaluator: GraphEvaluator is encode_graph + GraphNet in encode.h's la
     const gt::File fo = gt::random_file(old, 2);
     const GraphNet stale = GraphNet::parse(fo.bytes.data(), fo.bytes.size());
     CHECK_THROWS_AS(GraphEvaluator(stale), invalid_argument);
+    // A version 1 net is refused by name of its version, or on request fed version 1 features.
+    gt::Spec v1 = graph_spec();
+    v1.feature_version = 1;
+    v1.fg = GRAPH_V1_GLOBAL_FEATURES;
+    const gt::File f1 = gt::random_file(v1, 2);
+    const GraphNet first = GraphNet::parse(f1.bytes.data(), f1.bytes.size());
+    try {
+        const GraphEvaluator refused(first);
+        FAIL("a version 1 net was accepted");
+    } catch (const invalid_argument& e) {
+        CHECK(string(e.what()).find("features version 1") != string::npos);
+    }
+    const GraphEvaluator legacy(first, true);
+    REQUIRE(legacy.input_bytes() == sizeof(float) * GRAPH_V1_INPUT_SIZE);
+    for (int i = 0; i < n; ++i) {
+        vector<float> x2(GRAPH_INPUT_SIZE), want(GRAPH_V1_INPUT_SIZE), got(GRAPH_V1_INPUT_SIZE);
+        ev.encode_input(pos[i], x2.data());
+        graph_features_v1(x2.data(), want.data());
+        legacy.encode_input(pos[i], got.data());
+        REQUIRE(got == want);
+    }
+    CHECK_THROWS_AS(GraphEvaluator(stale, true), invalid_argument);
+    CHECK(GraphEvaluator(net, true).input_bytes() == ev.input_bytes());
     // A net with encode.h's 225-entry layout works too.
     const GraphNet wide = graph_net(4, false);
     CHECK(GraphEvaluator(wide).mask_layout().identity());

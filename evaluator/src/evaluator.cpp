@@ -45,30 +45,42 @@ void ObsEvaluator::forward(const void* inputs, int n, const uint8_t*, float* log
     }
 }
 
-GraphEvaluator::GraphEvaluator(const GraphNet& net) : net_(net) {
+GraphEvaluator::GraphEvaluator(const GraphNet& net, bool accept_v1)
+    : net_(net), v1_(accept_v1 && net.config().feature_version == 1) {
     const GraphNetConfig& c = net.config();
+    if (!v1_ && c.feature_version != 0 && c.feature_version != GRAPH_FEATURE_VERSION) {
+        throw invalid_argument("GraphEvaluator: the net was trained on graph features version " +
+                               to_string(c.feature_version) + ", the encoder writes version " +
+                               to_string(GRAPH_FEATURE_VERSION) +
+                               " (tools/convert_graph_v1.py converts version 1 nets)");
+    }
+    const int global = v1_ ? GRAPH_V1_GLOBAL_FEATURES : GRAPH_GLOBAL_FEATURES;
     if (c.corner_features != GRAPH_CORNER_FEATURES || c.edge_features != GRAPH_EDGE_FEATURES ||
-        c.tile_features != GRAPH_TILE_FEATURES || c.global_features != GRAPH_GLOBAL_FEATURES) {
+        c.tile_features != GRAPH_TILE_FEATURES || c.global_features != global) {
         throw invalid_argument(
             "GraphEvaluator: the net reads " + to_string(c.corner_features) + "/" +
             to_string(c.edge_features) + "/" + to_string(c.tile_features) + "/" +
-            to_string(c.global_features) + " features, the graph encoder writes " +
+            to_string(c.global_features) + " features, version " +
+            to_string(v1_ ? 1 : GRAPH_FEATURE_VERSION) + " of the graph encoder has " +
             to_string(GRAPH_CORNER_FEATURES) + "/" + to_string(GRAPH_EDGE_FEATURES) + "/" +
-            to_string(GRAPH_TILE_FEATURES) + "/" + to_string(GRAPH_GLOBAL_FEATURES));
-    }
-    if (c.feature_version != 0 && c.feature_version != GRAPH_FEATURE_VERSION) {
-        throw invalid_argument("GraphEvaluator: the net was trained on graph features version " +
-                               to_string(c.feature_version) + ", the encoder writes version " +
-                               to_string(GRAPH_FEATURE_VERSION));
+            to_string(GRAPH_TILE_FEATURES) + "/" + to_string(global));
     }
     vector<pair<string, int>> sections;
     for (const auto& s : c.sections) sections.emplace_back(s.name, s.size);
     layout_ = MaskLayout::from_sections(sections);
 }
 
-size_t GraphEvaluator::input_bytes() const { return sizeof(float) * GRAPH_INPUT_SIZE; }
+size_t GraphEvaluator::input_bytes() const {
+    return sizeof(float) * (v1_ ? GRAPH_V1_INPUT_SIZE : GRAPH_INPUT_SIZE);
+}
 
 void GraphEvaluator::encode_input(const EvalPosition& p, void* input) const {
+    if (v1_) {
+        array<float, GRAPH_INPUT_SIZE> x;
+        encode_graph(*p.board, *p.state, *p.belief, p.seat, x.data());
+        graph_features_v1(x.data(), static_cast<float*>(input));
+        return;
+    }
     encode_graph(*p.board, *p.state, *p.belief, p.seat, static_cast<float*>(input));
 }
 

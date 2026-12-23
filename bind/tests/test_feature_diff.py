@@ -17,12 +17,11 @@ ROOT = Path(__file__).resolve().parents[2]
 # Mapped features known to differ, and why (notes/feature-diff.md).
 KNOWN = {
     "glob.last_roll",        # theirs keeps the previous turn's roll until the next roll
-    "glob.setup_step",       # ours: 8 setup steps in a 4-wide block (overflows); theirs: 4 rounds
-    "glob.i_roll_next",      # ours: seat 1 told it rolls next during setup
     "glob.free_roads",       # theirs: stale count after road building ends early
 }
 MAY_DIFFER = {               # rare: the belief's extra condition (op VP at their last turn end)
     "glob.op_dev_exp", "glob.draw_odds", "glob.op_vp_exp", "glob.op_near (win_in1/2)",
+    "glob.vp_gain_op",
 }
 
 
@@ -48,7 +47,10 @@ def test_graph_features_match_the_reference_encoder():
     differing = {k for k, s in out["stats"].items() if s["differ"]}
     assert differing - KNOWN - MAY_DIFFER == set(), out["stats"]
     assert KNOWN <= differing, KNOWN - differing
-    # The setup-step and roller mismatches are exactly where expected.
-    assert set(out["stats"]["glob.i_roll_next"]["by_tag"]) <= {"phase:SETUP", "stage:setup", "seat:1"}
-    assert set(out["stats"]["glob.setup_step"]["by_tag"]) <= {"phase:SETUP", "stage:setup",
-                                                              "seat:0", "seat:1"}
+    # Version 2's additions are compared, on positions where they are nonzero.
+    for name in ("setup_step", "i_roll_next", "vp_gain_me", "vp_gain_op", "played_me (non-knight)",
+                 "played_op (non-knight)"):
+        assert out["stats"]["glob." + name]["n"] == n, name
+    for name in ("vp_gain_me", "vp_gain_op"):
+        assert sum(c for v, c in out["extra"][name].items() if v != "0.0") > n // 50, name
+    assert out["extra"]["played_non_knight"]["both players played the same type"] > 0

@@ -234,3 +234,27 @@ def test_our_players_ignore_the_opponents_dev_card(net_path):
         g2.step(*m2)
         checked += 1
     assert checked >= 2
+
+
+def test_a_version_1_net_plays_a_version_2_net(net_path, tmp_path):
+    """A net of graph feature version 1 meets its version 2 conversion: both get their own
+    features, and they play the same moves outside seat 1's setup, so from equal positions."""
+    from catan_rl import graph_versions as V
+    torch.manual_seed(4)
+    net = G.GraphNet(G.GraphConfig(**V.V1_SIZES, width=16, hidden=16, global_width=16, head=16, depth=2))
+    old, new = tmp_path / "v1.bin", tmp_path / "v2.bin"
+    old.write_bytes(GX.to_bytes(net.eval(), 1))
+    new.write_bytes(V.convert_bin(old.read_bytes()))
+    ctx = H.Context(f"ours:{old}", f"ours:{new}", None)
+    a, b = ctx.players["A"], ctx.players["B"]
+    g = ce.Game(3, variant="dcog1v1")
+    same = 0
+    while not g.done and g.ply < 1500:
+        move = a.choose(g, 0)
+        if not (g.phase == ce.Phase.SETUP and g.decider == 1):
+            assert b.choose(g, 0) == move
+            same += 1
+        g.step(*(move if g.ply % 3 else g.greedy_action()))
+    assert same > 100
+    r = H.play_game(ctx, 1, 0)
+    assert r["winner_seat"] in (0, 1, None) and r["decisions_a"] > 0 and r["decisions_b"] > 0

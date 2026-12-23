@@ -409,17 +409,124 @@ TEST_CASE("graph encoder: a hand-built position", "[graph]") {
     }
 }
 
+TEST_CASE("graph encoder: vp_gain", "[graph]") {
+    const Board board = standard_board(Variant::DCOG_1V1);
+    GameState s = initial_state(board);
+    s.pub.phase = Phase::MAIN;
+    s.pub.setup_step = static_cast<uint8_t>(setup_steps(2));
+    place_settlement(s, 0, 0);
+    place_road(s, 0, edge_between(0, 3));
+    place_settlement(s, 1, 40);
+    refresh_awards(s);
+    set_main(s, 0);
+    const auto gain = [&](const GameState& at, BeliefState b, uint8_t o, int k) {
+        for (int i = 0; i < 2; ++i) {
+            for (int t = 0; t < 2; ++t) b.hand[i][t] = {at.hid.hands[t], 0};
+        }
+        return glob(encode_of(board, at, b, o), k) * 5;
+    };
+    const BeliefState none = initial_belief();
+    const auto hand = [&](GameState at, uint8_t p, array<uint8_t, NUM_RES> cards) {
+        for (int r = 0; r < NUM_RES; ++r) {
+            at.pub.bank[r] = static_cast<uint8_t>(at.pub.bank[r] - cards[r]);
+            at.pub.hand_size[p] = static_cast<uint8_t>(at.pub.hand_size[p] + cards[r]);
+        }
+        at.hid.hands[p] = cards;
+        return at;
+    };
+    const auto sum = [](const array<uint8_t, NUM_RES>& a, const array<uint8_t, NUM_RES>& b) {
+        array<uint8_t, NUM_RES> out = a;
+        for (int r = 0; r < NUM_RES; ++r) out[r] = static_cast<uint8_t>(out[r] + b[r]);
+        return out;
+    };
+    CHECK(gain(s, none, 0, GG_VP_GAIN_ME) == 0);
+    // A city; the same hand seen as the opponent's (hands are common knowledge here).
+    const GameState city = hand(s, 0, CITY_COST);
+    CHECK(close(gain(city, none, 0, GG_VP_GAIN_ME), 1));
+    CHECK(close(gain(city, none, 1, GG_VP_GAIN_OP), 1));
+    CHECK(gain(city, none, 1, GG_VP_GAIN_ME) == 0);
+    // Vertex 3 is next to my settlement: a new one needs a road first, so the cards of a
+    // settlement alone gain nothing.
+    CHECK(gain(hand(s, 0, SETTLEMENT_COST), none, 0, GG_VP_GAIN_ME) == 0);
+    const array<uint8_t, NUM_RES> spot = sum(SETTLEMENT_COST, ROAD_COST);
+    CHECK(close(gain(hand(s, 0, spot), none, 0, GG_VP_GAIN_ME), 1));
+    // Together with a city.
+    CHECK(close(gain(hand(s, 0, sum(spot, CITY_COST)), none, 0, GG_VP_GAIN_ME), 2));
+    // One city only: one settlement on the board.
+    CHECK(close(gain(hand(s, 0, sum(CITY_COST, CITY_COST)), none, 0, GG_VP_GAIN_ME), 1));
+    // Bank trades at 4:1, but not of a resource received from the bank this turn.
+    array<uint8_t, NUM_RES> trade{};
+    trade[idx(Resource::ORE)] = 3;
+    trade[idx(Resource::GRAIN)] = 1;
+    trade[idx(Resource::LUMBER)] = 4;
+    GameState t = hand(s, 0, trade);
+    CHECK(close(gain(t, none, 0, GG_VP_GAIN_ME), 1));
+    t.pub.traded_for = 1u << idx(Resource::LUMBER);
+    CHECK(gain(t, none, 0, GG_VP_GAIN_ME) == 0);
+    CHECK(gain(t, none, 1, GG_VP_GAIN_OP) == 0);
+
+    // Largest army: two knights played, a third in hand.
+    constexpr int K = idx(DevCard::KNIGHT);
+    GameState a = s;
+    BeliefState b = none;
+    a.pub.knights_played[0] = 2;
+    b.dev_played[K] = b.dev_played_by[0][K] = 2;
+    a.hid.dev_held[0][K] = 1;
+    a.pub.dev_count[0] = 1;
+    a.hid.dev_deck[K] = static_cast<uint8_t>(a.hid.dev_deck[K] - 3);
+    a.pub.dev_deck_remaining = static_cast<uint8_t>(a.pub.dev_deck_remaining - 3);
+    CHECK(close(gain(a, b, 0, GG_VP_GAIN_ME), 2));
+    // The opponent only knows the odds: one card out of 12 knights and 11 others.
+    CHECK(close(gain(a, b, 1, GG_VP_GAIN_OP), 2 * 12 / 23.0));
+    GameState used = a;
+    used.pub.played_dev_this_turn = 1;
+    CHECK(gain(used, b, 0, GG_VP_GAIN_ME) == 0);
+    CHECK(gain(used, b, 1, GG_VP_GAIN_OP) == 0);
+    GameState fresh = a;  // bought this turn: not playable yet
+    fresh.hid.dev_bought_this_turn[K] = 1;
+    CHECK(gain(fresh, b, 0, GG_VP_GAIN_ME) == 0);
+
+    // Longest road: a fifth road in a row takes it.
+    GameState r = s;
+    clear_board(r);
+    const Topology& topo = topology();
+    // Four roads along the first coastline path found from vertex 0.
+    vector<int> path = {0};
+    for (int n = 0; n < 4; ++n) {
+        for (uint8_t w : topo.vertex_vertices[path.back()]) {
+            if (w == NONE || ranges::find(path, w) != path.end()) continue;
+            place_road(r, 0, edge_between(static_cast<uint8_t>(path.back()), w));
+            path.push_back(w);
+            break;
+        }
+    }
+    refresh_awards(r);
+    REQUIRE(r.pub.road_len[0] == 4);
+    CHECK(close(gain(hand(r, 0, ROAD_COST), none, 0, GG_VP_GAIN_ME), 2));
+    r.pub.road_len[1] = 0;
+    CHECK(gain(r, none, 0, GG_VP_GAIN_ME) == 0);  // no cards for the road
+}
+
 // ---- random games: contract, references, leaks ----------------------------------------------
 
 TEST_CASE("graph encoder: random dcog games against the references", "[graph][random]") {
     const int games = env_int("CATAN_GRAPH_GAMES", 24);
     Failures f;
-    int64_t points = 0, gains_checked = 0, cuts = 0;
+    int64_t points = 0, gains_checked = 0, cuts = 0, plays = 0, gains_seen = 0;
     for (int gi = 0; gi < games && f.ok(); ++gi) {
         const uint64_t seed = 5000 + static_cast<uint64_t>(gi);
         const Board board = dcog_board(seed);
+        // Dev cards played, from the cards that leave each hand.
+        array<array<int, NUM_DEV>, 2> played{};
+        array<array<uint8_t, NUM_DEV>, 2> held{};
         play_dcog(board, seed, [&](const GameState& s, const BeliefState& b, const Decision& d) {
             if (!f.ok()) return;
+            for (int p = 0; p < 2; ++p) {
+                for (int c = 0; c < NUM_DEV; ++c) {
+                    played[p][c] += max(0, held[p][c] - s.hid.dev_held[p][c]);
+                }
+                held[p] = s.hid.dev_held[p];
+            }
             // The claim the opponent-hand feature rests on.
             for (int o = 0; o < 2; ++o) {
                 for (int t = 0; t < 2; ++t) {
@@ -444,6 +551,34 @@ TEST_CASE("graph encoder: random dcog games against the references", "[graph][ra
                 const auto one_hot = [&](float total, const char* what) {
                     if (total != 1) f.fail(string(what) + " not one-hot " + at);
                 };
+                // The setup's features are confined to it, and exchange_give to its phase.
+                {
+                    const bool in_setup = pub.phase == Phase::SETUP;
+                    for (int k = 0; k < setup_steps(2); ++k) {
+                        if (glob(x, GG_SETUP_STEP + k) != (in_setup && pub.setup_step == k)) {
+                            f.fail("setup_step " + at);
+                        }
+                    }
+                    for (int r = 0; r < NUM_RES; ++r) {
+                        const bool given = pub.phase == Phase::EXCHANGE_RECV && pub.exchange_give == r;
+                        if (glob(x, GG_EXCHANGE_GIVE + r) != given) f.fail("exchange_give " + at);
+                    }
+                    const uint8_t roller = in_setup ? 0 : next_roller(board, pub);
+                    if (glob(x, GG_I_ROLL_NEXT) != (roller == me)) f.fail("i_roll_next " + at);
+                    if (in_setup && (glob(x, GG_VP_GAIN_ME) != 0 || glob(x, GG_VP_GAIN_OP) != 0)) {
+                        f.fail("vp_gain in setup " + at);
+                    }
+                }
+                for (int k = 0; k < 3; ++k) {
+                    const int c = array{idx(DevCard::ROAD_BUILDING), idx(DevCard::YEAR_OF_PLENTY),
+                                        idx(DevCard::MONOPOLY)}[k];
+                    plays += played[me][c];
+                    if (glob(x, GG_PLAYED_ME + k) != played[me][c] / 5.0f ||
+                        glob(x, GG_PLAYED_OP + k) != played[op][c] / 5.0f) {
+                        f.fail("played " + at);
+                    }
+                }
+                gains_seen += glob(x, GG_VP_GAIN_ME) > 0;
                 // Distances, settle_ok and buildable roads against the references and the engine.
                 const array<int, NUM_VERTICES> dist[2] = {reference_dist(pub, me),
                                                           reference_dist(pub, op)};
@@ -571,6 +706,8 @@ TEST_CASE("graph encoder: random dcog games against the references", "[graph][ra
     CHECK(points > 1000);
     CHECK(gains_checked > 1000);
     CHECK(cuts > 0);
+    CHECK(plays > 0);
+    CHECK(gains_seen > 0);
 }
 
 TEST_CASE("graph encoder: resampling hidden cards changes nothing", "[graph][leak]") {
@@ -683,22 +820,23 @@ uint64_t fnv(uint64_t h, const void* data, size_t n) {
 struct Golden {
     uint64_t seed;
     uint64_t hash;
+    uint64_t hash_v1;  // of graph_features_v1: the hash version 1's encoder had
     uint16_t ply;
 };
 
 constexpr array<Golden, 2> GRAPH_GOLDENS = {{
-    {3, 0xa65fe469ae8b4679ull, 625},
-    {10, 0x476898bb931d95e3ull, 542},
+    {3, 0xa3b6b2d27ed58ebcull, 0xa65fe469ae8b4679ull, 625},
+    {10, 0x7531b39bd3dffa76ull, 0x476898bb931d95e3ull, 542},
 }};
 
 }  // namespace
 
 TEST_CASE("golden: graph features of whole dcog games are pinned", "[graph][golden]") {
-    STATIC_CHECK(GRAPH_FEATURE_VERSION == 1);  // the hashes below are this version's
+    STATIC_CHECK(GRAPH_FEATURE_VERSION == 2);  // the hashes below are this version's
     const bool print = getenv("CATAN_GRAPH_GOLDEN_PRINT") != nullptr;
     for (const Golden& g : GRAPH_GOLDENS) {
         const Board board = dcog_board(g.seed);
-        uint64_t h = 0xCBF29CE484222325ull;
+        uint64_t h = 0xCBF29CE484222325ull, h1 = h;
         uint16_t ply = 0;
         play_dcog(board, g.seed, [&](const GameState& s, const BeliefState& b, const Decision& d) {
             ply = s.pub.ply;
@@ -706,18 +844,24 @@ TEST_CASE("golden: graph features of whole dcog games are pinned", "[graph][gold
             uint8_t m[GRAPH_MASK_SIZE];
             encode_graph_mask(d, m);
             h = fnv(h, m, sizeof m);
+            h1 = fnv(h1, m, sizeof m);
             for (uint8_t o = 0; o < 2; ++o) {
                 const Features x = encode_of(board, s, b, o);
                 h = fnv(h, x.data(), x.size() * sizeof(float));
+                Features v1(GRAPH_V1_INPUT_SIZE, numeric_limits<float>::quiet_NaN());
+                graph_features_v1(x.data(), v1.data());
+                h1 = fnv(h1, v1.data(), v1.size() * sizeof(float));
             }
         });
         if (print) {
-            printf("    {%llu, 0x%016llxull, %u},\n", static_cast<unsigned long long>(g.seed),
-                   static_cast<unsigned long long>(h), ply);
+            printf("    {%llu, 0x%016llxull, 0x%016llxull, %u},\n",
+                   static_cast<unsigned long long>(g.seed), static_cast<unsigned long long>(h),
+                   static_cast<unsigned long long>(h1), ply);
         }
         INFO("seed " << g.seed);
         CHECK(ply == g.ply);
         CHECK(h == g.hash);
+        CHECK(h1 == g.hash_v1);
     }
 }
 

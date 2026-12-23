@@ -336,7 +336,10 @@ void observe(BeliefState& b, [[maybe_unused]] const PublicState& after, const Ev
                     k = static_cast<uint8_t>(k + e.b);
                 }
                 break;
-            case EventType::DEV_PLAYED: ++b.dev_played[e.a]; break;
+            case EventType::DEV_PLAYED:
+                ++b.dev_played[e.a];
+                ++b.dev_played_by[e.player][e.a];
+                break;
             case EventType::DEV_BOUGHT: ++b.bought_this_turn; break;
             case EventType::TURN_ENDED:
                 b.vp_at_turn_end[e.player] = after.public_vp[e.player];
@@ -388,6 +391,14 @@ const char* belief_violation(const Board& board, const BeliefState& b, const Gam
         int n = b.dev_played[c] + hid.dev_deck[c];
         for (int p = 0; p < NUM_PLAYERS; ++p) n += hid.dev_held[p][c];
         if (n != DEV_DECK_COUNTS[c]) return "dev_played mismatch";
+        int by = 0;
+        for (int p = 0; p < NUM_PLAYERS; ++p) by += b.dev_played_by[p][c];
+        if (by != b.dev_played[c]) return "dev_played_by mismatch";
+    }
+    for (int p = 0; p < NUM_PLAYERS; ++p) {
+        if (b.dev_played_by[p][idx(DevCard::KNIGHT)] != pub.knights_played[p]) {
+            return "dev_played_by knights mismatch";
+        }
     }
     // At the turn cap the game ends inside END_TURN, before the hidden counter is reset.
     if (pub.phase != Phase::TERMINAL) {

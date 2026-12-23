@@ -103,10 +103,11 @@ private:
 
 // encode_graph() + a GraphNet. The constructor checks that the net reads this encoder's
 // features: std::invalid_argument for other feature widths, a feature_version other than 0
-// (unset) and GRAPH_FEATURE_VERSION, or mask sections MaskLayout cannot map.
+// (unset) and GRAPH_FEATURE_VERSION, or mask sections MaskLayout cannot map. With accept_v1 a net
+// whose feature_version is 1 is accepted too and reads graph_features_v1 of every position.
 class GraphEvaluator final : public PositionEvaluator {
 public:
-    explicit GraphEvaluator(const GraphNet& net);
+    explicit GraphEvaluator(const GraphNet& net, bool accept_v1 = false);
     bool has_value() const override { return true; }
     InputKind input_kind() const override { return InputKind::GRAPH; }
     size_t input_bytes() const override;
@@ -118,6 +119,7 @@ public:
 
 private:
     const GraphNet& net_;
+    bool v1_;  // the net reads version 1 features
     MaskLayout layout_;
 };
 

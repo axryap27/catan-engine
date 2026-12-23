@@ -134,6 +134,14 @@ def _phase_ours(t):
     return out
 
 
+def _setup_step_ours(t):
+    # Their round r and phase (0 setup_settle, 1 setup_road) -> our step 2 r + (1 for the road).
+    out = np.zeros(8, np.float32)
+    if t["setup_step"].any():
+        out[2 * int(np.argmax(t["setup_step"])) + int(t["phase"][1] > 0)] = 1
+    return out
+
+
 def G(label, ours, theirs, note=""):
     return (label, ours, theirs, note)
 
@@ -185,7 +193,9 @@ GLOBAL_MAP = [
     G("roll_me", [("roll_me", None)], lambda t: t["roll_me"]),
     G("roll_op", [("roll_op", None)], lambda t: t["roll_op"]),
     G("protected", [("protected", None)], lambda t: np.concatenate([t["prot_me"], t["prot_op"]])),
-    G("setup_step", [("setup_step", None)], lambda t: t["setup_step"]),
+    G("setup_step", [("setup_step", None)], _setup_step_ours,
+      "ours: settlement and road of each round are steps; theirs: the round, with their phase "
+      "telling settlement from road"),
     G("traded_for", [("traded_for", None)], lambda t: t["traded_me"],
       "ours: the current player's; theirs: mine (equal when I decide on my turn; theirs is "
       "cleared at my turn end, so it is 0 on op's turn too)"),
@@ -221,8 +231,15 @@ GLOBAL_MAP = [
     G("op_vp_exp", [("op_vp_exp", None)], lambda t: t["opp_vp_exp"], "same belief difference"),
     G("op_near (win_in1/2)", [("op_near", None)],
       lambda t: np.concatenate([t["opp_win_in1"], t["opp_win_in2"]]), "same belief difference"),
+    G("vp_gain_me", [("vp_gain_me", None)], lambda t: t["vp_gain_me"]),
+    G("vp_gain_op", [("vp_gain_op", None)], lambda t: t["vp_gain_op"],
+      "same belief difference (P(op holds a knight))"),
+    G("played_me (non-knight)", [("played_me", None)], lambda t: t["played_me"][2:5],
+      "road building, year of plenty, monopoly; knights are in 'knights me/op', and neither "
+      "engine plays VP cards"),
+    G("played_op (non-knight)", [("played_op", None)], lambda t: t["played_op"][2:5], "as played_me"),
 ]
-GLOBAL_THEIRS_ONLY = ["balanced", "played_me", "played_op", "vp_gain_me", "vp_gain_op"]
+GLOBAL_THEIRS_ONLY = ["balanced"]
 GLOBAL_OURS_ONLY = ["dev_new_op", "actions", "yop", "exchange_give", "discard_floor", "op_vp_card"]
 
 
@@ -427,12 +444,10 @@ def run(lib, positions, first_seed, keep_prob, k_examples, log=print):
                 o[0] += 1
                 o[1] += bool(np.abs(v).max() > TOL)
                 o[2] = max(o[2], float(np.abs(v).max()))
-            # What the missing per-player played counts would tell: positions where some
-            # non-knight type has been played (our total cannot say by whom), and where both
-            # players played that type.
+            # Coverage of the per-player played counts and vp_gain.
             pm, po = tgl["played_me"] * 5, tgl["played_op"] * 5
             if (pm[1:] + po[1:]).sum() > 0:
-                extra["played_non_knight"]["any played (split unknown to ours)"] += 1
+                extra["played_non_knight"]["any played"] += 1
                 if ((pm[1:] > 0) & (po[1:] > 0)).any():
                     extra["played_non_knight"]["both players played the same type"] += 1
             vg = np.concatenate([tgl["vp_gain_me"], tgl["vp_gain_op"]]) * 5

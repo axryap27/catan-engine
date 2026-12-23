@@ -301,6 +301,11 @@ TEST_CASE("dev card and turn bookkeeping", "[belief]") {
     observe(b, pub, ev);
     CHECK(b.bought_this_turn == 2);
     CHECK(b.dev_played[idx(DevCard::MONOPOLY)] == 1);
+    for (int p = 0; p < NUM_PLAYERS; ++p) {
+        for (int c = 0; c < NUM_DEV; ++c) {
+            CHECK(b.dev_played_by[p][c] == (p == 2 && c == idx(DevCard::MONOPOLY)));
+        }
+    }
     observe(b, pub, one(Event{EventType::TURN_ENDED, 2, NONE, 0, 0}));
     CHECK(b.bought_this_turn == 0);
     CHECK(b.vp_at_turn_end == array<uint8_t, NUM_PLAYERS>{0, 0, 5, 0});

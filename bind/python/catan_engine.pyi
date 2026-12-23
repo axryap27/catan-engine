@@ -409,8 +409,8 @@ GRAPH_FEATURE_VERSION: int  # version of encode_graph's features (graphnet_expor
 GRAPH_CORNER_FEATURES: int  # 38
 GRAPH_EDGE_FEATURES: int  # 8
 GRAPH_TILE_FEATURES: int  # 28
-GRAPH_GLOBAL_FEATURES: int  # 242
-GRAPH_INPUT_SIZE: int  # 54 * 38 + 72 * 8 + 19 * 28 + 242 = 3402
+GRAPH_GLOBAL_FEATURES: int  # 254
+GRAPH_INPUT_SIZE: int  # 54 * 38 + 72 * 8 + 19 * 28 + 254 = 3414
 # The four sizes as graphnet.GraphConfig keywords: GraphConfig(**GRAPH_SIZES, ...).
 GRAPH_SIZES: dict[str, int]
 # "corner" | "edge" | "tile" | "global" -> [(group name, offset in the row, width)], in order.
@@ -468,12 +468,14 @@ class GraphPlayer:
     sampled outcome per simulation; "auto": exact in 2-player games). Reads only what
     the decider may know (encode_graph; the search copies out the public state, its own cards
     and its own belief), so the true Game can be passed. Keeps per-player counters and scratch:
-    one per thread. ValueError for bad settings or a net that does not read encode_graph."""
+    one per thread. ValueError for bad settings or a net that does not read encode_graph (one of
+    another feature version); with legacy_features a version 1 net is accepted and given the
+    version 1 features of each position."""
 
     def __init__(self, net: GraphNet, simulations: int = 0, sample: bool = False,
                  determinizations: int = 8, c_puct: float = 0.05, temperature: float = 0.0,
                  opponents: str = "network", leaf: str = "value", values: str = "auto",
-                 chance: str = "auto") -> None: ...
+                 chance: str = "auto", legacy_features: bool = False) -> None: ...
     def choose(self, game: Game, rng: int = 0) -> tuple[int, int]:
         """(type, arg) for game's decider; rng seeds the search or the sampled move (forced
         decisions are returned without a forward pass). ValueError unless a player is to act

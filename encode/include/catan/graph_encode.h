@@ -49,14 +49,19 @@
 //   pips        dice combinations out of 36 that roll a token (2, 12: 1; 6, 8: 5)
 //   level       a settlement counts 1, a city 2
 //   next roll   the roll after now: the current player's while they have not rolled this
-//               turn, else the next seat's (rules.h next_roller); its distribution is
+//               turn, else the next seat's (rules.h next_roller); seat 0's during the setup,
+//               which ends with seat 0 to roll; its distribution is
 //               dice_distribution(board, pub, roller) (balanced dice: depends on who rolls)
 //   road length longest trail of a player's roads, an opponent's building blocking passage (the
 //               rules' longest road); "gain" and "cut" are exact recomputations
 
 namespace catan {
 
-inline constexpr uint32_t GRAPH_FEATURE_VERSION = 1;
+// Version 2 (from 1): setup_step is 8 wide (version 1 gave it 4 columns, so steps 4..7 landed in
+// exchange_give[0..3]); i_roll_next is seat 0's during the setup (version 1: the placer's);
+// vp_gain_me/op and played_me/op were added at the end. graph_features_v1 below turns version 2
+// features into version 1's; train/catan_rl/graph_versions.py converts networks and data.
+inline constexpr uint32_t GRAPH_FEATURE_VERSION = 2;
 
 // ---- corner [54][GRAPH_CORNER_FEATURES] ------------------------------------------------------
 inline constexpr int GC_BUILDING = 0;     // 4: my settlement, my city, op settlement, op city
@@ -147,8 +152,10 @@ inline constexpr int GG_LAST_ROLL = GG_I_ROLL_NEXT + 1;       // 11: this turn's
 inline constexpr int GG_ROLL_ME = GG_LAST_ROLL + 11;          // 11: P(total 2..12) on my next roll
 inline constexpr int GG_ROLL_OP = GG_ROLL_ME + 11;            // 11: on op's next roll
 inline constexpr int GG_PROTECTED = GG_ROLL_OP + 11;          // 2: friendly robber protects me, op
-inline constexpr int GG_SETUP_STEP = GG_PROTECTED + 2;        // 4: setup step one-hot or none
-inline constexpr int GG_EXCHANGE_GIVE = GG_SETUP_STEP + 4;    // 5: EXCHANGE_RECV: resource given
+inline constexpr int GG_SETUP_STEP = GG_PROTECTED + 2;        // 8: setup step one-hot or none
+                                                              //   (settlement, road, ... in the
+                                                              //   order 0 0 1 1 1 1 0 0)
+inline constexpr int GG_EXCHANGE_GIVE = GG_SETUP_STEP + 8;    // 5: EXCHANGE_RECV: resource given
 inline constexpr int GG_DISCARD_FLOOR = GG_EXCHANGE_GIVE + 5; // 5: DISCARD: lowest resource
                                                               //   still allowed, one-hot or none
 inline constexpr int GG_TRADED_FOR = GG_DISCARD_FLOOR + 5;    // 5: received from the bank this
@@ -196,15 +203,25 @@ inline constexpr int GG_OP_VP_EXP = GG_DRAW_ODDS + 5;         // E[op true VP], 
 inline constexpr int GG_OP_VP_CARD = GG_OP_VP_EXP + 1;        // P(op holds a VP card)
 inline constexpr int GG_OP_NEAR = GG_OP_VP_CARD + 1;          // 2: P(op true VP >= vp_to_win - 1),
                                                               //   P(>= vp_to_win - 2)
-inline constexpr int GRAPH_GLOBAL_FEATURES = GG_OP_NEAR + 2;
-static_assert(GRAPH_GLOBAL_FEATURES == 242);
+// The most VP a player could gain now from the hand, bank trades included, /5: cities, up to two
+// settlements on spots their network touches, one more needing one road, longest road by one
+// road, all paid for together, plus 2 x P(they can play a knight now) if it would take largest
+// army (mine: known; op's: P(op holds one) under the belief above). 0 in the setup and at the end.
+inline constexpr int GG_VP_GAIN_ME = GG_OP_NEAR + 2;
+inline constexpr int GG_VP_GAIN_OP = GG_VP_GAIN_ME + 1;
+inline constexpr int GG_PLAYED_ME = GG_VP_GAIN_OP + 1;        // 3: Road Building, Year of Plenty,
+                                                              //   Monopoly cards I played, /5
+                                                              //   (knights: GG_KNIGHTS)
+inline constexpr int GG_PLAYED_OP = GG_PLAYED_ME + 3;         // 3: op played
+inline constexpr int GRAPH_GLOBAL_FEATURES = GG_PLAYED_OP + 3;
+static_assert(GRAPH_GLOBAL_FEATURES == 254);
 
 inline constexpr int GRAPH_CORNERS_AT = 0;
 inline constexpr int GRAPH_EDGES_AT = GRAPH_CORNERS_AT + NUM_VERTICES * GRAPH_CORNER_FEATURES;
 inline constexpr int GRAPH_TILES_AT = GRAPH_EDGES_AT + NUM_EDGES * GRAPH_EDGE_FEATURES;
 inline constexpr int GRAPH_GLOBAL_AT = GRAPH_TILES_AT + NUM_HEXES * GRAPH_TILE_FEATURES;
 inline constexpr int GRAPH_INPUT_SIZE = GRAPH_GLOBAL_AT + GRAPH_GLOBAL_FEATURES;
-static_assert(GRAPH_INPUT_SIZE == 3402);
+static_assert(GRAPH_INPUT_SIZE == 3414);
 
 // A named group of features within one entity's row (or the global row), for Python and tests.
 struct GraphFeatureGroup {
@@ -243,7 +260,7 @@ inline constexpr GraphFeatureGroup GRAPH_GLOBAL_GROUPS[] = {
     {"over_limit", GG_OVER_LIMIT, 2}, {"my_turn", GG_MY_TURN, 1}, {"first", GG_FIRST, 1},
     {"rolled", GG_ROLLED, 1}, {"i_roll_next", GG_I_ROLL_NEXT, 1},
     {"last_roll", GG_LAST_ROLL, 11}, {"roll_me", GG_ROLL_ME, 11}, {"roll_op", GG_ROLL_OP, 11},
-    {"protected", GG_PROTECTED, 2}, {"setup_step", GG_SETUP_STEP, 4},
+    {"protected", GG_PROTECTED, 2}, {"setup_step", GG_SETUP_STEP, 8},
     {"exchange_give", GG_EXCHANGE_GIVE, 5}, {"discard_floor", GG_DISCARD_FLOOR, 5},
     {"traded_for", GG_TRADED_FOR, 5}, {"prod_me", GG_PROD_ME, 5}, {"prod_op", GG_PROD_OP, 5},
     {"prod_raw_me", GG_PROD_RAW_ME, 5}, {"prod_raw_op", GG_PROD_RAW_OP, 5},
@@ -256,6 +273,8 @@ inline constexpr GraphFeatureGroup GRAPH_GLOBAL_GROUPS[] = {
     {"dice_cards", GG_DICE_CARDS, 1}, {"streak", GG_STREAK, 2}, {"sevens", GG_SEVENS, 2},
     {"op_dev_exp", GG_OP_DEV_EXP, 5}, {"draw_odds", GG_DRAW_ODDS, 5},
     {"op_vp_exp", GG_OP_VP_EXP, 1}, {"op_vp_card", GG_OP_VP_CARD, 1}, {"op_near", GG_OP_NEAR, 2},
+    {"vp_gain_me", GG_VP_GAIN_ME, 1}, {"vp_gain_op", GG_VP_GAIN_OP, 1},
+    {"played_me", GG_PLAYED_ME, 3}, {"played_op", GG_PLAYED_OP, 3},
 };
 
 // Writes `observer`'s features into out[GRAPH_INPUT_SIZE] (every float is written). Pure; reads
@@ -267,5 +286,14 @@ void encode_graph(const Board& board, const PublicState& pub, const BeliefState&
 // Convenience: encode_graph(board, state.pub, belief, private_view(state, observer), ...).
 void encode_graph(const Board& board, const GameState& state, const BeliefState& belief,
                   uint8_t observer, float* out);
+
+// ---- version 1, for playing old networks --------------------------------------------------------
+// The entity rows are the same in both versions; only the global row differs.
+inline constexpr int GRAPH_V1_GLOBAL_FEATURES = 242;
+inline constexpr int GRAPH_V1_INPUT_SIZE = GRAPH_GLOBAL_AT + GRAPH_V1_GLOBAL_FEATURES;
+
+// The exact version 1 features (v1[GRAPH_V1_INPUT_SIZE]) of the position whose version 2
+// features are v2[GRAPH_INPUT_SIZE].
+void graph_features_v1(const float* v2, float* v1);
 
 }  // namespace catan

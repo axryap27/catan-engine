@@ -33,7 +33,8 @@ Run dir: checkpoint.safetensors (net + Adam + meta: config, graph config, step),
 Feature versions: the shards record feature_version and the encoder's input width. A net
 initialised from a checkpoint with fewer input columns is widened (widen_inputs): new columns
 get zero weights (appended at the end of each block, or placed by an explicit column map), so the
-widened net computes exactly the old function before training.
+widened net computes exactly the old function before training. A version 1 net on version 2 data
+gets version 1 -> 2's map (convert_v1; graph_versions.py).
 """
 
 from __future__ import annotations
@@ -53,7 +54,7 @@ import mlx.optimizers as optim
 import numpy as np
 from mlx.utils import tree_flatten, tree_unflatten
 
-from catan_rl import graphnet as G
+from catan_rl import graph_versions, graphnet as G
 from catan_rl.mlx_net import convert, model as M
 from catan_rl.mlx_net.train import PolicyTables, policy_cross_entropy
 
@@ -195,6 +196,19 @@ def widen_inputs(net: M.GraphNet, sizes: dict, maps: dict | None = None) -> M.Gr
     return wide
 
 
+def convert_v1(net: M.GraphNet) -> M.GraphNet:
+    """A net of version 1 graph features as one of version 2 (graph_versions.py), with the same
+    outputs on every position."""
+    if not graph_versions.is_v1(net.cfg):
+        raise ValueError(f"not a version 1 net: {net.cfg.global_features} global features")
+    wide = widen_inputs(net, graph_versions.V2_SIZES,
+                        {"global_features": graph_versions.v1_global_columns()})
+    w = np.array(wide.emb_g[0].weight, np.float32)
+    graph_versions.fix_setup_roller(w)
+    wide.emb_g[0].weight = mx.array(w)
+    return wide
+
+
 # ---- loss ------------------------------------------------------------------------------------
 
 def distill_loss(net, batch: dict, tables: PolicyTables, cfg: DistillConfig):
@@ -289,8 +303,13 @@ class DistillTrainer:
             if flat != self.data.input_width:
                 raise ValueError(f"data input width {self.data.input_width} matches neither the net "
                                  f"({self.net.cfg.flat_size}) nor this engine's encoder ({flat})")
-            log(f"widening the net's inputs to {sizes}")
-            self.net = widen_inputs(self.net, sizes, column_maps)
+            if (column_maps is None and graph_versions.is_v1(self.net.cfg)
+                    and sizes == graph_versions.V2_SIZES):
+                log("converting the net from version 1 graph features to version 2")
+                self.net = convert_v1(self.net)
+            else:
+                log(f"widening the net's inputs to {sizes}")
+                self.net = widen_inputs(self.net, sizes, column_maps)
         self.graph_cfg = self.net.cfg
         self.tables = tables or PolicyTables.from_engine(self.graph_cfg)
         eng = {k: tuple(v) for k, v in self.data.mask_sections.items()}

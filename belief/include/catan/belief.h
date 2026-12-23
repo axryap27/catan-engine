@@ -22,7 +22,7 @@
 // holds none of it is not representable and is forgotten.
 //
 // Development cards in an opponent's hand are always unknown (dev_count is public). What is
-// public is how many of each type have been played, how many the current player bought this
+// public is how many of each type each player has played, how many the current player bought this
 // turn, and each player's public VP when they last ended a turn, which bounds their hidden VP
 // cards: a player holding 10 points on their own turn would already have won.
 
@@ -41,6 +41,8 @@ struct BeliefState {
     // Public VP of each player right after their last END_TURN (0 before their first turn).
     // While t is not the current player, t's hidden VP cards are < 10 - vp_at_turn_end[t].
     std::array<uint8_t, NUM_PLAYERS> vp_at_turn_end;
+    // Public: dev_played split by who played them (sums to dev_played over the players).
+    std::array<std::array<uint8_t, NUM_DEV>, NUM_PLAYERS> dev_played_by;
     uint8_t reserved_[2]{};
 };
 
@@ -56,7 +58,8 @@ void observe(BeliefState& belief, const PublicState& after, const EventList& eve
 
 // Soundness check against the true state: for every observer o and target t, known + unknown
 // == hand_size[t], the truth holds at least `known` of each resource, hand[o][o] is exact, the
-// dev counters match (played + held + deck == deck composition, knights against knights_played,
+// dev counters match (played + held + deck == deck composition, dev_played_by sums to dev_played,
+// knights against knights_played,
 // bought_this_turn outside TERMINAL), and every player's VP cards respect the VP bounds that
 // resample_hidden enforces. With `observer` set, only that observer's row of `hand` is checked
 // (the public parts still are): the guarantee resample_hidden gives. Returns nullptr if sound,

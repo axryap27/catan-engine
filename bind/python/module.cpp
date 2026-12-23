@@ -897,8 +897,8 @@ class GraphPlayer {
 public:
     GraphPlayer(shared_ptr<GraphNet> net, int simulations, bool sample, int determinizations,
                 double c_puct, double temperature, const string& opponents, const string& leaf,
-                const string& values, const string& chance)
-        : net_(std::move(net)), eval_(make_eval(*net_)) {
+                const string& values, const string& chance, bool legacy_features)
+        : net_(std::move(net)), eval_(make_eval(*net_, legacy_features)) {
         if (simulations < 0) throw py::value_error("GraphPlayer: simulations must be >= 0");
         if (simulations >= 2) {
             SearchConfig c;
@@ -972,9 +972,9 @@ public:
     }
 
 private:
-    static unique_ptr<GraphEvaluator> make_eval(const GraphNet& net) {
+    static unique_ptr<GraphEvaluator> make_eval(const GraphNet& net, bool legacy_features) {
         try {
-            return make_unique<GraphEvaluator>(net);
+            return make_unique<GraphEvaluator>(net, legacy_features);
         } catch (const invalid_argument& e) {
             throw py::value_error(e.what());
         }
@@ -990,12 +990,12 @@ void bind_graph_player(py::module_& m) {
     py::class_<GraphPlayer>(m, "GraphPlayer",
                             "A GraphNet choosing a dcog1v1 Game's move: raw or with search.")
         .def(py::init<shared_ptr<GraphNet>, int, bool, int, double, double, const string&,
-                      const string&, const string&, const string&>(),
+                      const string&, const string&, const string&, bool>(),
              py::arg("net"), py::arg("simulations") = 0, py::arg("sample") = false,
              py::arg("determinizations") = 8, py::arg("c_puct") = 0.05,
              py::arg("temperature") = 0.0, py::arg("opponents") = "network",
              py::arg("leaf") = "value", py::arg("values") = "auto",
-             py::arg("chance") = "auto")
+             py::arg("chance") = "auto", py::arg("legacy_features") = false)
         .def("choose", &GraphPlayer::choose, py::arg("game"), py::arg("rng") = 0)
         .def("stats", &GraphPlayer::stats);
 }

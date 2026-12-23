@@ -24,6 +24,11 @@ constexpr std::array<const std::array<uint8_t, NUM_RES>*, 4> BUILD_COSTS = {
     &ROAD_COST, &SETTLEMENT_COST, &CITY_COST, &DEV_CARD_COST};
 constexpr std::array<int, 4> BUILD_CARDS = {2, 4, 5, 3};
 static_assert(static_cast<int>(Phase::TERMINAL) == 10, "GG_PHASE holds one flag per Phase");
+static_assert(GG_EXCHANGE_GIVE - GG_SETUP_STEP == SETUP_STEPS_2P, "one flag per setup step");
+constexpr int KNIGHT_CARD = idx(DevCard::KNIGHT);
+// The dev cards of GG_PLAYED_ME/OP, in order.
+constexpr std::array<int, 3> PLAYED_CARDS = {
+    idx(DevCard::ROAD_BUILDING), idx(DevCard::YEAR_OF_PLENTY), idx(DevCard::MONOPOLY)};
 
 // Position of a dice token in TOKEN_VALUES (2..6 -> 0..4, 8..12 -> 5..9), and its pips.
 constexpr int token_index(int token) { return token < 7 ? token - 2 : token - 3; }
@@ -288,6 +293,49 @@ array<int, NUM_RES> bank_rates(const Board& board, VertexSet buildings) {
     return rate;
 }
 
+// One player's side of vp_gain.
+struct GainInput {
+    array<int, NUM_RES> hand, rate;
+    unsigned banned;            // resources that cannot be traded away this turn
+    array<uint8_t, 3> pieces;   // left, PIECE_* order
+    int settlements;            // on the board
+    VertexSet spots, near;      // open vertices at 0 and at 1 road from their network
+    bool takes_road;            // one more road would take longest road
+    double army;                // P(they can play a knight now and it takes largest army)
+};
+
+// The most VP the player can gain now (see GG_VP_GAIN_ME). Adapted from vp_gain in
+// jvstokes/catan's engine/catan.cpp (MIT, THIRD_PARTY_NOTICES.md).
+double vp_gain(const GainInput& in) {
+    // Settlements on spots: two only if some pair of them is not adjacent.
+    int max_spots = in.spots != 0;
+    for (VertexSet s = in.spots; s && max_spots < 2; s &= s - 1) {
+        const int v = countr_zero(s);
+        if ((s & (s - 1)) & ~topology().vertex_neighbor_mask[v]) max_spots = 2;
+    }
+    int best = 0;
+    for (int lr = 0; lr <= in.takes_road; ++lr) {
+        for (int far = 0; far <= (in.near != 0); ++far) {
+            for (int spot = 0; spot <= max_spots; ++spot) {
+                const int settle = spot + far, roads = far + lr;
+                if (settle > in.pieces[PIECE_SETTLEMENT] || roads > in.pieces[PIECE_ROAD]) continue;
+                const int cities = min<int>(in.pieces[PIECE_CITY], in.settlements + settle);
+                for (int c = 0; c <= cities; ++c) {
+                    const int gain = c + settle + 2 * lr;
+                    if (gain <= best) continue;
+                    array<uint8_t, NUM_RES> cost;
+                    for (int r = 0; r < NUM_RES; ++r) {
+                        cost[r] = static_cast<uint8_t>(c * CITY_COST[r] + settle * SETTLEMENT_COST[r] +
+                                                       roads * ROAD_COST[r]);
+                    }
+                    if (short_after_trades(in.hand, cost, in.rate, in.banned) == 0) best = gain;
+                }
+            }
+        }
+    }
+    return best + 2.0 * in.army;
+}
+
 array<double, 11> roll_probabilities(const Board& board, const PublicState& pub, uint8_t roller) {
     const ChanceDist d = dice_distribution(board, pub, roller);
     array<double, 11> p{};
@@ -337,7 +385,8 @@ void encode_graph(const Board& board, const PublicState& pub, const BeliefState&
     CATAN_CHECK(road[0].length == pub.road_len[me] && road[1].length == pub.road_len[op]);
 
     const bool done = pub.phase == Phase::TERMINAL;
-    const uint8_t roller = next_roller(board, pub);
+    // The setup ends with seat 0 to roll (next_roller names the player placing).
+    const uint8_t roller = setup ? 0 : next_roller(board, pub);
     const array<double, 11> roll[2] = {roll_probabilities(board, pub, me),
                                        roll_probabilities(board, pub, op)};
     const array<double, 11>& roll_next = roll[roller == me ? 0 : 1];
@@ -444,13 +493,16 @@ void encode_graph(const Board& board, const PublicState& pub, const BeliefState&
 
     // ---- edges --------------------------------------------------------------------------------
     float* const edges = out + GRAPH_EDGES_AT;
+    int longest_next[2] = {0, 0};  // the longest road one more road can give
     for (int e = 0; e < NUM_EDGES; ++e) {
         float* f = edges + e * GRAPH_EDGE_FEATURES;
         for (int s = 0; s < 2; ++s) {
             f[GE_ROAD + s] = has(road[s].roads, e);
             if (has(road[s].buildable, e)) {
                 f[GE_BUILDABLE + s] = 1;
-                f[GE_GAIN + s] = (length_with(road[s], e) - road[s].length) / 5.0f;
+                const int length = length_with(road[s], e);
+                longest_next[s] = max(longest_next[s], length);
+                f[GE_GAIN + s] = (length - road[s].length) / 5.0f;
             }
         }
         f[GE_COASTAL] = has(topo.coastal_edges, e);
@@ -479,7 +531,13 @@ void encode_graph(const Board& board, const PublicState& pub, const BeliefState&
     }
     g[GG_DEV_OP] = pub.dev_count[op] / 5.0f;
     if (pub.current_player == op) g[GG_DEV_NEW_OP] = belief.bought_this_turn / 5.0f;
-    for (int s = 0; s < 2; ++s) g[GG_KNIGHTS + s] = pub.knights_played[seat[s]] / 5.0f;
+    for (int s = 0; s < 2; ++s) {
+        g[GG_KNIGHTS + s] = pub.knights_played[seat[s]] / 5.0f;
+        float* played = g + (s == 0 ? GG_PLAYED_ME : GG_PLAYED_OP);
+        for (size_t i = 0; i < PLAYED_CARDS.size(); ++i) {
+            played[i] = belief.dev_played_by[seat[s]][PLAYED_CARDS[i]] / 5.0f;
+        }
+    }
     g[GG_DECK] = pub.dev_deck_remaining / 25.0f;
     for (int r = 0; r < NUM_RES; ++r) g[GG_BANK + r] = pub.bank[r] / 19.0f;
     const int my_vp = pub.public_vp[me] + own.dev_held[VP_CARD];
@@ -599,6 +657,7 @@ void encode_graph(const Board& board, const PublicState& pub, const BeliefState&
         }
     }
 
+    double op_knight = 0;  // P(op holds a knight)
     {
         // op's hidden dev cards: h of them, dealt from the cards I have not seen.
         array<int, NUM_DEV> pool;
@@ -616,16 +675,19 @@ void encode_graph(const Board& board, const PublicState& pub, const BeliefState&
         const int lo = max(0, h - others);
         int hi = min({h, vp_cards, x_cap});
         if (hi < lo) hi = min(h, vp_cards);  // not a reachable state; drop the condition
-        double total = 0, ex = 0, any = 0, near1 = 0, near2 = 0;
+        double total = 0, ex = 0, any = 0, near1 = 0, near2 = 0, no_knight = 0;
         for (int x = lo; x <= hi; ++x) {
             const double w = choose(vp_cards, x) * choose(others, h - x);
             total += w;
             ex += x * w;
+            // Of these deals, the ones whose h - x other cards hold no knight.
+            no_knight += choose(vp_cards, x) * choose(others - pool[KNIGHT_CARD], h - x);
             if (x >= 1) any += w;
             if (pub.public_vp[op] + x >= rules.vp_to_win - 1) near1 += w;
             if (pub.public_vp[op] + x >= rules.vp_to_win - 2) near2 += w;
         }
         if (total > 0) {
+            op_knight = 1.0 - no_knight / total;
             ex /= total;
             array<double, NUM_DEV> expect{};
             for (int d = 0; d < NUM_DEV; ++d) {
@@ -642,6 +704,52 @@ void encode_graph(const Board& board, const PublicState& pub, const BeliefState&
             g[GG_OP_NEAR + 1] = static_cast<float>(near2 / total);
         }
     }
+
+    if (setup || done) return;
+    const bool my_turn = pub.current_player == me, dev_used = pub.played_dev_this_turn != 0;
+    // A knight bought this turn cannot be played in it; op's new cards are not told apart.
+    const int my_knights = own.dev_held[KNIGHT_CARD] -
+                           (my_turn ? own.dev_bought_this_turn[KNIGHT_CARD] : 0);
+    const double knight[2] = {my_knights > 0 && !(my_turn && dev_used) ? 1.0 : 0.0,
+                              !my_turn && dev_used ? 0.0 : op_knight};
+    for (int s = 0; s < 2; ++s) {
+        const uint8_t p = seat[s], q = seat[1 - s];
+        GainInput in{};
+        in.hand = hand[s];
+        in.rate = rate[s];
+        in.banned = pub.current_player == p ? pub.traded_for : 0u;
+        in.pieces = pub.pieces_left[p];
+        for (VertexSet v = buildings[s]; v; v &= v - 1) in.settlements += level(countr_zero(v)) == 1;
+        for (VertexSet o = open; o; o &= o - 1) {
+            const int v = countr_zero(o);
+            if (road[s].dist[v] == 0) in.spots |= vertex_bit(v);
+            if (road[s].dist[v] == 1) in.near |= vertex_bit(v);
+        }
+        in.takes_road = pub.longest_road_holder != p && longest_next[s] >= 5 &&
+                        longest_next[s] > pub.road_len[q];
+        const int army = pub.knights_played[p] + 1;
+        const uint8_t holder = pub.largest_army_holder;
+        const bool takes_army =
+            holder != p && army >= 3 && (holder == NONE || army > pub.knights_played[holder]);
+        in.army = takes_army ? knight[s] : 0.0;
+        g[s == 0 ? GG_VP_GAIN_ME : GG_VP_GAIN_OP] = static_cast<float>(vp_gain(in)) / 5.0f;
+    }
+}
+
+void graph_features_v1(const float* v2, float* v1) {
+    // Version 1's global row is version 2's without setup_step's last 4 columns and the added
+    // tail, with those 4 setup steps written over exchange_give.
+    constexpr int SETUP_V1 = 4, KEPT = GG_SETUP_STEP + SETUP_V1;
+    static_assert(GG_VP_GAIN_ME - (SETUP_STEPS_2P - SETUP_V1) == GRAPH_V1_GLOBAL_FEATURES);
+    copy(v2, v2 + GRAPH_GLOBAL_AT + KEPT, v1);
+    const float* g2 = v2 + GRAPH_GLOBAL_AT;
+    float* g1 = v1 + GRAPH_GLOBAL_AT;
+    copy(g2 + GG_EXCHANGE_GIVE, g2 + GG_VP_GAIN_ME, g1 + KEPT);
+    if (g2[GG_PHASE + static_cast<int>(Phase::SETUP)] == 0) return;
+    for (int i = SETUP_V1; i < SETUP_STEPS_2P; ++i) {
+        g1[GG_SETUP_STEP + i] = g2[GG_SETUP_STEP + i];
+    }
+    g1[GG_I_ROLL_NEXT] = g2[GG_MY_TURN];
 }
 
 void encode_graph(const Board& board, const GameState& state, const BeliefState& belief,

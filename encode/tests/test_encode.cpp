@@ -766,6 +766,7 @@ BeliefState rotated(const BeliefState& b, int k, int n = NUM_PLAYERS) {
     for (int o = 0; o < NUM_PLAYERS; ++o) {
         for (int t = 0; t < NUM_PLAYERS; ++t) r.hand[turn(o)][turn(t)] = b.hand[o][t];
         r.vp_at_turn_end[turn(o)] = b.vp_at_turn_end[o];
+        r.dev_played_by[turn(o)] = b.dev_played_by[o];
     }
     return r;
 }
@@ -1415,6 +1416,7 @@ TEST_CASE("players: each row holds its seat's public facts and the observer's be
     REQUIRE(invariant_violation(std_board(), s) == nullptr);
     BeliefState b = open_belief(s);
     b.dev_played[idx(DevCard::KNIGHT)] = 3;
+    b.dev_played_by[2][idx(DevCard::KNIGHT)] = 3;
     b.vp_at_turn_end = {1, 3, 0, 2};
     REQUIRE(belief_violation(b, s) == nullptr);
 

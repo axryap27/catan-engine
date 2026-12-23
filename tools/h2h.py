@@ -69,7 +69,9 @@ Player specs:
                                    c=0.05, temp=0, opp=network|policy|greedy, leaf=value|...,
                                    values=auto|zerosum|perseat (leaf=zerosum|perseat is
                                    short for leaf=value&values=...), chance=auto|exact|sampled
-                                   (auto: zerosum and exact in 1v1), backend=portable|blas
+                                   (auto: zerosum and exact in 1v1), backend=portable|blas.
+                                   A net of graph feature version 1 is given version 1
+                                   features, so old and new nets can meet
   theirs:<load_player spec>        e.g. theirs:greedy, theirs:checkpoint:weights/catan.safetensors,
                                    theirs:search:weights/catan.safetensors?sims=64
   theirs:full                      their strongest player (weights/policy.txt)
@@ -175,11 +177,14 @@ class OurGraph:
         leaf, values = kv.get("leaf", "value"), "auto"
         if leaf in ("zerosum", "perseat"):
             leaf, values = "value", leaf
+        # A net of version 1 graph features plays on through the encoder's version 1 projection.
+        old = {"legacy_features": True} if net.feature_version == 1 < ce.GRAPH_FEATURE_VERSION else {}
         self.player = ce.GraphPlayer(
             net, simulations=self.sims, sample=kv.get("sample", "0") == "1",
             determinizations=int(kv.get("dets", 8)), c_puct=float(kv.get("c", 0.05)),
             temperature=float(kv.get("temp", 0)), opponents=kv.get("opp", "network"),
-            leaf=leaf, values=kv.get("values", values), chance=kv.get("chance", "auto"))
+            leaf=leaf, values=kv.get("values", values), chance=kv.get("chance", "auto"),
+            **old)
 
     def reset(self, seat: int, seed: int):
         pass

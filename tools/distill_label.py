@@ -22,7 +22,8 @@ Each row is one decision of OUR engine with >= 2 legal moves:
                                      extra steps (t, a) with t >= 0 (off-path sub-step rows of
                                      --subrows all; -1 = none)
 Per shard also games.npz: board seed of every game in the shard plus its event log (our steps and
-chance picks), so all positions can be replayed and re-encoded under another feature version.
+chance picks), so all positions can be replayed and re-encoded under another feature version
+(tools/reencode_shards.py).
 
 The mapping, their 249 actions -> our multi-step moves (dcog_bridge.Ours: our engine has one
 decision per step):
@@ -284,6 +285,9 @@ class StudentChooser(Chooser):
 
     def __init__(self, ce, path: str, layout: Layout, temperature: float):
         self.net = ce.GraphNet(Path(path).read_bytes())
+        if self.net.feature_version not in (0, ce.GRAPH_FEATURE_VERSION):
+            raise ValueError(f"{path} reads graph features version {self.net.feature_version}, this "
+                             f"engine writes {ce.GRAPH_FEATURE_VERSION} (tools/convert_graph_v1.py)")
         if ce.GraphNet.blas_available():
             self.net.set_backend("blas")
         self.remap = self.net.mask_size != layout.size
