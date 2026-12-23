@@ -12,6 +12,13 @@ checkpoint_every). Every PPOConfig field is a flag (--lr, --clip, --lam, --pool-
 (selfplay/az.h) -> replay buffer -> distil -> export -> repeat. Every AZConfig field is a flag;
 --init warm-starts a new run (a PPO/AZ checkpoint.safetensors or a pool/snap_*.safetensors);
 an existing run-dir resumes. --threads / --batch set the self-play's threads and games per thread.
+`distill` trains on tools/distill_label.py shards (catan_rl/mlx_net/distill.py): KL(teacher ||
+student) on the two-part policy + BCE value; every DistillConfig field is a flag; --data is the
+shard directory; --init warm-starts a new run (an existing run-dir resumes); --steps N stops after
+N more steps (smoke runs); --column-maps JSON widens a checkpoint to new input columns.
+
+    python train_mlx.py distill --run-dir ../runs/1v1/distill1 --data ../data/distill/d1 \
+        --init ../runs/1v1/ppo2/checkpoint.safetensors
 """
 
 import argparse
@@ -78,6 +85,21 @@ def cmd_az(args) -> None:
     trainer.run()
 
 
+def cmd_distill(args) -> None:
+    import json
+    from catan_rl.mlx_net import distill as D
+    fields = {f.name: getattr(args, f.name) for f in dataclasses.fields(D.DistillConfig)}
+    cfg = D.DistillConfig(**fields)
+    maps = json.loads(Path(args.column_maps).read_text()) if args.column_maps else None
+    graph = None if args.init else graph_config(args)
+    t = D.DistillTrainer(cfg, args.run_dir, args.data, init=args.init, graph_cfg=graph,
+                         column_maps=maps)
+    print(f"run {args.run_dir}: step {t.step_count}/{t.total_steps} ({t.steps_per_epoch} per epoch), "
+          f"{sum(t.data.train_rows)} train rows in {len(t.data.dirs)} shards, "
+          f"{len(t.val.get('phase', []))} validation rows")
+    t.run(max_steps=args.steps)
+
+
 def cmd_bench(args) -> None:
     """Update throughput on a synthetic rollout of --n decisions with the engine-sized net."""
     import mlx.core as mx
@@ -119,7 +141,7 @@ def cmd_bench(args) -> None:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
-    for name in ("train", "bench", "az"):
+    for name in ("train", "bench", "az", "distill"):
         q = sub.add_parser(name)
         q.add_argument("--width", type=int, default=64)
         q.add_argument("--hidden", type=int, default=64)
@@ -143,8 +165,17 @@ def main() -> None:
     a.add_argument("--backend", choices=("blas", "portable"), default="blas")
     from catan_rl.mlx_net.az import AZConfig
     add_config_flags(a, AZConfig)
+    d = sub.choices["distill"]
+    d.add_argument("--run-dir", required=True)
+    d.add_argument("--data", required=True, help="shard directory (tools/distill_label.py)")
+    d.add_argument("--init", default=None, help="warm start for a new run (checkpoint.safetensors)")
+    d.add_argument("--steps", type=int, default=None, help="stop after this many more steps")
+    d.add_argument("--column-maps", default=None,
+                   help="JSON {corner_features|...|global_features: [old column or -1] * new}")
+    from catan_rl.mlx_net.distill import DistillConfig
+    add_config_flags(d, DistillConfig)
     args = p.parse_args()
-    {"train": cmd_train, "bench": cmd_bench, "az": cmd_az}[args.cmd](args)
+    {"train": cmd_train, "bench": cmd_bench, "az": cmd_az, "distill": cmd_distill}[args.cmd](args)
 
 
 if __name__ == "__main__":
