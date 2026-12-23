@@ -229,7 +229,9 @@ def _graph_player_or_skip():
 @pytest.mark.parametrize("kw", [{}, {"sample": True}, {"simulations": 16, "determinizations": 2},
                                 {"simulations": 8, "opponents": "policy", "c_puct": 0.5},
                                 {"simulations": 8, "values": "perseat", "chance": "sampled"},
-                                {"simulations": 8, "values": "zerosum", "chance": "exact"}])
+                                {"simulations": 8, "values": "zerosum", "chance": "exact"},
+                                {"simulations": 20, "root": "gumbel"},
+                                {"simulations": 9, "root": "gumbel", "gumbel_scale": 1.0, "gumbel_m": 4}])
 def test_graph_player_plays_legal_deterministic_games(kw):
     _graph_player_or_skip()
     net = ce.GraphNet(GX.to_bytes(make(2), ce.GRAPH_FEATURE_VERSION))
@@ -262,6 +264,12 @@ def test_graph_player_refusals():
     with pytest.raises(ValueError):
         ce.GraphPlayer(net, simulations=8, chance="stratified")
     with pytest.raises(ValueError):
+        ce.GraphPlayer(net, simulations=8, root="ucb")
+    with pytest.raises(ValueError):
+        ce.GraphPlayer(net, simulations=8, root="gumbel", temperature=1.0)
+    with pytest.raises(ValueError):
+        ce.GraphPlayer(net).last_search()
+    with pytest.raises(ValueError):
         ce.GraphPlayer(net).choose(ce.Game(1), 0)  # a 4-player game
     g = ce.Game(1, variant="dcog1v1", auto_chance=False)
     g.step(*g.legal_actions()[0])
@@ -269,3 +277,29 @@ def test_graph_player_refusals():
         g.step(*g.legal_actions()[0])
     with pytest.raises(ValueError):
         ce.GraphPlayer(net).choose(g, 0)
+
+
+def test_graph_player_last_search_with_a_gumbel_root():
+    """GraphPlayer.last_search: the root's visits spend the budget, the improved policy is a
+    distribution, and without noise the move is its best among the most visited."""
+    _graph_player_or_skip()
+    net = ce.GraphNet(GX.to_bytes(make(2), ce.GRAPH_FEATURE_VERSION))
+    p = ce.GraphPlayer(net, simulations=48, root="gumbel")
+    g = ce.Game(4, variant="dcog1v1")
+    searched = 0
+    while not g.done and searched < 25:
+        legal = g.legal_actions()
+        m = p.choose(g, g.ply)
+        if len(legal) > 1:
+            r = p.last_search()
+            root = r["root"]
+            assert r["action"] == m and [x["action"] for x in root] == [tuple(a) for a in legal]
+            assert sum(x["visits"] for x in root) == r["simulations"] == 48
+            assert r["evaluations"] <= 49 and 0 <= r["root_value"] <= 1
+            assert abs(sum(x["policy"] for x in root) - 1) < 1e-9
+            top = max(x["visits"] for x in root)
+            best = max((x for x in root if x["visits"] == top), key=lambda x: x["policy"])
+            assert best["action"] == m
+            searched += 1
+        g.step(*m)
+    assert searched == 25

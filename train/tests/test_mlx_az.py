@@ -1,10 +1,13 @@
-"""Tests for catan_rl.mlx_net.az (expert iteration): value targets, the replay buffer, the AZ loss
-(policy only on full-search rows, two-part cross-entropy), learning on a fixed buffer, the
-iteration loop with checkpoints / metrics / exact resume, and the real C++ search self-play
+"""Tests for catan_rl.mlx_net.az (expert iteration): the targets (completed-Q policies and
+lambda-returns, against hand-worked numbers and, where the checkout exists (CATAN_THEIRS), against
+jvstokes/catan's azero.py / distill.py), the replay buffer, the AZ loss (policy only on
+full-search rows, two-part cross-entropy, the anchor), learning on a fixed buffer, the iteration
+loop with checkpoints / metrics / exact resume, and the real C++ search self-play
 (ce.graph_az_selfplay) on a tiny net."""
 
 import dataclasses
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -21,6 +24,7 @@ from catan_rl.mlx_net import model as M  # noqa: E402
 from catan_rl.mlx_net.train import PolicyTables, policy_cross_entropy  # noqa: E402
 
 TRAIN = Path(__file__).resolve().parents[1]
+THEIRS = Path(os.environ.get("CATAN_THEIRS", "/Users/aarya/Downloads/projects/jvstokes-catan"))
 needs_az = pytest.mark.skipif(not hasattr(ce, "graph_az_selfplay"),
                               reason="this catan_engine build has no graph_az_selfplay")
 
@@ -32,7 +36,7 @@ def tiny_graph(**kw):
 
 def small_cfg(**kw):
     base = dict(games=4, sims=4, fast_sims=2, full_fraction=0.5, dets=2, buffer_rows=300,
-                sample_reuse=1.0, minibatch=32, lr=1e-3, iterations=3, temperature_turns=2)
+                sample_reuse=1.0, minibatch=32, lr=1e-3, iterations=3)
     return AZ.AZConfig(**{**base, **kw})
 
 
@@ -73,11 +77,18 @@ class FakeSource:
         # seat 0 wins game g iff the mean of feature 2 over its rows is high
         winner = (x[:, 2].reshape(n_games, self.k).mean(1) < 0.5).astype(np.int32)
         winner[::7] = -1
+        logits = np.zeros((n, gc.mask_size), np.float32)
+        logits[:, types] = np.log(1 / len(types))
+        logits[:, edge_cols[:6]] = np.log(1 / 6)
+        q = np.where(mask != 0, rng.random((n, gc.mask_size)), 0).astype(np.float32)
+        q[:, 1] = 0
         return {"x": x.astype(np.float16), "mask": mask, "target": target,
                 "phase": np.full(n, 5, np.uint8), "type": np.ones(n, np.uint8),
                 "arg": np.zeros(n, np.uint8), "seat": seat,
                 "full": (rng.random(n) < 0.5).astype(np.uint8),
                 "root_value": rng.random(n).astype(np.float32), "game": game,
+                "logits": logits, "q": q, "improved": target,
+                "played_q": rng.random(n).astype(np.float32),
                 "step": (np.arange(n) % self.k // 2).astype(np.int32),
                 "turn": np.zeros(n, np.int32), "winner": winner, "capped": winner < 0,
                 "turns": np.full(n_games, 50, np.int32)}
@@ -90,7 +101,7 @@ def test_outcomes_and_value_targets():
            "winner": np.array([1, 0, -1])}
     np.testing.assert_array_equal(AZ.outcomes(raw, 0.0), [0, 1, 1, 0, 0])
     np.testing.assert_array_equal(AZ.outcomes(raw, 0.5), [0, 1, 1, 0, 0.5])
-    rows = {"outcome": np.array([1.0, 0.0], np.float32), "root_value": np.array([0.6, 0.2], np.float32)}
+    rows = {"ret": np.array([1.0, 0.0], np.float32), "root_value": np.array([0.6, 0.2], np.float32)}
     np.testing.assert_allclose(AZ.value_targets(rows, 0.0), [1, 0])
     np.testing.assert_allclose(AZ.value_targets(rows, 0.25), [0.9, 0.05])
 
@@ -113,7 +124,7 @@ def test_replay_buffer_keeps_the_newest_rows():
 def test_shard_round_trip(tmp_path):
     gc = tiny_graph()
     raw = FakeSource(gc)(_dummy_weights(tmp_path), 3, 5, small_cfg())
-    shard = AZ.make_shard(raw, 0.0)
+    shard = AZ.make_shard(raw, small_cfg(), PolicyTables.from_engine(gc))
     assert shard["x"].dtype == np.float16 and shard["target"].dtype == np.float16
     AZ.save_shard(tmp_path / "s.npz", shard)
     back = AZ.load_shard(tmp_path / "s.npz")
@@ -131,7 +142,7 @@ def _dummy_weights(tmp_path):
 
 def _batch(gc, cfg, n=64, seed=0, tmp=None):
     raw = FakeSource(gc, rows_per_game=n // 4)(tmp, 4, seed, cfg)
-    shard = AZ.make_shard(raw, cfg.draw_value)
+    shard = AZ.make_shard(raw, cfg, PolicyTables.from_engine(gc))
     return shard, AZ.to_batch(shard, np.arange(len(shard["phase"])), cfg)
 
 
@@ -157,7 +168,8 @@ def test_loss_policy_only_on_full_rows_and_matches_cross_entropy(tmp_path):
     assert float(m2["policy"]) == pytest.approx(float(m["policy"]), rel=1e-6)
     # value: BCE over every row (fast_value), or the full rows only
     p = 1 / (1 + np.exp(-np.array(out["value_logit"], np.float64)))
-    z = shard["outcome"].astype(np.float64)
+    z = shard["ret"].astype(np.float64)
+    assert not np.array_equal(shard["ret"], shard["outcome"])
     bce = -(z * np.log(p) + (1 - z) * np.log(1 - p))
     np.testing.assert_allclose(float(m["value"]), bce.mean(), rtol=1e-4)
     cfg_full = small_cfg(fast_value=False)
@@ -170,10 +182,10 @@ def test_loss_policy_only_on_full_rows_and_matches_cross_entropy(tmp_path):
 
 def test_training_on_a_fixed_buffer_lowers_both_losses(tmp_path):
     gc = tiny_graph()
-    cfg = small_cfg(lr=3e-3, minibatch=64)
+    cfg = small_cfg(lr=3e-3, minibatch=64, policy_target="visits", value_lambda=1.0)
     src = FakeSource(gc, rows_per_game=64)
     t = AZ.AZTrainer(cfg, tmp_path / "run", src, graph_cfg=gc, log=None)
-    shard = AZ.make_shard(src(_dummy_weights(tmp_path), 16, 1, cfg), 0.0)
+    shard = AZ.make_shard(src(_dummy_weights(tmp_path), 16, 1, cfg), cfg)
     t.buffer.add(0, shard)
     before = t.evaluate(shard)
     t.train(300)
@@ -274,13 +286,22 @@ def test_cpp_selfplay_rows_are_consistent(tmp_path):
     assert src.last_stats["positions"] == raw["evaluations"].sum()
     # same seed, same games (portable backend: bit-exact), whatever the threads
     raw2 = AZ.CppAZSource(threads=1, batch=3, backend="portable")(str(path), 3, 11, cfg)
-    for k in ("x", "mask", "target", "type", "arg", "full", "winner"):
+    for k in ("x", "mask", "target", "type", "arg", "full", "winner", "q", "logits", "improved", "played_q"):
         np.testing.assert_array_equal(raw[k], raw2[k])
     # the loss on real rows is finite, and the policy targets fit the net's factorisation
     tables = PolicyTables.from_engine(gc)
-    shard = AZ.make_shard(raw, 0.0)
+    shard = AZ.make_shard(raw, cfg, tables)
     _, m = AZ.az_loss(net, AZ.to_batch(shard, np.arange(n), cfg), tables, cfg)
     assert np.isfinite(float(m["loss"])) and float(m["kl"]) >= -1e-4
+    assert abs(float(m["kl_gen"])) < 2e-3    # the net that generated the rows is the net
+    assert np.all(shard["target"][raw["mask"] == 0] == 0)
+    np.testing.assert_allclose(shard["target"][:, :13].sum(1), 1, atol=2e-3)
+    # setup decisions: always full, setup_multiplier times the simulations
+    setup = raw["phase"] == int(ce.Phase.SETUP)
+    assert setup.any() and raw["full"][setup].all()
+    fast = raw["full"] == 0
+    sims = np.where(setup, cfg.sims * cfg.setup_multiplier, np.where(fast, cfg.fast_sims, cfg.sims))
+    assert sims.sum() == raw["simulations"].sum()
     with pytest.raises(ValueError):
         ce.graph_az_selfplay(ce.GraphNet(path.read_bytes()), 1, simulations=1)
     with pytest.raises(ValueError):
@@ -292,6 +313,42 @@ def test_cpp_selfplay_rows_are_consistent(tmp_path):
         str(path), 3, 11, dataclasses.replace(cfg, values="perseat", chance="sampled"))
     per_search = lambda r: r["evaluations"].sum() / r["searches"].sum()  # noqa: E731
     assert per_search(old) > 1.5 * per_search(raw)  # two forward passes per leaf, not one
+
+
+@needs_az
+def test_mlx_forward_plays_the_same_kind_of_games(tmp_path):
+    """backend mlx: the GPU's half-precision forward pass is the C++ net's up to rounding, and
+    self-play through it records what the CPU path records."""
+    gc = tiny_graph(mask_sections=tuple(tuple(s) for s in ce.GRAPH_MASK_SECTIONS))
+    net = M.GraphNet(gc, seed=3)
+    from catan_rl import graphnet_export
+    from catan_rl.mlx_net import convert
+    path = tmp_path / "net.bin"
+    graphnet_export.write(convert.mlx_to_torch(net), path, ce.GRAPH_FEATURE_VERSION)
+    cfg = small_cfg(games=4)
+    src = AZ.CppAZSource(threads=2, batch=2, backend="mlx", served_min=0)
+    with pytest.raises(ValueError, match="net"):
+        src(str(path), 4, 11, cfg)
+    src.net = net
+    raw = src(str(path), 4, 11, cfg)
+    assert src.last_stats["positions"] == raw["evaluations"].sum()
+    assert src.last_stats["served_positions"] == src.last_stats["positions"]
+    assert src.last_stats["forwards"] < src.last_stats["positions"]
+    cpp = ce.GraphNet(path.read_bytes())
+    x = raw["x"][:100]
+    l0, v0 = cpp.forward(x.astype(np.float32))
+    l1, w1 = AZ.MLXForward(net)(x)
+    np.testing.assert_allclose(l1, l0, atol=0.02)
+    np.testing.assert_allclose(w1, 1 / (1 + np.exp(-v0)), atol=0.005)
+    np.testing.assert_allclose(raw["net_value"][:100], w1, atol=0.005)
+    # an error in the forward pass comes out as itself
+    def broken(x):
+        raise RuntimeError("gpu lost")
+    with pytest.raises(RuntimeError, match="gpu lost"):
+        ce.graph_az_selfplay(cpp, 3, simulations=4, threads=2, forward=broken, served_min=0)
+    with pytest.raises(ValueError, match="must return"):
+        ce.graph_az_selfplay(cpp, 3, simulations=4, threads=2, served_min=0,
+                              forward=lambda x: (x[:, :3], x[:, 0]))
 
 
 @needs_az
@@ -313,3 +370,226 @@ def test_resume_of_a_checkpoint_from_before_the_search_modes():
     with pytest.raises(ValueError, match="values"):
         AZ._check_resume(AZ.AZConfig(), saved)
     AZ._check_resume(AZ.AZConfig(values="perseat", chance="sampled"), saved)
+
+
+LEGACY = dict(values="perseat", chance="sampled", root="puct", setup_multiplier=1,
+              policy_target="visits", value_lambda=1.0)
+
+
+def test_resume_of_a_checkpoint_from_before_the_gumbel_root(tmp_path):
+    """A run saved before the new options resumes under the settings it ran with, and only those;
+    its shards have no lambda-returns, logits or Q."""
+    gc = tiny_graph()
+    cfg = small_cfg(iterations=1, **LEGACY)
+    t = AZ.AZTrainer(cfg, tmp_path, FakeSource(gc), graph_cfg=gc, log=None)
+    t.run()
+    path = tmp_path / "checkpoint.safetensors"
+    arrays, md = mx.load(str(path), return_metadata=True)
+    meta = json.loads(md["meta"])
+    for k in (*AZ._LEGACY, *AZ._LEGACY_UNUSED):
+        del meta["config"][k]
+    mx.save_safetensors(str(path), arrays, {"meta": json.dumps(meta)})
+    shard = dict(np.load(t.shard_path(0)))
+    np.savez(t.shard_path(0), **{k: v for k, v in shard.items() if k not in ("ret", "logits", "q")})
+    with pytest.raises(ValueError, match="root"):
+        AZ.AZTrainer(small_cfg(iterations=2), tmp_path, FakeSource(gc), log=None)
+    t2 = AZ.AZTrainer(small_cfg(iterations=2, **LEGACY), tmp_path, FakeSource(gc), log=None)
+    assert t2.iteration == 1
+    np.testing.assert_array_equal(t2.buffer.arrays()["ret"], shard["outcome"])
+    b = AZ.to_batch(t2.buffer.arrays(), np.arange(20), t2.config)
+    assert float(b["aw"].sum()) == 0            # no generator logits: no anchor
+    t2.run()
+    assert t2.iteration == 2
+
+
+# ---- the target maths ------------------------------------------------------------------------------
+
+def test_lambda_returns_by_hand():
+    # One game: seats 0, 0, 1, 0; seat 0 wins. lambda = 0.5.
+    b = np.array([0.6, 0.7, 0.2, 0.9])
+    seat, z = np.array([0, 0, 1, 0]), np.array([1, 1, 0, 1.0])
+    g3 = 0.5 * 0.9 + 0.5 * 1
+    g2 = 0.5 * 0.2 + 0.5 * (1 - g3)     # the next row is the other seat's
+    g1 = 0.5 * 0.7 + 0.5 * (1 - g2)
+    g0 = 0.5 * 0.6 + 0.5 * g1
+    want = np.array([g0, g1, g2, g3])
+    np.testing.assert_allclose(AZ.lambda_returns(b, z, seat, np.zeros(4), 0.5), want, atol=1e-6)
+    # a second game does not leak into the first; lambda 1 is the outcome, 0 the played Q
+    b2, s2, z2 = np.r_[b, 0.1], np.r_[seat, 1], np.r_[z, 1.0]
+    game = np.array([0, 0, 0, 0, 1])
+    np.testing.assert_allclose(AZ.lambda_returns(b2, z2, s2, game, 0.5), np.r_[want, 0.55], atol=1e-6)
+    np.testing.assert_allclose(AZ.lambda_returns(b2, z2, s2, game, 1.0), z2, atol=1e-7)
+    np.testing.assert_allclose(AZ.lambda_returns(b2, z2, s2, game, 0.0), b2, atol=1e-6)
+    # exchanging the seats changes nothing
+    np.testing.assert_array_equal(AZ.lambda_returns(b2, z2, 1 - s2, game, 0.5),
+                                  AZ.lambda_returns(b2, z2, s2, game, 0.5))
+
+
+def _toy_moves(rng, gc, tables, n=40):
+    """MAIN-phase rows: random masks over the types with and without arguments, random joint
+    logits; -> (logits, q, mask, phase, moves) with moves[i] = [(type, column or -1), ...]."""
+    logits = rng.normal(size=(n, gc.mask_size)) * 2
+    q = np.zeros((n, gc.mask_size))
+    mask = np.zeros((n, gc.mask_size), np.uint8)
+    moves = []
+    for i in range(n):
+        row = []
+        for t in range(tables.num_types):
+            if rng.random() < 0.4 and not (t == tables.num_types - 1 and not row):
+                continue
+            s = tables.type_section[t]
+            cols = tables.section_columns[s] if s else np.array([])
+            cols = cols[cols < gc.mask_size]
+            if s and (any(tables.type_section[u] == s for u, _ in row) or not len(cols)):
+                continue
+            mask[i, t] = 1
+            if not s:
+                row.append((t, -1))
+                q[i, t] = rng.random()
+                continue
+            for c in rng.choice(cols, rng.integers(1, len(cols) + 1), replace=False):
+                mask[i, c] = 1
+                q[i, c] = rng.random()
+                row.append((t, int(c)))
+        moves.append(row)
+    return logits, q, mask, np.full(n, int(ce.Phase.MAIN)), moves
+
+
+def _joint(p, row):
+    return np.array([p[t] * (p[c] if c >= 0 else 1.0) for t, c in row])
+
+
+def test_improved_policy_is_the_joint_tilt():
+    """The two-part target multiplies out to P(move) exp(Q(move) / tau) over the moves."""
+    gc = tiny_graph()
+    tables = PolicyTables.from_engine(gc)
+    logits, q, mask, phase, moves = _toy_moves(np.random.default_rng(0), gc, tables)
+    prior = AZ.improved_policy(logits, 0 * q, mask, phase, 1.0, tables)
+    out = AZ.improved_policy(logits, q, mask, phase, 0.02, tables)
+    assert np.all(out[mask == 0] == 0) and np.isfinite(out).all()
+    np.testing.assert_allclose(out[:, :13].sum(1), 1, atol=1e-6)
+    for i, row in enumerate(moves):
+        p = _joint(prior[i].astype(np.float64), row)
+        np.testing.assert_allclose(p.sum(), 1, atol=1e-6)
+        qi = np.array([q[i, c if c >= 0 else t] for t, c in row])
+        w = np.log(p) + qi / 0.02
+        w = np.exp(w - w.max())
+        np.testing.assert_allclose(_joint(out[i].astype(np.float64), row), w / w.sum(), atol=1e-5)
+
+
+def test_improved_policy_in_the_resource_pick_phases():
+    """YOP_PICK / MONOPOLY_PICK: PLAY_DEV's argument is a resource."""
+    gc = tiny_graph()
+    tables = PolicyTables.from_engine(gc)
+    cols = tables.section_columns[tables.resource_section][:5]
+    mask = np.zeros((1, gc.mask_size), np.uint8)
+    mask[0, tables.play_dev] = 1
+    mask[0, cols] = 1
+    q = np.zeros((1, gc.mask_size))
+    q[0, cols] = [0.5, 0.52, 0.5, 0.5, 0.5]
+    out = AZ.improved_policy(np.zeros((1, gc.mask_size)), q, mask, np.array([tables.pick_phases[0]]),
+                             0.02, tables)
+    e = np.e
+    np.testing.assert_allclose(out[0, cols], np.array([1, e, 1, 1, 1]) / (4 + e), atol=1e-6)
+    assert out[0, tables.play_dev] == 1
+
+
+@pytest.fixture(scope="module")
+def theirs():
+    if not (THEIRS / "catan" / "azero.py").exists():
+        pytest.skip("jvstokes/catan checkout not available (CATAN_THEIRS)")
+    sys.path.insert(0, str(THEIRS))
+    try:
+        from catan import azero, distill
+    except Exception as e:  # its engine library is not built
+        pytest.skip(f"jvstokes/catan does not import: {e}")
+    finally:
+        sys.path.remove(str(THEIRS))
+    return azero, distill
+
+
+@pytest.mark.parametrize("lam", [0.0, 0.5, 0.97, 1.0])
+def test_lambda_returns_match_azero(theirs, lam):
+    azero, _ = theirs
+    rng = np.random.default_rng(1)
+    game = np.repeat([0, 1, 2, 3], [30, 1, 57, 12])
+    n = len(game)
+    seat = rng.integers(0, 2, n)
+    winner = np.array([0, 1, -1, 1])[game]      # game 2 was capped
+    outcome = (winner == seat).astype(np.float64)
+    b = rng.random(n)
+    g = azero.td_targets(2 * b - 1, outcome, seat, game, np.arange(n), lam)
+    np.testing.assert_allclose(AZ.lambda_returns(b, outcome, seat, game, lam), (g + 1) / 2, atol=1e-6)
+
+
+def test_policy_target_and_completed_q_match_theirs(theirs):
+    """Our joint moves laid out as single actions: tau 0.02 on P(win) is their 0.04 on [-1, 1]."""
+    azero, distill = theirs
+    gc = tiny_graph()
+    tables = PolicyTables.from_engine(gc)
+    rng = np.random.default_rng(2)
+    logits, q, mask, phase, moves = _toy_moves(rng, gc, tables)
+    prior = AZ.improved_policy(logits, 0 * q, mask, phase, 1.0, tables).astype(np.float64)
+    width = max(len(r) for r in moves)
+    flat = np.zeros((len(moves), width))
+    legal = np.zeros((len(moves), width), bool)
+    raw_q, visits = np.zeros((len(moves), width)), np.zeros((len(moves), width), int)
+    for i, row in enumerate(moves):
+        k = len(row)
+        legal[i, :k] = True
+        flat[i, :k] = np.log(_joint(prior[i], row))
+        raw_q[i, :k] = [q[i, c if c >= 0 else t] for t, c in row]
+        visits[i, :k] = rng.integers(0, 4, k)
+    value = rng.random(len(moves))
+    want_q = distill.completed_q(2 * raw_q - 1, visits, flat, legal, 2 * value - 1)
+    want = azero.policy_targets(flat, want_q, legal, 0.04)
+    for i, row in enumerate(moves):
+        k = len(row)
+        done, _ = ce.gumbel_root(np.exp(flat[i, :k]), visits[i, :k], raw_q[i, :k], value[i])
+        np.testing.assert_allclose(2 * done - 1, want_q[i, :k], atol=1e-6)
+        qi = q[i].copy()
+        for (t, c), v in zip(row, done):
+            qi[c if c >= 0 else t] = v
+        out = AZ.improved_policy(logits[i:i + 1], qi[None], mask[i:i + 1], phase[i:i + 1], 0.02, tables)
+        np.testing.assert_allclose(_joint(out[0].astype(np.float64), row), want[i, :k], atol=1e-5)
+
+
+def test_loss_matches_azero_loss(theirs):
+    """policy KL, value BCE and anchor KL of azero_loss, on one-part rows (argument-free types)."""
+    azero, _ = theirs
+    gc = tiny_graph()
+    tables = PolicyTables.from_engine(gc)
+    free = [t for t in range(tables.num_types) if tables.type_section[t] == 0]
+    rng = np.random.default_rng(3)
+    n = 32
+    mask = np.zeros((n, gc.mask_size), np.uint8)
+    mask[:, free] = 1
+    gen = np.zeros((n, gc.mask_size), np.float32)
+    z = rng.normal(size=(n, len(free)))
+    gen[:, free] = z - np.log(np.exp(z).sum(1, keepdims=True))
+    q = np.zeros((n, gc.mask_size), np.float32)
+    q[:, free] = 0.5 + 0.05 * rng.random((n, len(free)))
+    ret = rng.random(n).astype(np.float32)
+    now, value_logit = rng.normal(size=(n, gc.mask_size)).astype(np.float32), rng.normal(size=n).astype(np.float32)
+    cfg = AZ.AZConfig(anchor_coef=0.3)
+    phase = np.full(n, int(ce.Phase.MAIN))
+
+    class Net:
+        def outputs(self, x, aux):
+            return {"logits": mx.array(now), "value_logit": mx.array(value_logit)}
+
+    batch = {"x": mx.zeros((n, 1)), "mask": mx.array(mask), "phase": mx.array(phase),
+             "target": mx.array(AZ.improved_policy(gen, q, mask, phase, cfg.tau, tables)),
+             "vtarget": mx.array(ret), "pw": mx.ones(n), "vw": mx.ones(n), "aw": mx.ones(n),
+             "gen": mx.array(np.where(mask, np.exp(gen), 0)), "outcome": mx.array(ret)}
+    _, m = AZ.az_loss(Net(), batch, tables, cfg)
+
+    def their_net(x, _, aux):
+        return mx.array(now[:, free]), mx.array(value_logit), None
+    total, (kl, bce, kl0) = azero.azero_loss(
+        their_net, None, mx.array(mask[:, free] != 0), mx.array(gen[:, free]), mx.array(2 * q[:, free] - 1),
+        mx.array(2 * ret - 1), tau=2 * cfg.tau, value_coef=1.0, anchor_coef=0.3)
+    np.testing.assert_allclose(float(m["kl"]), float(kl), rtol=1e-4)
+    np.testing.assert_allclose(float(m["value"]), float(bce), rtol=1e-5)
+    np.testing.assert_allclose(float(m["kl_gen"]), float(kl0), rtol=1e-4)
+    np.testing.assert_allclose(float(m["loss"]) - float(m["target_entropy"]), float(total), rtol=1e-4)

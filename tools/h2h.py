@@ -69,7 +69,9 @@ Player specs:
                                    c=0.05, temp=0, opp=network|policy|greedy, leaf=value|...,
                                    values=auto|zerosum|perseat (leaf=zerosum|perseat is
                                    short for leaf=value&values=...), chance=auto|exact|sampled
-                                   (auto: zerosum and exact in 1v1), backend=portable|blas.
+                                   (auto: zerosum and exact in 1v1), backend=portable|blas,
+                                   root=puct|gumbel (gumbel: m=16 moves considered, gscale=0
+                                   Gumbel noise, cvisit=50, cscale=0.1).
                                    A net of graph feature version 1 is given version 1
                                    features, so old and new nets can meet
   theirs:<load_player spec>        e.g. theirs:greedy, theirs:checkpoint:weights/catan.safetensors,
@@ -184,7 +186,9 @@ class OurGraph:
             determinizations=int(kv.get("dets", 8)), c_puct=float(kv.get("c", 0.05)),
             temperature=float(kv.get("temp", 0)), opponents=kv.get("opp", "network"),
             leaf=leaf, values=kv.get("values", values), chance=kv.get("chance", "auto"),
-            **old)
+            root=kv.get("root", "puct"), gumbel_m=int(kv.get("m", 16)),
+            gumbel_scale=float(kv.get("gscale", 0)), c_visit=float(kv.get("cvisit", 50)),
+            c_scale=float(kv.get("cscale", 0.1)), **old)
 
     def reset(self, seat: int, seed: int):
         pass

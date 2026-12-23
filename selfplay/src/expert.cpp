@@ -25,21 +25,25 @@ namespace catan {
 
 using selfplay_detail::Game;
 
-void visit_target(const SearchResult& result, Phase phase, float* target) {
+namespace {
+
+// The root moves' weights (>= 0) as the two-part distribution of expert.h.
+template <class Weight>
+void two_part_target(const SearchResult& result, Phase phase, Weight weight, float* target) {
     fill(target, target + MASK_SIZE, 0.0f);
     double total = 0;
-    array<double, NUM_ACTION_TYPES> type_visits{};
+    array<double, NUM_ACTION_TYPES> by_type{};
     for (const RootMove& m : result.root) {
-        total += m.visits;
-        type_visits[idx(m.action.type)] += m.visits;
+        total += weight(m);
+        by_type[idx(m.action.type)] += weight(m);
     }
     if (total <= 0) throw logic_error("visit_target: no root move was visited");
-    // Which type with visits owns each argument section (by its offset).
+    // Which type with weight owns each argument section (by its offset).
     array<int, MASK_SIZE> owner;
     owner.fill(-1);
     for (int t = 0; t < NUM_ACTION_TYPES; ++t) {
-        if (type_visits[t] <= 0) continue;
-        target[MASK_TYPE + t] = static_cast<float>(type_visits[t] / total);
+        if (by_type[t] <= 0) continue;
+        target[MASK_TYPE + t] = static_cast<float>(by_type[t] / total);
         const ArgSection s = arg_section(phase, t);
         if (s.size == 0) continue;
         if (owner[s.offset] >= 0) {
@@ -49,12 +53,23 @@ void visit_target(const SearchResult& result, Phase phase, float* target) {
         owner[s.offset] = t;
     }
     for (const RootMove& m : result.root) {
-        if (m.visits == 0) continue;
+        const double w = weight(m);
+        if (w <= 0) continue;
         const int t = idx(m.action.type);
         const ArgSection s = arg_section(phase, t);
         if (s.size == 0) continue;
-        target[s.offset + m.action.arg] += static_cast<float>(m.visits / type_visits[t]);
+        target[s.offset + m.action.arg] += static_cast<float>(w / by_type[t]);
     }
+}
+
+}  // namespace
+
+void visit_target(const SearchResult& result, Phase phase, float* target) {
+    two_part_target(result, phase, [](const RootMove& m) { return double(m.visits); }, target);
+}
+
+void improved_target(const SearchResult& result, Phase phase, float* target) {
+    two_part_target(result, phase, [](const RootMove& m) { return m.policy; }, target);
 }
 
 namespace {

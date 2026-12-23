@@ -32,6 +32,7 @@ constexpr uint64_t DETERMINIZE_STREAM = 7;
 constexpr uint64_t SIMULATE_STREAM = 8;
 constexpr uint64_t CHOOSE_STREAM = 9;
 constexpr uint64_t NOISE_STREAM = 11;  // root noise (selfplay's expert.h uses 10)
+constexpr uint64_t GUMBEL_STREAM = 13;  // the Gumbel root's draws (selfplay's az.h uses 12)
 
 using Values = array<double, NUM_PLAYERS>;
 
@@ -101,6 +102,52 @@ struct Deal {
 
 }  // namespace
 
+vector<int> halving_schedule(int m, int simulations) {
+    vector<int> need;
+    if (simulations <= 0) return need;
+    need.reserve(static_cast<size_t>(simulations));
+    if (m <= 1) {
+        for (int k = 0; k < simulations; ++k) need.push_back(k);
+        return need;
+    }
+    int rounds = 0;
+    while ((1 << rounds) < m) ++rounds;  // ceil(log2 m)
+    int visits = 0;  // of every move still considered
+    for (int considered = m;; considered = max(2, considered / 2)) {
+        const int extra = max(1, simulations / (rounds * considered));
+        for (int j = 0; j < extra; ++j, ++visits) {
+            for (int i = 0; i < considered; ++i) {
+                need.push_back(visits);
+                if (static_cast<int>(need.size()) == simulations) return need;
+            }
+        }
+    }
+}
+
+void complete_q(const double* prior, const uint32_t* visits, const double* q, int n,
+                double root_value, double* out) {
+    double total = 0, mass = 0, weighted = 0;
+    for (int i = 0; i < n; ++i) {
+        if (!visits[i]) continue;
+        const double p = max(prior[i], 1e-300);
+        total += visits[i];
+        mass += p;
+        weighted += p * q[i];
+    }
+    const double mixed =
+        mass > 0 ? (root_value + total * weighted / mass) / (total + 1) : root_value;
+    for (int i = 0; i < n; ++i) out[i] = visits[i] ? q[i] : mixed;
+}
+
+void gumbel_sigma(const double* completed, const uint32_t* visits, int n, double c_visit,
+                  double c_scale, double* sigma) {
+    if (n <= 0) return;
+    const auto [lo, hi] = minmax_element(completed, completed + n);
+    const double low = *lo, range = max(*hi - *lo, 1e-8);
+    const double scale = (c_visit + *max_element(visits, visits + n)) * c_scale;
+    for (int i = 0; i < n; ++i) sigma[i] = scale * (completed[i] - low) / range;
+}
+
 struct Search::Impl {
     unique_ptr<ObsEvaluator> owned;  // when built from a Network
     const PositionEvaluator& eval;
@@ -130,6 +177,14 @@ struct Search::Impl {
     // The search's resolved modes (SearchConfig::values and ::chance for this board).
     bool zero_sum = false;
     bool exact_chance = false;
+    bool gumbel = false;
+    // The root's arrays, one entry per legal move (nodes[0].edges' order, fixed once set).
+    vector<double> root_prior, root_logp, root_noise;  // clean priors; the Gumbel draws
+    vector<uint32_t> root_n;                           // work space of root_scores
+    vector<double> root_q, root_sigma;
+    vector<int> schedule;       // halving_schedule
+    int root_pick = -1;         // the root edge the current simulation goes through (GUMBEL)
+    double root_net_value = 0;  // the first simulation's value, the root's own
 
     Impl(unique_ptr<ObsEvaluator> o, const PositionEvaluator& e, const SearchConfig& c)
         : owned(std::move(o)), eval(e), config(c) {}
@@ -195,13 +250,78 @@ struct Search::Impl {
         const bool first = !nodes[n].has_priors;
         nodes[n].prior_mask = d.mask;
         nodes[n].has_priors = true;
-        if (n == 0 && first && config.root_noise > 0) add_root_noise();
+        if (n == 0 && first) {
+            init_root(count);
+            if (config.root_noise > 0) add_root_noise();
+        }
+    }
+
+    // The root's clean priors (moves / probs hold them, every edge is in place) and, with
+    // RootMode::GUMBEL, its draws and schedule.
+    void init_root(int count) {
+        const size_t n = nodes[0].edges.size();
+        root_prior.assign(n, 0.0);
+        root_logp.assign(n, 0.0);
+        root_noise.assign(n, 0.0);
+        root_n.assign(n, 0);
+        root_q.assign(n, 0.0);
+        root_sigma.assign(n, 0.0);
+        for (int j = 0; j < count; ++j) root_prior[edge_for(0, moves[j])] = probs[j];
+        for (size_t e = 0; e < n; ++e) root_logp[e] = log(max(root_prior[e], 1e-300));
+        if (!gumbel) return;
+        if (config.gumbel_scale > 0) {
+            for (size_t e = 0; e < n; ++e) {
+                // unit_interval is in [0, 1): kept off 0, where log(-log u) is infinite.
+                const double u = max(unit_interval(random_u64(seed, GUMBEL_STREAM, e)), 1e-300);
+                root_noise[e] = -config.gumbel_scale * log(-log(u));
+            }
+        }
+        schedule = halving_schedule(min(config.gumbel_m, static_cast<int>(n)),
+                                    config.simulations);
+    }
+
+    // root_n, root_q (completed, the searcher's) and root_sigma from the root's edges now.
+    void root_scores() {
+        const vector<Edge>& edges = nodes[0].edges;
+        const int n = static_cast<int>(edges.size());
+        for (int e = 0; e < n; ++e) {
+            root_n[e] = edges[e].visits;
+            root_sigma[e] = edge_value(edges[e], me);
+        }
+        complete_q(root_prior.data(), root_n.data(), root_sigma.data(), n, root_net_value,
+                   root_q.data());
+        gumbel_sigma(root_q.data(), root_n.data(), n, config.c_visit, config.c_scale,
+                     root_sigma.data());
+    }
+
+    // The root edge with the best g + log P + sigma(q) among those with `need` visits, else (none
+    // has exactly that many) among all.
+    int best_root_edge(uint32_t need) {
+        root_scores();
+        int best = -1, any = -1;
+        double best_score = 0, any_score = 0;
+        for (int e = 0; e < static_cast<int>(root_n.size()); ++e) {
+            const double score = root_noise[e] + root_logp[e] + root_sigma[e];
+            if (any < 0 || score > any_score) {
+                any = e;
+                any_score = score;
+            }
+            if (root_n[e] == need && (best < 0 || score > best_score)) {
+                best = e;
+                best_score = score;
+            }
+        }
+        return best >= 0 ? best : any;
     }
 
     // PUCT over the moves legal now (see search.h); counts their availability.
     int select(int n, const Decision& d) {
         set_priors(n, d);
         Node& node = nodes[n];
+        if (n == 0 && gumbel) {
+            for (Edge& edge : node.edges) ++edge.available;
+            return root_pick;
+        }
         const uint8_t p = node.player;
         const double fpu = node.visits ? node.value[p] / node.visits : 0.0;
         int best = -1;
@@ -403,8 +523,18 @@ struct Search::Impl {
     BeliefState sim_b{};
     int via_node = -1, via_edge = -1;
 
+    // Simulations to run: with RootMode::GUMBEL the first, the root's own evaluation, is outside
+    // the budget.
+    int total_simulations() const { return config.simulations + (gumbel ? 1 : 0); }
+
     void begin_simulation(int i) {
-        const Deal& deal = deals[static_cast<size_t>(i) % deals.size()];
+        size_t k = static_cast<size_t>(i);
+        if (gumbel && i > 0) {
+            set_priors(0, root_d);
+            root_pick = best_root_edge(static_cast<uint32_t>(schedule[i - 1]));
+            k = nodes[0].edges[root_pick].visits;
+        }
+        const Deal& deal = deals[k % deals.size()];
         sim_s = deal.state;
         sim_b = deal.belief;
         sim_key = random_u64(seed, SIMULATE_STREAM, static_cast<uint64_t>(i));
@@ -425,6 +555,7 @@ struct Search::Impl {
                 edge.value[q] += v[q];
             }
         }
+        if (leaf == 0) root_net_value = v[me];
         if (leaf >= 0) {
             ++nodes[leaf].visits;
             for (int q = 0; q < NUM_PLAYERS; ++q) nodes[leaf].value[q] += v[q];
@@ -517,7 +648,7 @@ struct Search::Impl {
 
     // Runs simulations until one waits on the network or the budget is spent.
     void pump() {
-        while (sim_index < config.simulations) {
+        while (sim_index < total_simulations()) {
             if (!in_sim) {
                 begin_simulation(sim_index);
                 in_sim = true;
@@ -587,8 +718,14 @@ struct Search::Impl {
 
     void finish() {
         const Decision& d = root_d;
-        const Node& root = nodes[0];
+        set_priors(0, d);  // already set by any simulation past the first
         const int pick = choose(d);
+        const Node& root = nodes[0];
+        root_scores();
+        double top = -numeric_limits<double>::infinity(), z = 0;
+        for (size_t e = 0; e < root_logp.size(); ++e) top = max(top, root_logp[e] + root_sigma[e]);
+        for (size_t e = 0; e < root_logp.size(); ++e) z += exp(root_logp[e] + root_sigma[e] - top);
+        result.root_value = root_net_value;
         result.action = pick >= 0 ? root.edges[pick].action
                                   : top_move(pool.data() + root.logits, mask.data(), d.phase);
         result.simulations = config.simulations;
@@ -596,9 +733,16 @@ struct Search::Impl {
         result.nodes = static_cast<int>(nodes.size());
         result.max_depth = max_depth;
         result.root.clear();
-        for (const Edge& edge : root.edges) {
+        for (size_t e = 0; e < root.edges.size(); ++e) {
+            const Edge& edge = root.edges[e];
             if (!is_legal(d.mask, d.phase, edge.action)) continue;
-            RootMove move{edge.action, edge.prior, edge.visits, {}};
+            RootMove move;
+            move.action = edge.action;
+            move.prior = edge.prior;
+            move.visits = edge.visits;
+            move.log_prior = root_logp[e];
+            move.q = root_q[e];
+            move.policy = exp(root_logp[e] + root_sigma[e] - top) / z;
             for (int q = 0; q < NUM_PLAYERS; ++q) {
                 move.value[q] = edge_value(edge, q);
             }
@@ -620,6 +764,7 @@ struct Search::Impl {
                    (config.values == LeafValues::AUTO && two);
         exact_chance = config.chance == ChanceMode::EXACT ||
                        (config.chance == ChanceMode::AUTO && two);
+        gumbel = config.root == RootMode::GUMBEL;
         result = SearchResult{};
         requests.clear();
         wait = Wait::NONE;
@@ -674,13 +819,20 @@ struct Search::Impl {
         nodes[0].phase = d.phase;
         sim_index = 0;
         in_sim = false;
+        root_pick = -1;
+        root_net_value = 0;
         pump();
     }
 
     // The final choice among the root's moves legal in d (see search.h): the edge's index, or
     // -1 if none was visited.
-    int choose(const Decision& d) const {
+    int choose(const Decision& d) {
         const vector<Edge>& edges = nodes[0].edges;
+        if (gumbel) {
+            uint32_t most = 0;
+            for (const Edge& e : edges) most = max(most, e.visits);
+            return most > 0 ? best_root_edge(most) : -1;
+        }
         const auto counts = [&](const Edge& e) {
             return e.visits > 0 && is_legal(d.mask, d.phase, e.action);
         };
@@ -736,6 +888,15 @@ Search::Search(unique_ptr<ObsEvaluator> owned, const PositionEvaluator* evaluato
         throw invalid_argument("Search: root_noise must be in [0, 1]");
     }
     if (!(config.root_alpha > 0)) throw invalid_argument("Search: root_alpha must be > 0");
+    if (config.root == RootMode::GUMBEL) {
+        if (config.gumbel_m < 1) throw invalid_argument("Search: gumbel_m must be >= 1");
+        if (!(config.gumbel_scale >= 0) || !(config.c_visit >= 0) || !(config.c_scale >= 0)) {
+            throw invalid_argument("Search: gumbel_scale, c_visit and c_scale must be >= 0");
+        }
+        if (config.temperature > 0 || config.root_noise > 0) {
+            throw invalid_argument("Search: a Gumbel root takes no temperature or root noise");
+        }
+    }
     if (config.leaf == Leaf::VALUE && !e.has_value()) {
         throw invalid_argument("Search: value leaves need a network with a value head");
     }

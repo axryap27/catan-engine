@@ -72,6 +72,9 @@ struct ExpertGame {
 // types legal together).
 void visit_target(const SearchResult& result, Phase phase, float* target);
 
+// The search's improved policy (RootMove::policy) in the same two-part form.
+void improved_target(const SearchResult& result, Phase phase, float* target);
+
 // Plays `games` games (see above) with `net`, which needs a value head for value leaves and must
 // outlive the call. std::invalid_argument for games < 1, threads < 1, simulations < 2, or a
 // first_seed + games past 2^63.

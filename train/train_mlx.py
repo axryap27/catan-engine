@@ -2,7 +2,7 @@
 
     python train_mlx.py train --run-dir runs/mlx1 [--updates N --games-per-update G ...] [--source fake|cpp]
     python train_mlx.py bench [--n 262144] [--minibatch 16384] [--epochs 1] [--compute-dtype float16]
-    python train_mlx.py az --run-dir runs/1v1/az1 --init runs/1v1/ppo1/checkpoint.safetensors [--sims 200 ...]
+    python train_mlx.py az --run-dir runs/1v1/az1 --init runs/1v1/distill2_v2.safetensors [--sims 256 ...]
 
 `train` resumes run-dir/checkpoint.safetensors if present (config must match, except updates /
 checkpoint_every). Every PPOConfig field is a flag (--lr, --clip, --lam, --pool-frac, ...).
@@ -77,7 +77,8 @@ def cmd_az(args) -> None:
     from catan_rl.mlx_net import az as AZ
     fields = {f.name: getattr(args, f.name) for f in dataclasses.fields(AZ.AZConfig)}
     cfg = AZ.AZConfig(**fields)
-    source = AZ.CppAZSource(threads=args.threads, batch=args.batch, backend=args.backend)
+    source = AZ.CppAZSource(threads=args.threads, batch=args.batch, backend=args.backend,
+                            max_batch=args.max_batch, local_threads=args.local_threads)
     graph = None if args.init else graph_config(args)
     trainer = AZ.AZTrainer(cfg, args.run_dir, source, init=args.init, graph_cfg=graph)
     print(f"run {args.run_dir}: iteration {trainer.iteration}/{cfg.iterations}, "
@@ -164,7 +165,11 @@ def main() -> None:
     a.add_argument("--init", default=None, help="warm start for a new run")
     a.add_argument("--threads", type=int, default=0, help="self-play threads (0: all cores)")
     a.add_argument("--batch", type=int, default=16, help="games each thread searches together")
-    a.add_argument("--backend", choices=("blas", "portable"), default="blas")
+    a.add_argument("--backend", choices=("blas", "portable", "mlx"), default="blas",
+                   help="self-play's forward pass: C++ on the CPU, or mlx on the GPU (use --batch 128 or more)")
+    a.add_argument("--max-batch", type=int, default=1024, help="mlx: most positions per GPU batch")
+    a.add_argument("--local-threads", type=int, default=0,
+                   help="mlx: more self-play threads that run the net on the CPU (hybrid)")
     from catan_rl.mlx_net.az import AZConfig
     add_config_flags(a, AZConfig)
     d = sub.choices["distill"]

@@ -8,29 +8,44 @@ distil the search into the net -> export -> repeat.
 
 One iteration:
   1. export/current.bin <- the net; `source` plays cfg.games games of search self-play with it
-     in C++ (ce.graph_az_selfplay, selfplay/az.h): every decision with a choice is searched,
-     a FULL search (cfg.sims simulations, root Dirichlet noise) with probability
-     cfg.full_fraction, else a FAST one (cfg.fast_sims, no noise): playout cap randomization.
-     Moves are drawn from visits ** (1 / cfg.temperature) while the turn is below
-     cfg.temperature_turns (the setup is turn 0), then the most visited.
-  2. The rows become a shard (data/shard_<it>.npz) in a replay buffer of the most recent shards
-     holding at most cfg.buffer_rows rows (the newest shard always kept whole).
+     in C++ (ce.graph_az_selfplay, selfplay/az.h): every decision with a choice is searched with
+     cfg.sims simulations (setup decisions cfg.setup_multiplier times as many). The default root
+     is Gumbel with sequential halving (search/search.h): its draws (cfg.gumbel_scale) are the
+     exploration. With root="puct" it is Dirichlet noise (cfg.root_noise) and moves drawn from
+     visits ** (1 / cfg.temperature) below turn cfg.temperature_turns. cfg.fast_sims > 0 turns on
+     playout cap randomization: a full search with probability cfg.full_fraction, else a fast
+     one, which gives no policy target.
+  2. The rows become a shard (data/shard_<it>.npz) with their targets (below), in a replay buffer
+     of the most recent shards holding at most cfg.buffer_rows rows (the newest kept whole).
   3. steps = ceil(cfg.sample_reuse * new rows / cfg.minibatch) Adam steps on minibatches drawn
      uniformly from the buffer (so each row is used about sample_reuse times over its life):
-        policy = sum_i f_i CE_i / sum_i f_i,   f_i = 1 for full-search rows (fast rows give no
-                 policy target), CE = the two-part cross-entropy to the visit distribution
-                 (train.policy_cross_entropy: -sum_t pi(t) log P(t) - sum_t pi(t) sum_a
-                 pi(a|t) log P(a|t), the same factorisation as the policy)
-        value  = sum_i u_i BCE(value_logit_i, z_i) / sum_i u_i, u_i = 1 for every row (only full
-                 rows without cfg.fast_value), z_i = (1 - value_mix) * outcome_i + value_mix *
-                 root_value_i, outcome = 1 if the row's seat won, 0 if it lost, cfg.draw_value
-                 if a cap ended the game
-        loss   = policy_coef * policy + value_coef * value
+        loss   = policy_coef * policy + value_coef * value + anchor_coef * kl_gen
+        policy = the two-part cross-entropy to the policy target (train.policy_cross_entropy:
+                 -sum_t pi(t) log P(t) - sum_t pi(t) sum_a pi(a|t) log P(a|t), which is the joint
+                 cross-entropy over moves), averaged over the full-search rows
+        value  = BCE(value_logit, value target), averaged over every row (only full-search ones
+                 without cfg.fast_value)
+        kl_gen = KL(net that generated the row || net), over every row that has its logits
   4. metrics.jsonl gets one line (self-play stats; the fresh shard's losses BEFORE training on
      it, an honest held-out measure; the training means); checkpoint.safetensors (net + Adam +
      meta: config, graph config, iteration, the buffer's shard ids) every cfg.checkpoint_every
      iterations, with export/iter_<it>.bin. A restarted run resumes from the checkpoint and its
      shards; iteration k's self-play seed and minibatch draws are functions of (cfg.seed, k).
+
+Targets (the maths of jvstokes/catan's azero.py, checked against it in tests/test_mlx_az.py).
+Values here are P(win) in [0, 1]; theirs are v = 2 P - 1 in [-1, 1].
+  policy (policy_target="q"): pi(move) proportional to P_gen(move) exp(Q(move) / tau) over the
+     legal moves, P_gen the generating net's probabilities and Q the search's completed Q. A Q
+     difference on this scale is half theirs, so tau = 0.02 here is their 0.04. ("improved": the
+     search's own softmax(log P + sigma(Q)); "visits": the root visit shares.)
+  value: the lambda-return G_t = (1 - lambda) Q_t(move played) + lambda G_{t+1}, from the
+     decider's side: G_{t+1} becomes 1 - G_{t+1} when the next recorded decision is the other
+     player's. It ends with the game's outcome for the row's seat (1 won, 0 lost, draw_value if a
+     cap ended the game: then both seats', as in theirs, not one minus the other). A step is a
+     recorded decision, so a bank trade's give and receive are two where theirs has one.
+     value_lambda = 1 is the outcome alone, whose noise (one coin flip per game of about 190 rows)
+     the value head memorizes when an iteration has few games. value_mix then mixes in the
+     visit-weighted root value.
 
 Hidden information: the searches are SO-ISMCTS over the decider's own belief (search.h), so the
 policy target and root value use only what the decider knew; the outcome is the true result.
@@ -62,36 +77,55 @@ from catan_rl.mlx_net.train import PolicyTables, policy_cross_entropy
 class AZConfig:
     seed: int = 0
     iterations: int = 100
-    games: int = 256                 # self-play games per iteration
+    games: int = 512                 # self-play games per iteration
     # search (selfplay/az.h)
-    sims: int = 200                  # full searches
-    fast_sims: int = 32              # fast searches (0: every search full)
-    full_fraction: float = 0.25      # P(full search)
+    sims: int = 256                  # full searches
+    fast_sims: int = 0               # fast searches (0: every search full)
+    full_fraction: float = 0.25      # P(full search) when fast_sims > 0
+    setup_multiplier: int = 4        # setup decisions: always full, this many times the sims
     dets: int = 8                    # determinizations
     c_puct: float = 0.05
-    root_noise: float = 0.25         # Dirichlet share at the root of full searches
+    root: str = "gumbel"             # gumbel (sequential halving) or puct
+    gumbel_m: int = 16               # root moves considered
+    gumbel_scale: float = 1.0        # Gumbel noise (the exploration; 0: none)
+    c_visit: float = 50.0            # sigma's constants (scale-free: search.h)
+    c_scale: float = 0.1
+    root_noise: float = 0.0          # puct: Dirichlet share at the root of full searches
     root_alpha: float = 0.3
     temperature: float = 1.0
-    temperature_turns: int = 8       # moves drawn from the visits while turn < this (setup = 0)
+    temperature_turns: int = 0       # puct: moves drawn from the visits while turn < this
     opponents: str = "network"       # search's opponent model: network (max^n) or policy
     values: str = "auto"             # leaf values: zerosum, perseat, auto (zerosum in 1v1)
     chance: str = "auto"             # chance outcomes: exact, sampled, auto (exact in 1v1)
-    # replay buffer and optimisation
-    buffer_rows: int = 250_000       # ~1.8 GB at fp16 inputs
-    sample_reuse: float = 3.0        # expected uses of a row over its life in the buffer
-    minibatch: int = 1024
-    lr: float = 1e-4
-    policy_coef: float = 1.0
-    value_coef: float = 1.0
-    fast_value: bool = True          # fast-search rows train the value head too
+    # targets
+    policy_target: str = "q"         # q, improved or visits
+    tau: float = 0.02                # policy_target q: temperature on the P(win) scale
+    value_lambda: float = 0.97       # 1: the outcome
     value_mix: float = 0.0           # weight of the root search value in the value target
     draw_value: float = 0.0          # outcome of a capped game
+    # replay buffer and optimisation
+    buffer_rows: int = 250_000       # ~2.1 GB
+    sample_reuse: float = 2.0        # expected uses of a row over its life in the buffer
+    minibatch: int = 1024
+    lr: float = 3e-5
+    policy_coef: float = 1.0
+    value_coef: float = 1.0
+    anchor_coef: float = 0.0         # KL(generating net || net)
+    fast_value: bool = True          # fast-search rows train the value head too
     max_grad_norm: float = 1.0       # 0: no clipping
     # run
     checkpoint_every: int = 1
     keep_shards: bool = False        # keep shards that fell out of the buffer on disk
     feature_version: int = 0         # graphnet_export feature_version (0: the engine's)
     compile: bool = True
+
+    def __post_init__(self):
+        if self.policy_target not in ("q", "improved", "visits"):
+            raise ValueError(f"policy_target must be q, improved or visits, got {self.policy_target}")
+        if not self.tau > 0:
+            raise ValueError("tau must be > 0")
+        if not 0 <= self.value_lambda <= 1:
+            raise ValueError("value_lambda must be in [0, 1]")
 
     def steps_for(self, new_rows: int) -> int:
         return max(1, math.ceil(self.sample_reuse * new_rows / self.minibatch))
@@ -110,39 +144,89 @@ def selfplay_seed(seed: int, iteration: int) -> int:
     return (seed * 1_000_003 + iteration * 7919 + 17) % (2 ** 31)
 
 
+class MLXForward:
+    """forward(x) for graph_az_selfplay: the net on MLX's default device (the GPU), in float16 or
+    (half=False) float32. Batches are padded to a power of two, so few shapes are compiled. Results differ from the
+    float32 net's by half-precision rounding (tools/az_bench.py --error measures it), and a row's may depend on its batch's size."""
+
+    def __init__(self, net: M.GraphNet, min_batch: int = 64, half: bool = True):
+        self.net = M.GraphNet(net.cfg)
+        dtype = mx.float16 if half else mx.float32
+        M.load_state_dict(self.net, {k: v.astype(dtype) if v.dtype == mx.float32 else v
+                                     for k, v in M.state_dict(net).items()})
+        self.min_batch = min_batch
+
+        def f(x):
+            out = self.net.outputs(x.astype(dtype), aux=False)
+            return out["logits"].astype(mx.float32), mx.sigmoid(out["value_logit"].astype(mx.float32))
+        self._f = mx.compile(f)
+
+    def __call__(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        n = len(x)
+        size = max(self.min_batch, 1 << (n - 1).bit_length())
+        if size > n:
+            x = np.concatenate([x, np.zeros((size - n, x.shape[1]), x.dtype)])
+        logits, win = self._f(mx.array(x))
+        mx.eval(logits, win)
+        return np.array(logits)[:n], np.array(win)[:n]
+
+
 class CppAZSource:
-    """source(weights_path, n_games, seed, cfg) -> ce.graph_az_selfplay's dict (x as fp16)."""
+    """source(weights_path, n_games, seed, cfg) -> ce.graph_az_selfplay's dict (x as fp16).
+
+    backend: "blas" or "portable" (the C++ net on the CPU, one forward pass per thread and round)
+    or "mlx" (MLXForward on this thread, all threads' positions merged up to max_batch; needs
+    self.net, which AZTrainer sets to the net it exported); local_threads more threads then run
+    the C++ net on the CPU beside it, local_batch games each (hybrid). threads x batch games are searched at
+    once: with mlx some hundreds, or the GPU's batches are small."""
 
     def __init__(self, threads: int | None = None, batch: int = 16, backend: str = "blas",
-                 variant: str = "dcog1v1"):
+                 variant: str = "dcog1v1", max_batch: int = 1024,
+                 local_threads: int = 0, local_batch: int = 16, served_min: int = 32):
         from catan_rl.engine import ce
         self.ce = ce
         self.threads = threads or os.cpu_count() or 1
         self.batch = batch
         self.backend = backend if backend != "blas" or ce.GraphNet.blas_available() else "portable"
         self.variant = variant
+        self.max_batch, self.local_threads, self.local_batch = max_batch, local_threads, local_batch
+        self.served_min = served_min
+        self.net: M.GraphNet | None = None
         self.last_stats: dict = {}
-        if self.backend == "blas":
+        if self.backend != "portable" and ce.GraphNet.blas_available():
             ce.GraphNet.blas_single_threaded()
 
     def __call__(self, weights_path: str, n_games: int, seed: int, cfg: AZConfig) -> dict:
         ce = self.ce
         net = ce.GraphNet(Path(weights_path).read_bytes())
-        net.set_backend(self.backend)
+        forward = None
+        if self.backend == "mlx":
+            if self.net is None:
+                raise ValueError("CppAZSource: backend mlx needs source.net")
+            forward = MLXForward(self.net)
+            if ce.GraphNet.blas_available():     # the local threads' forward passes
+                net.set_backend("blas")
+        else:
+            net.set_backend(self.backend)
         raw = ce.graph_az_selfplay(
             net, int(n_games), first_seed=board_seed(seed), seed=int(seed), threads=self.threads,
             batch=self.batch, simulations=cfg.sims, fast_simulations=cfg.fast_sims,
             full_fraction=cfg.full_fraction, determinizations=cfg.dets, c_puct=cfg.c_puct,
             root_noise=cfg.root_noise, root_alpha=cfg.root_alpha, temperature=cfg.temperature,
             temperature_turns=cfg.temperature_turns, opponents=cfg.opponents, half=True,
-            variant=self.variant, values=cfg.values, chance=cfg.chance)
+            variant=self.variant, values=cfg.values, chance=cfg.chance, root=cfg.root,
+            gumbel_m=cfg.gumbel_m, gumbel_scale=cfg.gumbel_scale, c_visit=cfg.c_visit,
+            c_scale=cfg.c_scale, setup_multiplier=cfg.setup_multiplier, forward=forward,
+            max_batch=self.max_batch, local_threads=self.local_threads, local_batch=self.local_batch,
+            served_min=self.served_min)
         self.last_stats = raw.pop("stats")
         return raw
 
 
 # ---- targets and the replay buffer ---------------------------------------------------------------
 
-SHARD_KEYS = ("x", "mask", "target", "phase", "full", "outcome", "root_value", "seat", "turn")
+SHARD_KEYS = ("x", "mask", "target", "phase", "full", "outcome", "root_value", "seat", "turn",
+              "ret", "logits", "q")
 
 
 def outcomes(raw: dict, draw_value: float) -> np.ndarray:
@@ -155,21 +239,100 @@ def outcomes(raw: dict, draw_value: float) -> np.ndarray:
     return out
 
 
-def make_shard(raw: dict, draw_value: float) -> dict:
-    """The rows of one self-play batch as the buffer stores them."""
-    return {"x": np.asarray(raw["x"]).astype(np.float16, copy=False),
+def _log_softmax(z: np.ndarray, m: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """(log softmax of z over the entries of m along the last axis, -inf outside; its logsumexp)."""
+    z = np.where(m, z, -np.inf)
+    top = z.max(-1, keepdims=True)
+    top = np.where(np.isfinite(top), top, 0.0)
+    with np.errstate(divide="ignore"):
+        lse = top + np.log(np.exp(z - top).sum(-1, keepdims=True))
+    return z - np.where(np.isfinite(lse), lse, 0.0), lse[..., 0]
+
+
+def improved_policy(logits: np.ndarray, q: np.ndarray, mask: np.ndarray, phase: np.ndarray,
+                    tau: float, tables: PolicyTables) -> np.ndarray:
+    """pi(t, a) proportional to P(t) P(a | t) exp(q(t, a) / tau) over the legal moves, in the
+    two-part layout: (B, mask_size) float32 with pi(t) in the type columns, pi(a | t) in t's
+    section. logits: the generating net's (any normalization); q: graph_az_selfplay's layout."""
+    b, nt = len(mask), tables.num_types
+    m = np.concatenate([np.asarray(mask) != 0, np.zeros((b, 1), bool)], 1)
+    lg = np.concatenate([np.asarray(logits, np.float64), np.zeros((b, 1))], 1)
+    qq = np.concatenate([np.asarray(q, np.float64), np.zeros((b, 1))], 1) / tau
+    out = np.zeros((b, m.shape[1]), np.float64)
+    type_logp, _ = _log_softmax(lg[:, :nt], m[:, :nt])
+    n_sec = len(tables.section_columns)
+    gain = np.zeros((b, n_sec))              # log sum_a P(a | t) exp(q / tau), per section
+    for s in range(1, n_sec):
+        cols = tables.section_columns[s]
+        logp, _ = _log_softmax(lg[:, cols], m[:, cols])
+        post, gain[:, s] = _log_softmax(logp + qq[:, cols], m[:, cols])
+        rows = m[:, cols].any(1)
+        real = cols < m.shape[1] - 1
+        out[np.ix_(rows, cols[real])] = np.exp(post[rows][:, real])
+    section = np.broadcast_to(tables.type_section, (b, nt)).copy()
+    picking = np.isin(np.asarray(phase), tables.pick_phases)
+    section[picking, tables.play_dev] = tables.resource_section
+    own = np.where(section == 0, qq[:, :nt], np.take_along_axis(gain, section, 1))
+    post, _ = _log_softmax(type_logp + own, m[:, :nt])
+    out[:, :nt] = np.exp(post)
+    # A section none of whose types is legal has no legal entries; the padding column goes.
+    return out[:, :-1].astype(np.float32)
+
+
+def lambda_returns(played_q: np.ndarray, outcome: np.ndarray, seat: np.ndarray, game: np.ndarray,
+                   lam: float) -> np.ndarray:
+    """(N,) float32 in [0, 1]: each row's lambda-return for its own seat (the module docstring).
+    Rows are game by game in play order; outcome is the row's seat's."""
+    b = 2.0 * np.asarray(played_q, np.float64) - 1.0
+    z = 2.0 * np.asarray(outcome, np.float64) - 1.0
+    seat, game = np.asarray(seat), np.asarray(game)
+    out = np.empty(len(b))
+    h, w = 0.0, 1.0   # the bootstrapped part, from row i's side; the outcome's weight
+    for i in range(len(b) - 1, -1, -1):
+        if i == len(b) - 1 or game[i] != game[i + 1]:
+            h, w = 0.0, 1.0
+        elif seat[i] != seat[i + 1]:
+            h = -h
+        h = (1.0 - lam) * b[i] + lam * h
+        w *= lam
+        out[i] = h + w * z[i]
+    return (0.5 * (out + 1.0)).astype(np.float32)
+
+
+def policy_targets(raw: dict, cfg: AZConfig, tables: PolicyTables | None) -> np.ndarray:
+    if cfg.policy_target == "visits":
+        return np.asarray(raw["target"])
+    if cfg.policy_target == "improved":
+        return np.asarray(raw["improved"])
+    if tables is None:
+        raise ValueError("policy_target q needs the policy tables")
+    parts = [improved_policy(raw["logits"][lo:lo + 16384], raw["q"][lo:lo + 16384],
+                             raw["mask"][lo:lo + 16384], raw["phase"][lo:lo + 16384], cfg.tau, tables)
+             for lo in range(0, len(raw["phase"]), 16384)]
+    return np.concatenate(parts) if parts else np.asarray(raw["target"])
+
+
+def make_shard(raw: dict, cfg: AZConfig, tables: PolicyTables | None = None) -> dict:
+    """The rows of one self-play batch as the buffer stores them, targets included."""
+    outcome = outcomes(raw, cfg.draw_value)
+    ret = outcome
+    if cfg.value_lambda < 1:
+        ret = lambda_returns(raw["played_q"], outcome, raw["seat"], raw["game"], cfg.value_lambda)
+    return {"ret": ret, "logits": np.asarray(raw["logits"]).astype(np.float16),
+            "q": np.asarray(raw["q"]).astype(np.float16),
+            "x": np.asarray(raw["x"]).astype(np.float16, copy=False),
             "mask": np.asarray(raw["mask"]).astype(np.uint8, copy=False),
-            "target": np.asarray(raw["target"]).astype(np.float16),
+            "target": policy_targets(raw, cfg, tables).astype(np.float16),
             "phase": np.asarray(raw["phase"]).astype(np.uint8),
             "full": np.asarray(raw["full"]).astype(np.uint8),
-            "outcome": outcomes(raw, draw_value),
+            "outcome": outcome,
             "root_value": np.nan_to_num(np.asarray(raw["root_value"], np.float32), nan=0.5),
             "seat": np.asarray(raw["seat"]).astype(np.uint8),
             "turn": np.asarray(raw["turn"]).astype(np.int32)}
 
 
 def value_targets(rows: dict, value_mix: float) -> np.ndarray:
-    return ((1 - value_mix) * rows["outcome"] + value_mix * rows["root_value"]).astype(np.float32)
+    return ((1 - value_mix) * rows["ret"] + value_mix * rows["root_value"]).astype(np.float32)
 
 
 class ReplayBuffer:
@@ -213,15 +376,22 @@ def save_shard(path: Path, shard: dict) -> None:
 
 
 def load_shard(path: Path) -> dict:
+    """A saved shard. One from before the lambda-returns trained on the outcome and has no
+    generator logits (all 0: no anchor for its rows) or Q."""
     with np.load(path) as f:
-        return {k: f[k] for k in SHARD_KEYS}
+        out = {k: f[k] for k in SHARD_KEYS if k in f}
+    out.setdefault("ret", out["outcome"])
+    for k in ("logits", "q"):
+        out.setdefault(k, np.zeros(out["mask"].shape, np.float16))
+    return out
 
 
 # ---- loss and the compiled step ------------------------------------------------------------------
 
 def az_loss(net, batch: dict, tables: PolicyTables, cfg: AZConfig):
     """(total, metrics). batch: x, mask, phase (int), target (float), vtarget, pw (policy row
-    weights: the full-search rows), vw (value row weights)."""
+    weights: the full-search rows), vw (value row weights), gen (the generating net's two-part
+    policy), aw (anchor row weights: the rows that have it), outcome."""
     out = net.outputs(batch["x"], aux=False)
     ce, ent = policy_cross_entropy(out["logits"], batch["mask"], batch["phase"], batch["target"], tables)
     pw, vw = batch["pw"], batch["vw"]
@@ -230,11 +400,19 @@ def az_loss(net, batch: dict, tables: PolicyTables, cfg: AZConfig):
     vt = batch["vtarget"]
     bce = nn.losses.binary_cross_entropy(out["value_logit"], vt, with_logits=True, reduction="none")
     value = (vw * bce).sum() / vden
+    gen_ce, gen_h = policy_cross_entropy(out["logits"], batch["mask"], batch["phase"], batch["gen"], tables)
+    aw = batch["aw"]
+    kl_gen = (aw * (gen_ce - gen_h)).sum() / mx.maximum(aw.sum(), 1.0)
     total = cfg.policy_coef * policy + cfg.value_coef * value
+    if cfg.anchor_coef:
+        total = total + cfg.anchor_coef * kl_gen
+    outcome_bce = nn.losses.binary_cross_entropy(out["value_logit"], batch["outcome"], with_logits=True,
+                                                 reduction="none")
     p = mx.sigmoid(out["value_logit"])
     metrics = {"policy": policy, "kl": (pw * (ce - ent)).sum() / pden, "value": value,
                "value_mse": (vw * (p - vt) ** 2).sum() / vden,
-               "target_entropy": (pw * ent).sum() / pden, "loss": total}
+               "outcome_bce": (vw * outcome_bce).sum() / vden,
+               "target_entropy": (pw * ent).sum() / pden, "kl_gen": kl_gen, "loss": total}
     return total, metrics
 
 
@@ -257,11 +435,15 @@ def make_step(net, optimizer, tables: PolicyTables, cfg: AZConfig):
 
 def to_batch(arrays: dict, idx: np.ndarray, cfg: AZConfig) -> dict:
     full = arrays["full"][idx].astype(np.float32)
-    rows = {k: arrays[k][idx] for k in ("outcome", "root_value")}
+    rows = {k: arrays[k][idx] for k in ("ret", "root_value")}
+    logits = arrays["logits"][idx].astype(np.float32)
+    gen = np.where(arrays["mask"][idx] != 0, np.exp(logits), 0.0).astype(np.float32)
     return {"x": mx.array(arrays["x"][idx]).astype(mx.float32), "mask": mx.array(arrays["mask"][idx]),
             "phase": mx.array(arrays["phase"][idx].astype(np.int32)),
             "target": mx.array(arrays["target"][idx]).astype(mx.float32),
             "vtarget": mx.array(value_targets(rows, cfg.value_mix)),
+            "gen": mx.array(gen), "aw": mx.array((logits != 0).any(1).astype(np.float32)),
+            "outcome": mx.array(arrays["outcome"][idx].astype(np.float32)),
             "pw": mx.array(full), "vw": mx.array(np.ones_like(full) if cfg.fast_value else full)}
 
 
@@ -361,16 +543,22 @@ class AZTrainer:
         nfull = max(float(arrays["full"][idx].sum()), 1.0)
         nval = float(len(idx)) if self.config.fast_value else nfull
         sums: dict[str, float] = {}
+        value_keys = ("value", "value_mse", "outcome_bce")
+        nanchor = 0.0
         for lo in range(0, len(idx), 2048):
             part = idx[lo:lo + 2048]
             b = to_batch(arrays, part, self.config)
             _, m = az_loss(self.net, b, self.tables, self.config)
-            pw, vw = float(b["pw"].sum()), float(b["vw"].sum())
+            pw, vw, aw = (float(b[k].sum()) for k in ("pw", "vw", "aw"))
+            nanchor += aw
             for k, v in m.items():   # undo the per-chunk means, re-weight by the chunk's rows
-                w = vw if k in ("value", "value_mse") else pw
+                w = vw if k in value_keys else aw if k == "kl_gen" else pw
                 sums[k] = sums.get(k, 0.0) + float(v) * max(w, 0.0)
-        out = {k: v / (nval if k in ("value", "value_mse") else nfull) for k, v in sums.items()}
-        out["loss"] = self.config.policy_coef * out["policy"] + self.config.value_coef * out["value"]
+        out = {k: v / (nval if k in value_keys else max(nanchor, 1.0) if k == "kl_gen" else nfull)
+               for k, v in sums.items()}
+        c = self.config
+        out["loss"] = (c.policy_coef * out["policy"] + c.value_coef * out["value"]
+                       + c.anchor_coef * out["kl_gen"])
         return out
 
     def train(self, steps: int) -> dict:
@@ -394,9 +582,11 @@ class AZTrainer:
         it = self.iteration
         t0 = time.time()
         weights = self.export(self.run_dir / "export" / "current.bin")
+        if getattr(self.source, "backend", None) == "mlx":
+            self.source.net = self.net
         raw = self.source(weights, c.games, selfplay_seed(c.seed, it), c)
         t1 = time.time()
-        shard = make_shard(raw, c.draw_value)
+        shard = make_shard(raw, c, self.tables)
         if len(shard["phase"]) == 0:
             raise RuntimeError("self-play recorded no rows")
         save_shard(self.shard_path(it), shard)
@@ -480,12 +670,15 @@ class AZTrainer:
 
 
 # What a checkpoint saved before a key existed ran with: resuming it needs these settings.
-_LEGACY = {"values": "perseat", "chance": "sampled"}
+# (The Gumbel constants, tau and the like did not exist and do nothing under these.)
+_LEGACY = {"values": "perseat", "chance": "sampled", "root": "puct", "setup_multiplier": 1,
+           "policy_target": "visits", "value_lambda": 1.0, "anchor_coef": 0.0}
+_LEGACY_UNUSED = ("gumbel_m", "gumbel_scale", "c_visit", "c_scale", "tau")
 
 
 def _check_resume(config: AZConfig, saved: dict) -> None:
     now = dataclasses.asdict(config)
-    saved = {**_LEGACY, **saved}
+    saved = {**_LEGACY, **{k: now[k] for k in _LEGACY_UNUSED}, **saved}
     diff = {k: (saved.get(k), now[k]) for k in now if k not in _RESUME_FREE and saved.get(k) != now[k]}
     if diff:
         raise ValueError(f"config differs from the checkpoint's (saved, now): {diff}")

@@ -897,7 +897,8 @@ class GraphPlayer {
 public:
     GraphPlayer(shared_ptr<GraphNet> net, int simulations, bool sample, int determinizations,
                 double c_puct, double temperature, const string& opponents, const string& leaf,
-                const string& values, const string& chance, bool legacy_features)
+                const string& values, const string& chance, bool legacy_features,
+                const string& root, int gumbel_m, double gumbel_scale, double c_visit, double c_scale)
         : net_(std::move(net)), eval_(make_eval(*net_, legacy_features)) {
         if (simulations < 0) throw py::value_error("GraphPlayer: simulations must be >= 0");
         if (simulations >= 2) {
@@ -918,9 +919,14 @@ public:
             try {
                 c.values = leaf_values_from(values);
                 c.chance = chance_mode_from(chance);
+                c.root = root_mode_from(root);
             } catch (const invalid_argument& e) {
                 throw py::value_error(string("GraphPlayer: ") + e.what());
             }
+            c.gumbel_m = gumbel_m;
+            c.gumbel_scale = gumbel_scale;
+            c.c_visit = c_visit;
+            c.c_scale = c_scale;
             if (leaf == "value") {
                 c.leaf = Leaf::VALUE;
             } else if (leaf == "greedy-rollout") {
@@ -960,6 +966,32 @@ public:
         return {idx(a.type), a.arg};
     }
 
+    // The latest searched decision (SearchResult), root moves in legal order.
+    py::dict last_search() const {
+        if (!search_ || search_->stats().searched == 0) {
+            throw py::value_error("GraphPlayer.last_search: nothing searched yet");
+        }
+        const SearchResult& r = search_->last();
+        py::list root;
+        for (const RootMove& m : r.root) {
+            py::dict d;
+            d["action"] = py::make_tuple(idx(m.action.type), static_cast<int>(m.action.arg));
+            d["visits"] = m.visits;
+            d["prior"] = m.prior;
+            d["log_prior"] = m.log_prior;
+            d["q"] = m.q;
+            d["policy"] = m.policy;
+            root.append(d);
+        }
+        py::dict out;
+        out["action"] = py::make_tuple(idx(r.action.type), static_cast<int>(r.action.arg));
+        out["simulations"] = r.simulations;
+        out["evaluations"] = r.evaluations;
+        out["root_value"] = r.root_value;
+        out["root"] = root;
+        return out;
+    }
+
     py::dict stats() const {
         const PlayerStats& s = search_ ? search_->stats() : net_player_->stats();
         py::dict d;
@@ -990,12 +1022,16 @@ void bind_graph_player(py::module_& m) {
     py::class_<GraphPlayer>(m, "GraphPlayer",
                             "A GraphNet choosing a dcog1v1 Game's move: raw or with search.")
         .def(py::init<shared_ptr<GraphNet>, int, bool, int, double, double, const string&,
-                      const string&, const string&, const string&, bool>(),
+                      const string&, const string&, const string&, bool, const string&,
+                      int, double, double, double>(),
              py::arg("net"), py::arg("simulations") = 0, py::arg("sample") = false,
              py::arg("determinizations") = 8, py::arg("c_puct") = 0.05,
              py::arg("temperature") = 0.0, py::arg("opponents") = "network",
              py::arg("leaf") = "value", py::arg("values") = "auto",
-             py::arg("chance") = "auto", py::arg("legacy_features") = false)
+             py::arg("chance") = "auto", py::arg("legacy_features") = false,
+             py::arg("root") = "puct", py::arg("gumbel_m") = 16, py::arg("gumbel_scale") = 0.0, py::arg("c_visit") = 50.0,
+             py::arg("c_scale") = 0.1)
+        .def("last_search", &GraphPlayer::last_search)
         .def("choose", &GraphPlayer::choose, py::arg("game"), py::arg("rng") = 0)
         .def("stats", &GraphPlayer::stats);
 }

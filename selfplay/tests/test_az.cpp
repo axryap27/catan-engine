@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
@@ -22,6 +23,7 @@
 #include <vector>
 
 #include "catan/az.h"
+#include "catan/batch_rollout.h"
 #include "catan/belief.h"
 #include "catan/board.h"
 #include "catan/chance.h"
@@ -632,6 +634,562 @@ TEST_CASE("az self-play refuses bad options", "[az]") {
     o = ok;
     o.search.root_noise = -1;
     REQUIRE_THROWS_AS(run_az_selfplay(ev, 1, o), invalid_argument);
+}
+
+// ---- the Gumbel root (search.h RootMode) ------------------------------------------------------
+
+namespace {
+
+SearchConfig gumbel_config(int sims, double scale = 0) {
+    SearchConfig c;
+    c.simulations = sims;
+    c.determinizations = 4;
+    c.root = RootMode::GUMBEL;
+    c.gumbel_scale = scale;
+    return c;
+}
+
+// The visit counts a schedule leaves, largest first: at every step the moves that need `v`
+// visits exist.
+vector<int> schedule_visits(int m, int sims) {
+    vector<int> n(m, 0);
+    for (const int need : halving_schedule(m, sims)) {
+        const auto it = find(n.begin(), n.end(), need);
+        REQUIRE(it != n.end());
+        ++*it;
+    }
+    sort(n.rbegin(), n.rend());
+    return n;
+}
+
+// Values a fixed function of who asks: P(seat 0 wins) = 0.8 in every position, uniform logits.
+class SeatValue final : public PositionEvaluator {
+public:
+    explicit SeatValue(const PositionEvaluator& base) : base_(base) {}
+    bool has_value() const override { return true; }
+    InputKind input_kind() const override { return base_.input_kind(); }
+    size_t input_bytes() const override { return sizeof(float); }
+    const MaskLayout& mask_layout() const override { return base_.mask_layout(); }
+    void encode_input(const EvalPosition& p, void* input) const override {
+        const float v = p.seat == 0 ? 0.8f : 0.2f;
+        memcpy(input, &v, sizeof v);
+    }
+    void forward(const void* inputs, int n, const uint8_t*, float* logits, float* win_prob,
+                 EvalScratch&) const override {
+        fill(logits, logits + static_cast<size_t>(n) * MASK_SIZE, 0.0f);
+        if (win_prob) memcpy(win_prob, inputs, sizeof(float) * n);
+    }
+
+private:
+    const PositionEvaluator& base_;
+};
+
+// A GraphNet that is not told which seat it plays (the encoder's one absolute feature).
+class SeatBlind final : public PositionEvaluator {
+public:
+    explicit SeatBlind(const GraphEvaluator& base) : base_(base) {}
+    bool has_value() const override { return true; }
+    InputKind input_kind() const override { return base_.input_kind(); }
+    size_t input_bytes() const override { return base_.input_bytes(); }
+    const MaskLayout& mask_layout() const override { return base_.mask_layout(); }
+    void encode_input(const EvalPosition& p, void* input) const override {
+        base_.encode_input(p, input);
+        const float zero = 0;
+        memcpy(static_cast<uint8_t*>(input) + sizeof(float) * (GRAPH_GLOBAL_AT + GG_FIRST), &zero,
+               sizeof zero);
+    }
+    void forward(const void* inputs, int n, const uint8_t* masks, float* logits, float* win_prob,
+                 EvalScratch& scratch) const override {
+        base_.forward(inputs, n, masks, logits, win_prob, scratch);
+    }
+
+private:
+    const GraphEvaluator& base_;
+};
+
+float half_to_float(uint16_t h) {
+    const int e = h >> 10 & 31, m = h & 1023;  // no infinities or NaNs here
+    const float a = e ? ldexp(1024.0f + m, e - 25) : ldexp(static_cast<float>(m), -24);
+    return h & 0x8000 ? -a : a;
+}
+
+// A GraphNet that reads its inputs as half floats, as a served forward pass does.
+class HalfInputs final : public PositionEvaluator {
+public:
+    explicit HalfInputs(const GraphEvaluator& base) : base_(base) {}
+    bool has_value() const override { return true; }
+    InputKind input_kind() const override { return base_.input_kind(); }
+    size_t input_bytes() const override { return base_.input_bytes(); }
+    const MaskLayout& mask_layout() const override { return base_.mask_layout(); }
+    void encode_input(const EvalPosition& p, void* input) const override {
+        base_.encode_input(p, input);
+        auto* bytes = static_cast<uint8_t*>(input);
+        for (size_t i = 0; i < input_bytes(); i += sizeof(float)) {
+            float x;
+            memcpy(&x, bytes + i, sizeof x);
+            x = half_to_float(float_to_half(x));
+            memcpy(bytes + i, &x, sizeof x);
+        }
+    }
+    void forward(const void* inputs, int n, const uint8_t* masks, float* logits, float* win_prob,
+                 EvalScratch& scratch) const override {
+        base_.forward(inputs, n, masks, logits, win_prob, scratch);
+    }
+
+private:
+    const GraphEvaluator& base_;
+};
+
+// The same position with seats 0 and 1 exchanged.
+Point swap_seats(const Point& p) {
+    Point q = p;
+    const auto other = [](uint8_t s) { return s < 2 ? static_cast<uint8_t>(1 - s) : s; };
+    PublicState& u = q.state.pub;
+    swap(u.roads[0], u.roads[1]);
+    for (uint8_t& v : u.vertex) {
+        if (vertex_occupied(v)) v ^= 1 << 2;
+    }
+    for (auto* a : {&u.hand_size, &u.dev_count, &u.knights_played, &u.public_vp, &u.road_len,
+                    &u.pending_discard, &u.balanced.sevens}) {
+        swap((*a)[0], (*a)[1]);
+    }
+    swap(u.pieces_left[0], u.pieces_left[1]);
+    u.current_player = other(u.current_player);
+    u.longest_road_holder = other(u.longest_road_holder);
+    u.largest_army_holder = other(u.largest_army_holder);
+    u.steal_victim = other(u.steal_victim);
+    if (u.balanced.streak) u.balanced.streak_seat = other(u.balanced.streak_seat);
+    u.balanced.rolled = static_cast<uint8_t>((u.balanced.rolled & 1) << 1 |
+                                             (u.balanced.rolled >> 1 & 1));
+    swap(q.state.hid.hands[0], q.state.hid.hands[1]);
+    swap(q.state.hid.dev_held[0], q.state.hid.dev_held[1]);
+    swap(q.belief.hand[0], q.belief.hand[1]);
+    for (auto& row : q.belief.hand) swap(row[0], row[1]);
+    swap(q.belief.vp_at_turn_end[0], q.belief.vp_at_turn_end[1]);
+    swap(q.belief.dev_played_by[0], q.belief.dev_played_by[1]);
+    q.decision = next_decision(q.board, q.state);
+    return q;
+}
+
+}  // namespace
+
+TEST_CASE("halving schedule: the whole budget, in rounds over m, m/2, ... 2 moves", "[gumbel]") {
+    // 64 simulations over 16 moves: 16 x 1, 8 x 2, 4 x 4, 2 x 8.
+    const vector<int> s = halving_schedule(16, 64);
+    REQUIRE(s.size() == 64);
+    int at = 0;
+    for (const auto& [moves, from, to] :
+         vector<array<int, 3>>{{16, 0, 1}, {8, 1, 3}, {4, 3, 7}, {2, 7, 15}}) {
+        for (int v = from; v < to; ++v) {
+            for (int i = 0; i < moves; ++i) REQUIRE(s[at++] == v);
+        }
+    }
+    REQUIRE(at == 64);
+    const vector<int> n64 = schedule_visits(16, 64);
+    REQUIRE(vector<int>(n64.begin(), n64.begin() + 5) == vector<int>{15, 15, 7, 7, 3});
+    REQUIRE(n64.back() == 1);
+    REQUIRE(halving_schedule(1, 4) == vector<int>{0, 1, 2, 3});
+    REQUIRE(halving_schedule(16, 3) == vector<int>{0, 0, 0});  // a budget below one round
+    REQUIRE(halving_schedule(5, 0).empty());
+    for (const int m : {2, 3, 5, 7, 13, 16, 40}) {
+        for (const int sims : {2, 9, 32, 100, 256, 1000}) {
+            const vector<int> n = schedule_visits(m, sims);
+            int total = 0;
+            for (const int v : n) total += v;
+            REQUIRE(total == sims);
+            REQUIRE(static_cast<int>(halving_schedule(m, sims).size()) == sims);
+            if (sims >= m) REQUIRE(n.back() >= 1);
+        }
+    }
+}
+
+TEST_CASE("completed Q and sigma on fixed numbers", "[gumbel]") {
+    const vector<double> prior = {0.5, 0.3, 0.2}, q = {0.6, 0.4, 0.0};
+    const vector<uint32_t> visits = {3, 1, 0};
+    double out[3], sigma[3];
+    complete_q(prior.data(), visits.data(), q.data(), 3, 0.5, out);
+    // v_mix = (0.5 + 4 (0.5 0.6 + 0.3 0.4) / 0.8) / 5 = (0.5 + 2.1) / 5 = 0.52
+    REQUIRE(out[0] == 0.6);
+    REQUIRE(out[1] == 0.4);
+    REQUIRE(fabs(out[2] - 0.52) < 1e-12);
+    gumbel_sigma(out, visits.data(), 3, 50, 0.1, sigma);  // scale (50 + 3) 0.1
+    REQUIRE(fabs(sigma[0] - 5.3) < 1e-12);
+    REQUIRE(fabs(sigma[1]) < 1e-12);
+    REQUIRE(fabs(sigma[2] - 5.3 * 0.6) < 1e-9);
+    // The same on the reference's [-1, 1] scale: q completes to 2 q - 1, sigma is unchanged.
+    vector<double> wide(3);
+    for (int i = 0; i < 3; ++i) wide[i] = 2 * q[i] - 1;
+    double out2[3], sigma2[3];
+    complete_q(prior.data(), visits.data(), wide.data(), 3, 0.0, out2);
+    gumbel_sigma(out2, visits.data(), 3, 50, 0.1, sigma2);
+    for (int i = 0; i < 3; ++i) {
+        REQUIRE(fabs(out2[i] - (2 * out[i] - 1)) < 1e-12);
+        REQUIRE(fabs(sigma2[i] - sigma[i]) < 1e-9);
+    }
+    const vector<uint32_t> none = {0, 0, 0};
+    complete_q(prior.data(), none.data(), q.data(), 3, 0.7, out);
+    for (const double v : out) REQUIRE(v == 0.7);
+}
+
+TEST_CASE("Gumbel root: budget, visits, the choice and the improved policy", "[gumbel][search]") {
+    const GraphNet net = graph_net(31);
+    const GraphEvaluator ev(net);
+    const vector<Point> pts = dcog_points(31, 6);
+    REQUIRE(pts.size() >= 12);
+    int several = 0;
+    for (const double scale : {0.0, 1.0}) {
+        for (const int sims : {5, 33, 64}) {
+            for (size_t i = 0; i < 12; ++i) {
+                const Point& p = pts[i];
+                Search s(ev, gumbel_config(sims, scale));
+                const SearchResult r = s.run(p.board, p.state, p.belief, p.decision, i);
+                REQUIRE(r.simulations == sims);
+                REQUIRE(r.evaluations <= sims + 1);
+                REQUIRE(static_cast<int>(r.root.size()) == p.decision.n_legal);
+                vector<int> visits;
+                double prior = 0, policy = 0;
+                uint32_t most = 0;
+                for (const RootMove& m : r.root) {
+                    visits.push_back(static_cast<int>(m.visits));
+                    most = max(most, m.visits);
+                    prior += exp(m.log_prior);
+                    policy += m.policy;
+                    REQUIRE(fabs(exp(m.log_prior) - m.prior) < 1e-6);
+                    REQUIRE((m.q >= 0 && m.q <= 1));
+                    if (m.visits) REQUIRE(m.q == m.value[p.decision.player]);
+                }
+                REQUIRE(fabs(prior - 1) < 1e-6);
+                REQUIRE(fabs(policy - 1) < 1e-9);
+                sort(visits.rbegin(), visits.rend());
+                vector<int> want = schedule_visits(min(16, int{p.decision.n_legal}), sims);
+                want.resize(visits.size());
+                REQUIRE(visits == want);
+                several += p.decision.n_legal > 16;
+                // sigma and the policy recomputed from the reported moves; with no noise the
+                // choice is the most probable move of the improved policy among the most visited.
+                const int n = static_cast<int>(r.root.size());
+                vector<double> pr(n), q(n), done(n), sigma(n);
+                vector<uint32_t> v(n);
+                for (int k = 0; k < n; ++k) {
+                    pr[k] = exp(r.root[k].log_prior);
+                    v[k] = r.root[k].visits;
+                    q[k] = v[k] ? r.root[k].value[p.decision.player] : 0;
+                }
+                complete_q(pr.data(), v.data(), q.data(), n, r.root_value, done.data());
+                gumbel_sigma(done.data(), v.data(), n, 50, 0.1, sigma.data());
+                double z = 0;
+                for (int k = 0; k < n; ++k) z += pr[k] * exp(sigma[k]);
+                int best = -1;
+                for (int k = 0; k < n; ++k) {
+                    REQUIRE(fabs(done[k] - r.root[k].q) < 1e-9);
+                    REQUIRE(fabs(pr[k] * exp(sigma[k]) / z - r.root[k].policy) < 1e-7);
+                    if (v[k] == most && (best < 0 || r.root[k].policy > r.root[best].policy)) best = k;
+                    if (same_action(r.root[k].action, r.action)) REQUIRE(v[k] == most);
+                }
+                if (scale == 0) REQUIRE(same_action(r.root[best].action, r.action));
+            }
+        }
+    }
+    REQUIRE(several > 0);  // some roots had more moves than gumbel_m
+}
+
+TEST_CASE("Gumbel root: batched searches equal run(); noise by seed", "[gumbel][search]") {
+    const GraphNet net = graph_net(32);
+    const GraphEvaluator ev(net);
+    vector<Point> pts = dcog_points(32);
+    pts.resize(min<size_t>(pts.size(), 10));
+    for (const OpponentModel opp : {OpponentModel::NETWORK, OpponentModel::POLICY}) {
+        for (const double scale : {0.0, 1.0}) {
+            SearchConfig c = gumbel_config(40, scale);
+            c.opponents = opp;
+            const vector<SearchResult> batched = run_batched(ev, c, pts, 60);
+            for (size_t i = 0; i < pts.size(); ++i) {
+                const Point& p = pts[i];
+                Search s(ev, c);
+                const SearchResult r = s.run(p.board, p.state, p.belief, p.decision, 60 + i);
+                require_same(r, batched[i]);
+                for (size_t k = 0; k < r.root.size(); ++k) {
+                    REQUIRE(r.root[k].q == batched[i].root[k].q);
+                    REQUIRE(r.root[k].policy == batched[i].root[k].policy);
+                }
+            }
+        }
+    }
+    // Other seeds draw other noise: with scale 1 the considered moves change.
+    int changed = 0;
+    for (const Point& p : pts) {
+        if (p.decision.n_legal <= 16) continue;
+        Search s(ev, gumbel_config(16, 1.0));
+        const SearchResult a = s.run(p.board, p.state, p.belief, p.decision, 1);
+        const SearchResult b = s.run(p.board, p.state, p.belief, p.decision, 2);
+        for (size_t k = 0; k < a.root.size(); ++k) changed += a.root[k].visits != b.root[k].visits;
+    }
+    REQUIRE(changed > 0);
+}
+
+TEST_CASE("Gumbel root: values are the searcher's from either seat", "[gumbel][search]") {
+    const GraphNet net = graph_net(33);
+    const GraphEvaluator base(net);
+    const SeatValue ev(base);
+    int seats[2] = {0, 0};
+    for (const RootMode root : {RootMode::PUCT, RootMode::GUMBEL}) {
+        for (const Point& p : dcog_points(33, 7)) {
+            if (p.state.pub.public_vp[0] > 10 || p.state.pub.public_vp[1] > 10) continue;
+            SearchConfig c = gumbel_config(32);
+            c.root = root;
+            Search s(ev, c);
+            const SearchResult r = s.run(p.board, p.state, p.belief, p.decision, 5);
+            const double want = p.decision.player == 0 ? 0.8 : 0.2;
+            REQUIRE(fabs(r.root_value - want) < 1e-6);
+            for (const RootMove& m : r.root) REQUIRE(fabs(m.q - want) < 1e-6);
+            ++seats[p.decision.player];
+        }
+    }
+    REQUIRE(seats[0] > 5);
+    REQUIRE(seats[1] > 5);
+}
+
+TEST_CASE("Gumbel root: exchanging the seats exchanges nothing else", "[gumbel][search]") {
+    const GraphNet net = graph_net(34);
+    const GraphEvaluator base(net);
+    const SeatBlind ev(base);
+    int checked = 0;
+    for (const Point& p : dcog_points(34, 7)) {
+        if (p.state.pub.phase == Phase::SETUP) continue;  // the snake order is not symmetric
+        const Point q = swap_seats(p);
+        REQUIRE(q.decision.player == 1 - p.decision.player);
+        REQUIRE(q.decision.n_legal == p.decision.n_legal);
+        for (const double scale : {0.0, 1.0}) {
+            Search s(ev, gumbel_config(48, scale));
+            const SearchResult a = s.run(p.board, p.state, p.belief, p.decision, 5);
+            const SearchResult b = s.run(q.board, q.state, q.belief, q.decision, 5);
+            REQUIRE(same_action(a.action, b.action));
+            REQUIRE(a.root.size() == b.root.size());
+            for (size_t k = 0; k < a.root.size(); ++k) {
+                REQUIRE(a.root[k].visits == b.root[k].visits);
+                REQUIRE(a.root[k].q == b.root[k].q);
+                REQUIRE(a.root[k].policy == b.root[k].policy);
+                REQUIRE(a.root[k].value[0] == b.root[k].value[1]);
+            }
+        }
+        ++checked;
+    }
+    REQUIRE(checked > 10);
+}
+
+TEST_CASE("Gumbel root: refused settings", "[gumbel][search]") {
+    const GraphNet net = graph_net(35);
+    const GraphEvaluator ev(net);
+    const SearchConfig ok = gumbel_config(8);
+    const auto refuse = [&](auto change) {
+        SearchConfig c = ok;
+        change(c);
+        REQUIRE_THROWS_AS(Search(ev, c), invalid_argument);
+    };
+    refuse([](SearchConfig& c) { c.gumbel_m = 0; });
+    refuse([](SearchConfig& c) { c.gumbel_scale = -1; });
+    refuse([](SearchConfig& c) { c.c_visit = NAN; });
+    refuse([](SearchConfig& c) { c.temperature = 1; });
+    refuse([](SearchConfig& c) { c.root_noise = 0.25; });
+    REQUIRE(SearchConfig{}.root == RootMode::PUCT);
+    REQUIRE(root_mode_from("gumbel") == RootMode::GUMBEL);
+    REQUIRE_THROWS_AS(root_mode_from("ucb"), invalid_argument);
+}
+
+TEST_CASE("az self-play with a Gumbel root: what is recorded", "[gumbel][az]") {
+    GraphNet net = graph_net(36);
+    const GraphEvaluator ev(net);
+    const MaskLayout& layout = ev.mask_layout();
+    const size_t m = static_cast<size_t>(layout.size());
+    AzOptions o;
+    o.first_seed = 900;
+    o.seed = 3;
+    o.search = gumbel_config(6, 1.0);
+    o.fast_simulations = 3;
+    o.full_fraction = 0.3;
+    o.setup_multiplier = 4;
+    o.batch = 2;
+    const vector<AzGame> out = run_az_selfplay(ev, 3, o);
+    EvalScratch scratch;
+    for (const AzGame& g : out) {
+        const size_t rows = g.type.size();
+        REQUIRE(rows > 0);
+        for (const auto* v : {&g.logits, &g.q, &g.improved, &g.target}) REQUIRE(v->size() == rows * m);
+        REQUIRE(g.played_q.size() == rows);
+        int64_t sims = 0;
+        for (size_t r = 0; r < rows; ++r) {
+            const bool setup = g.phase[r] == static_cast<uint8_t>(Phase::SETUP);
+            if (setup) REQUIRE(g.full[r]);
+            sims += setup ? 24 : g.full[r] ? 6 : 3;
+            const uint8_t* mask = g.mask.data() + r * m;
+            const float *l = g.logits.data() + r * m, *q = g.q.data() + r * m,
+                        *im = g.improved.data() + r * m;
+            // The net's own forward pass: its masked log-softmax over types, and per section.
+            vector<float> raw(MASK_SIZE);
+            float w = 0;
+            ev.forward(g.input.data() + r * ev.input_bytes(), 1, nullptr, raw.data(), &w, scratch);
+            REQUIRE(w == g.net_value[r]);
+            double z = 0, types = 0;
+            for (int t = 0; t < NUM_ACTION_TYPES; ++t) {
+                if (mask[t]) z += exp(static_cast<double>(raw[layout.engine_index(t)]));
+            }
+            for (int t = 0; t < NUM_ACTION_TYPES; ++t) {
+                types += im[t];
+                if (!mask[t]) {
+                    REQUIRE((l[t] == 0 && q[t] == 0 && im[t] == 0));
+                    continue;
+                }
+                REQUIRE(fabs(l[t] - (raw[layout.engine_index(t)] - log(z))) < 1e-4);
+                const ArgSection s = arg_section(static_cast<Phase>(g.phase[r]), t);
+                double zs = 0, share = 0;
+                for (int a = 0; a < s.size; ++a) {
+                    const int k = layout.index_of(s.offset + a);
+                    if (k >= 0 && mask[k]) zs += exp(static_cast<double>(raw[s.offset + a]));
+                }
+                for (int a = 0; a < s.size; ++a) {
+                    const int k = layout.index_of(s.offset + a);
+                    if (k < 0 || !mask[k]) continue;
+                    REQUIRE(fabs(l[k] - (raw[s.offset + a] - log(zs))) < 1e-4);
+                    REQUIRE((q[k] > 0 && q[k] <= 1));
+                    share += im[k];
+                }
+                if (s.size && im[t] > 0) REQUIRE(fabs(share - 1) < 1e-5);
+                if (t == g.type[r]) {
+                    const float want = s.size ? q[layout.index_of(s.offset + g.arg[r])] : q[t];
+                    REQUIRE(want == g.played_q[r]);
+                }
+            }
+            REQUIRE(fabs(types - 1) < 1e-5);
+        }
+        REQUIRE(sims == g.simulations);
+    }
+    // Independent of threads and batch.
+    AzOptions b = o;
+    b.threads = 3;
+    b.batch = 5;
+    const vector<AzGame> again = run_az_selfplay(ev, 3, b);
+    for (int g = 0; g < 3; ++g) {
+        REQUIRE(again[g].type == out[g].type);
+        REQUIRE(again[g].arg == out[g].arg);
+        REQUIRE(again[g].q == out[g].q);
+        REQUIRE(again[g].logits == out[g].logits);
+        REQUIRE(again[g].winner == out[g].winner);
+    }
+    AzOptions bad = o;
+    bad.temperature_turns = 2;
+    REQUIRE_THROWS_AS(run_az_selfplay(ev, 1, bad), invalid_argument);
+    bad = o;
+    bad.setup_multiplier = 0;
+    REQUIRE_THROWS_AS(run_az_selfplay(ev, 1, bad), invalid_argument);
+}
+
+TEST_CASE("az self-play with a served forward pass", "[gumbel][az]") {
+    GraphNet net = graph_net(37);
+    const GraphEvaluator ev(net);
+    const size_t width = ev.input_bytes() / sizeof(float), m = ev.mask_layout().size();
+    AzOptions o;
+    o.first_seed = 40;
+    o.search = gumbel_config(5, 1.0);
+    o.half_inputs = true;
+    o.served_min = 0;
+    // A forward pass that depends on each row alone: the games cannot depend on the batching.
+    int largest = 0;
+    int64_t rows = 0;
+    o.forward = [&](const uint16_t* in, int n, float* logits, float* win) {
+        largest = max(largest, n);
+        rows += n;
+        for (int i = 0; i < n; ++i) {
+            uint64_t h = 1;
+            for (size_t f = 0; f < width; ++f) h = h * 31 + in[i * width + f];
+            for (size_t k = 0; k < m; ++k) {
+                logits[i * m + k] = static_cast<float>(unit_interval(random_u64(h, 0, k)));
+            }
+            win[i] = static_cast<float>(unit_interval(random_u64(h, 1, 0)));
+        }
+    };
+    o.threads = 1;
+    o.batch = 1;
+    const vector<AzGame> one = run_az_selfplay(ev, 5, o);
+    REQUIRE(largest == 1);
+    o.threads = 3;
+    o.batch = 2;
+    o.max_batch = 4;
+    rows = 0;
+    AzStats st;
+    const vector<AzGame> many = run_az_selfplay(ev, 5, o, &st);
+    REQUIRE(largest > 1);
+    REQUIRE(largest <= 4);
+    REQUIRE(st.positions == rows);
+    for (int g = 0; g < 5; ++g) {
+        REQUIRE(one[g].type == many[g].type);
+        REQUIRE(one[g].input == many[g].input);
+        REQUIRE(one[g].q == many[g].q);
+        REQUIRE(one[g].winner == many[g].winner);
+    }
+    REQUIRE(st.served_positions == rows);
+    REQUIRE(st.served_forwards > 0);
+    // Hybrid: local threads run the net themselves beside the served ones.
+    AzOptions h = o;
+    h.half_inputs = false;
+    h.forward = nullptr;
+    h.local_threads = 2;
+    h.local_batch = 2;
+    h.threads = 1;
+    h.batch = 1;
+    h.forward = o.forward;
+    AzStats hs;
+    const vector<AzGame> hybrid = run_az_selfplay(ev, 5, h, &hs);
+    REQUIRE(hs.positions > hs.served_positions);  // both kinds of worker took games
+    REQUIRE(hs.served_positions > 0);
+    for (const AzGame& g : hybrid) REQUIRE(g.turns > 0);
+    // With a served pass that is the net's own (portable: the same bits in any batch), the games
+    // do not depend on which thread runs them or on their moves between threads.
+    const HalfInputs half(ev);
+    AzOptions same = h;
+    same.search.simulations = 12;
+    same.forward = nullptr;
+    same.max_batch = 64;
+    const vector<AzGame> plain = run_az_selfplay(half, 12, same);
+    EvalScratch scratch;
+    vector<float> wide, engine;
+    same.forward = [&](const uint16_t* x, int n, float* logits, float* win) {
+        wide.resize(static_cast<size_t>(n) * width);
+        for (size_t i = 0; i < wide.size(); ++i) wide[i] = half_to_float(x[i]);
+        engine.resize(static_cast<size_t>(n) * MASK_SIZE);
+        half.forward(wide.data(), n, nullptr, engine.data(), win, scratch);
+        const MaskLayout& l = ev.mask_layout();
+        for (int r = 0; r < n; ++r) {
+            for (int k = 0; k < l.size(); ++k) {
+                logits[r * l.size() + k] = engine[static_cast<size_t>(r) * MASK_SIZE + l.engine_index(k)];
+            }
+        }
+    };
+    for (const int served_min : {0, 3, 100}) {
+        for (const int local : {0, 1, 3}) {
+            same.served_min = served_min;
+            same.threads = 2;
+            same.batch = 5;
+            same.local_threads = local;
+            const vector<AzGame> moved = run_az_selfplay(half, 12, same);
+            for (size_t i = 0; i < plain.size(); ++i) {
+                REQUIRE(moved[i].winner == plain[i].winner);
+                REQUIRE(moved[i].evaluations == plain[i].evaluations);
+            }
+        }
+    }
+    // stop_after: returns soon, with unfinished games.
+    AzOptions brief = o;
+    brief.search.simulations = 400;
+    brief.stop_after = 0.05;
+    int finished = 0;
+    for (const AzGame& g : run_az_selfplay(ev, 200, brief)) finished += g.turns > 0;
+    REQUIRE(finished < 200);
+    // A failing forward pass ends the run with its own error.
+    int calls = 0;
+    o.forward = [&](const uint16_t*, int, float*, float*) {
+        if (++calls > 3) throw domain_error("gpu lost");
+    };
+    REQUIRE_THROWS_AS(run_az_selfplay(ev, 5, o), domain_error);
 }
 
 TEST_CASE("az self-play throughput", "[.bench]") {

@@ -5,7 +5,7 @@
 - **Source:** https://github.com/jvstokes/catan
 - **Licence:** MIT, Copyright (c) 2026 Jackson Stokes. The full text is [below](#licence-text).
 
-Three files in this repository copy or adapt its code.
+Five files in this repository copy or adapt its code.
 
 ### `train/catan_rl/mlx_net/kernels.py`
 
@@ -26,6 +26,14 @@ From `engine/catan.cpp`:
 
 - `vp_gain` (the `vp_gain_me` and `vp_gain_op` features), adapted from `vp_gain`;
 - `op_knight` (the probability that the opponent holds a knight), adapted from `belief`.
+
+### `search/src/search.cpp`
+
+`halving_schedule`, `complete_q`, `gumbel_sigma` and the Gumbel root's selection and final choice, adapted from `halving_schedule`, `gumbel_sigma`, `gumbel_select` and `choose_action` in `engine/catan.cpp`.
+
+### `train/catan_rl/mlx_net/az.py`
+
+`lambda_returns` and `improved_policy`, adapted from `td_targets` and `policy_targets` in `catan/azero.py`.
 
 ### Methods, reimplemented
 

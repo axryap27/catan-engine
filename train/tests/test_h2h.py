@@ -211,6 +211,7 @@ def test_our_players_ignore_the_opponents_dev_card(net_path):
             gg.step(END)
     net = ce.GraphNet(Path(net_path).read_bytes())
     search = ce.GraphPlayer(net, simulations=32, determinizations=4)
+    gumbel = ce.GraphPlayer(net, simulations=32, determinizations=4, root="gumbel", gumbel_scale=1.0)
     raw = ce.GraphPlayer(net)
     checked = 0
     for _ in range(40):
@@ -228,6 +229,7 @@ def test_our_players_ignore_the_opponents_dev_card(net_path):
         assert np.array_equal(g1.graph_observation(0), g2.graph_observation(0))
         m1, m2 = search.choose(g1, 77), search.choose(g2, 77)
         assert m1 == m2
+        assert gumbel.choose(g1, 77) == gumbel.choose(g2, 77)
         assert raw.choose(g1, 5) == raw.choose(g2, 5)
         assert g1.greedy_action() == g2.greedy_action()
         g1.step(*m1)

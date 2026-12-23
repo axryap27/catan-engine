@@ -11,7 +11,8 @@
 //   net-sample:<weights>                  a move sampled from the network
 //   search:<weights>:<sims>[:k=v,...]     search (search/search.h) with <sims> simulations and
 //                                         options dets=8, c=0.05, temp=0, opp=net|policy|greedy,
-//                                         leaf=value|greedy-rollout|net-rollout, share=0|1
+//                                         leaf=value|greedy-rollout|net-rollout, share=0|1,
+//                                         root=puct|gumbel, m=16, gscale=0
 // <weights> is a file of train/catan_rl/export.py (an MLP or a tiles network). Games run on
 // --threads workers (default 1), each with its own players; results do not depend on the count.
 // For network and search players, the time per move is printed after each lineup.
@@ -94,6 +95,12 @@ void set_option(SearchConfig& c, const string& kv) {
         c.values = leaf_values_from(v);
     } else if (k == "chance") {
         c.chance = chance_mode_from(v);
+    } else if (k == "root") {
+        c.root = root_mode_from(v);
+    } else if (k == "m") {
+        c.gumbel_m = stoi(v);
+    } else if (k == "gscale") {
+        c.gumbel_scale = stod(v);
     } else if (k == "share" && (v == "0" || v == "1")) {
         c.value_share = v == "1";
     } else {
@@ -263,7 +270,7 @@ int main(int argc, char** argv) {
                 "[--csv FILE] [--variant standard|dcog1v1]\n"
                 "  a, b: random | greedy | net:<weights> | net-sample:<weights> |\n"
                 "        search:<weights>:<sims>[:dets=8,c=0.05,temp=0,opp=net|policy|greedy,\n"
-                "            leaf=value|greedy-rollout|net-rollout,share=0|1]\n");
+                "            leaf=value|greedy-rollout|net-rollout,share=0|1,root=puct|gumbel,m=16,gscale=0]\n");
         return 2;
     }
     unique_ptr<Spec> a, b;

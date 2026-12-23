@@ -1,6 +1,7 @@
 #pragma once
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -95,6 +96,33 @@
 // is the network's top move (top_move): the plain network player. A forced decision is returned
 // without a forward pass.
 //
+// The Gumbel root (RootMode::GUMBEL; Danihelka et al. 2022, as jvstokes/catan's search does it:
+// halving_schedule, gumbel_sigma, choose_action). Only the root changes; every node below it
+// keeps PUCT. A root candidate is one legal joint move (type, argument) of THIS engine decision,
+// with prior P(type) P(argument | type). A move the reference makes in one action but this engine
+// in several decisions (a bank trade's give then receive, Year of Plenty's two picks) is searched
+// one decision at a time: the root chooses the first step, whose later steps are PUCT nodes of
+// the tree below it, and each later step gets its own search when it is reached.
+//   * The root is evaluated first, outside the budget (as in the reference): `simulations`
+//     simulations then all go through a root move, simulations + 1 forward passes at most.
+//   * Each move has a Gumbel draw g = gumbel_scale * Gumbel(0, 1); gumbel_scale 0 (the default,
+//     for play) makes the search a deterministic function of the position and the deals' seed.
+//   * With m = min(gumbel_m, legal moves), halving_schedule(m, simulations) says how many visits
+//     the move simulated next must have: m moves share the first ~1/log2(m) of the budget, the
+//     best half of them the next part, and so on down to 2. Among the moves with that count the
+//     one with the largest score g + log P + sigma(q) is simulated.
+//   * q is the completed Q (complete_q): the searcher's value of a visited move, and for an
+//     unvisited one the mixed value of the root. sigma (gumbel_sigma) first rescales q to
+//     [0, 1] by its min and max over the legal moves and then multiplies by
+//     (c_visit + max N) c_scale. The min-max step makes it the same whatever affine scale the
+//     values are on, so the reference's constants (50, 0.1, on values in [-1, 1]) carry over to
+//     this engine's P(win) in [0, 1] unchanged. (A training target's temperature does not:
+//     see train/catan_rl/mlx_net/az.py.)
+//   * The choice is the best score among the moves with the most visits.
+//   * Determinizations: a move's v-th visit uses deal v % determinizations, so the candidates of
+//     a round are compared on the same deals (common random numbers), and each move's visits
+//     cover the deals evenly. (With PUCT simulation i uses deal i % determinizations.)
+//
 // No cheating. run() is handed the true state (the driver's), but first copies out of it what
 // the searcher may know, the public state and its own cards, and out of the belief only the
 // searcher's row; everything after reads those copies. A different deal of the hidden cards
@@ -111,7 +139,8 @@
 // with a counter n: determinization k resamples with random_u64(seed, 7, k), simulation i draws
 // its chance outcomes and rollout moves from key random_u64(seed, 8, i), and the temperature
 // draw is random_u64(seed, 9, 0). The same inputs and seed give the same result on any thread
-// (streams 7..9 follow rng.h's 1..5 and selfplay's 6). Root noise draws from stream 11.
+// (streams 7..9 follow rng.h's 1..5 and selfplay's 6). Root noise draws from stream 11, the
+// Gumbel draws from stream 13 (selfplay's az.h uses 12).
 
 namespace catan {
 
@@ -161,6 +190,19 @@ inline ChanceMode chance_mode_from(const std::string& name) {
     throw std::invalid_argument("chance mode must be auto, sampled or exact, got " + name);
 }
 
+// How simulations are shared among the root's moves, and the move chosen (see above).
+enum class RootMode : uint8_t {
+    PUCT,    // as every other node; the most visited move
+    GUMBEL,  // Gumbel noise + sequential halving; the best score among the most visited
+};
+
+// "puct" or "gumbel"; std::invalid_argument for any other.
+inline RootMode root_mode_from(const std::string& name) {
+    if (name == "puct") return RootMode::PUCT;
+    if (name == "gumbel") return RootMode::GUMBEL;
+    throw std::invalid_argument("root must be puct or gumbel, got " + name);
+}
+
 enum class Leaf : uint8_t {
     VALUE,            // the value head, from every seat's own observation
     GREEDY_ROLLOUT,   // play the determinized game to its end with the greedy bot in every seat
@@ -186,7 +228,31 @@ struct SearchConfig {
     double root_alpha = 0.3;
     LeafValues values = LeafValues::AUTO;  // value_share applies only to PER_SEAT
     ChanceMode chance = ChanceMode::AUTO;
+    RootMode root = RootMode::PUCT;
+    // RootMode::GUMBEL only (temperature and root_noise must then be 0: the Gumbel draws are
+    // its exploration).
+    int gumbel_m = 16;          // most root moves considered
+    double gumbel_scale = 0;    // 0: deterministic (play); self-play for training uses 1
+    double c_visit = 50;        // sigma's constants
+    double c_scale = 0.1;
 };
+
+// ---- the Gumbel root's arithmetic (exposed for tests and trainers) ------------------------------
+
+// Per simulation k < simulations, the visits the root move simulated next must already have:
+// rounds over m, m/2, ... 2 moves (never fewer than 2 when m >= 2), each giving its moves
+// max(1, simulations / (ceil(log2 m) * moves)) visits, repeated at 2 until the budget is spent.
+std::vector<int> halving_schedule(int m, int simulations);
+
+// The completed Q of n moves (any affine value scale): out[i] = q[i] where visits[i] > 0, else
+//     (root_value + N * sum_visited(prior q) / sum_visited(prior)) / (N + 1),  N = sum visits,
+// or root_value when nothing was visited.
+void complete_q(const double* prior, const uint32_t* visits, const double* q, int n,
+                double root_value, double* out);
+
+// sigma(q) of completed values (see above): (c_visit + max visits) c_scale (q - min) / (max - min).
+void gumbel_sigma(const double* completed, const uint32_t* visits, int n, double c_visit,
+                  double c_scale, double* sigma);
 
 // One chance node of the last search's tree (Search::chance_nodes, for tests and diagnostics).
 struct ChanceNodeStats {
@@ -206,6 +272,10 @@ struct RootMove {
     // Every seat's mean backed-up value through it (0 if unvisited); the searcher's is
     // value[d.player].
     std::array<double, NUM_PLAYERS> value{};
+    // The network's log P(move), before any root noise (a joint move's logit, normalized).
+    double log_prior = 0;
+    double q = 0;       // the searcher's completed Q (complete_q), P(win) in [0, 1]
+    double policy = 0;  // the improved policy: softmax over the legal moves of log_prior + sigma(q)
 };
 
 struct SearchResult {
@@ -215,13 +285,16 @@ struct SearchResult {
     int evaluations = 0;   // network forward passes (rollouts' included)
     int nodes = 0;         // tree nodes built
     int max_depth = 0;     // most nodes on one simulation's path, the leaf included
+    // The root's own value for the searcher, before any look-ahead (the value head's, or the
+    // rollout's with rollout leaves); NaN when nothing was searched.
+    double root_value = std::numeric_limits<double>::quiet_NaN();
     std::vector<RootMove> root;  // the root's legal moves in nth_legal's order (searched only)
 };
 
 class Search {
 public:
     // std::invalid_argument for a negative budget, determinizations < 1, a negative c_puct or
-    // temperature, or value leaves with a net that has no value head. `evaluator` must outlive
+    // temperature, a Gumbel root with bad constants, temperature or root noise, or value leaves with a net that has no value head. `evaluator` must outlive
     // this.
     Search(const PositionEvaluator& evaluator, const SearchConfig& config);
     // The same with a Network read through encode() (ObsEvaluator); `net` must outlive this.

@@ -24,6 +24,7 @@ Conventions
 """
 
 import enum
+from collections.abc import Callable
 
 import numpy as np
 import numpy.typing as npt
@@ -465,7 +466,10 @@ class GraphPlayer:
     leaves back up: "zerosum", the decider's value w and 1 - w for the other seat, one forward
     pass per leaf; "perseat", each seat's own value head; "auto": zerosum in 2-player games) and
     `chance` ("exact": stratified chance outcomes valued by their probabilities; "sampled": one
-    sampled outcome per simulation; "auto": exact in 2-player games). Reads only what
+    sampled outcome per simulation; "auto": exact in 2-player games) and `root` ("puct", or
+    "gumbel": sequential halving over at most gumbel_m moves, the final choice by Gumbel noise
+    (gumbel_scale; 0: deterministic play) + log prior + sigma(completed Q), sigma's constants
+    c_visit and c_scale; temperature must then be 0). Reads only what
     the decider may know (encode_graph; the search copies out the public state, its own cards
     and its own belief), so the true Game can be passed. Keeps per-player counters and scratch:
     one per thread. ValueError for bad settings or a net that does not read encode_graph (one of
@@ -475,7 +479,15 @@ class GraphPlayer:
     def __init__(self, net: GraphNet, simulations: int = 0, sample: bool = False,
                  determinizations: int = 8, c_puct: float = 0.05, temperature: float = 0.0,
                  opponents: str = "network", leaf: str = "value", values: str = "auto",
-                 chance: str = "auto", legacy_features: bool = False) -> None: ...
+                 chance: str = "auto", legacy_features: bool = False,
+                 root: str = "puct", gumbel_m: int = 16,
+                 gumbel_scale: float = 0.0, c_visit: float = 50.0,
+                 c_scale: float = 0.1) -> None: ...
+    def last_search(self) -> dict:
+        """The latest searched decision: "action", "simulations", "evaluations", "root_value"
+        (the net's own value of the root) and "root", a list of dicts, one per legal move:
+        "action", "visits", "prior", "log_prior" (the net's, without noise), "q" (completed Q,
+        P(win) for the decider) and "policy" (the improved policy). ValueError before any."""
     def choose(self, game: Game, rng: int = 0) -> tuple[int, int]:
         """(type, arg) for game's decider; rng seeds the search or the sampled move (forced
         decisions are returned without a forward pass). ValueError unless a player is to act
@@ -511,6 +523,14 @@ def graph_rollout(nets: list[GraphNet], lineup: npt.ArrayLike, first_seed: int =
     GRAPH_FEATURE_VERSION), threads or batch < 1."""
 
 
+def halving_schedule(m: int, simulations: int) -> list[int]:
+    """The Gumbel root's schedule: per simulation, the visits the move simulated next must have."""
+
+def gumbel_root(prior: npt.ArrayLike, visits: npt.ArrayLike, q: npt.ArrayLike, root_value: float,
+                c_visit: float = 50.0, c_scale: float = 0.1
+                ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+    """(completed Q, sigma(completed Q)) of a root's moves (search.h)."""
+
 def graph_az_selfplay(net: GraphNet, games: int, first_seed: int = 1,
                       standard_board: bool = False, seed: int = 0, threads: int = 1,
                       batch: int = 8, simulations: int = 64, fast_simulations: int = 0,
@@ -520,7 +540,12 @@ def graph_az_selfplay(net: GraphNet, games: int, first_seed: int = 1,
                       temperature_turns: int = 0, opponents: str = "network",
                       half: bool = False, variant: str = "dcog1v1", record: bool = True,
                       record_fast: bool = True, values: str = "auto",
-                      chance: str = "auto") -> dict:
+                      chance: str = "auto", root: str = "puct", gumbel_m: int = 16,
+                      gumbel_scale: float = 1.0, c_visit: float = 50.0, c_scale: float = 0.1,
+                      setup_multiplier: int = 1,
+                      forward: Callable[[npt.NDArray[np.float16]], tuple] | None = None,
+                      max_batch: int = 1024, local_threads: int = 0, local_batch: int = 16,
+                      served_min: int = 32, stop_after: float = 0.0) -> dict:
     """Search self-play of `net` in every seat for expert iteration (selfplay/az.h), on
     `threads` threads with the GIL released, each thread searching `batch` games together (the
     positions all its searches wait on evaluated in one forward pass). Game i is on board seed
@@ -529,7 +554,23 @@ def graph_az_selfplay(net: GraphNet, games: int, first_seed: int = 1,
     Dirichlet noise (root_noise, root_alpha), or with fast_simulations > 0 and probability
     1 - full_fraction a fast one without noise (playout cap randomization). While the turn is
     below temperature_turns the move is drawn from the root visits ** (1 / temperature), else it
-    is the most visited. A pure function of (net, options, seed, first_seed), up to BLAS rounding.
+    is the most visited. root="gumbel" uses the Gumbel root (as GraphPlayer's) instead: its
+    draws are the exploration (fast searches have none unless fast_noise), and root_noise and
+    temperature_turns must be 0. With setup_multiplier > 1 every setup decision gets a full
+    search of setup_multiplier x simulations.
+
+    `forward` replaces the net's CPU forward pass: called on this thread with (n,
+    GRAPH_INPUT_SIZE) float16 inputs, n <= max(max_batch, batch), it returns (logits (n,
+    net.mask_size), win_prob (n,)); the positions of all threads' games that wait are merged
+    into each call, so threads x batch should be some hundreds of games for a GPU.
+    local_threads more threads then run the net on the CPU, local_batch games each (hybrid);
+    once every game has started, a thread left with fewer than served_min games for forward
+    runs them on the CPU too.
+    stop_after > 0 ends the run after that many seconds, games unfinished (benchmarks). "stats"
+    adds "served_positions", "served_forwards", "served_seconds" (inside forward) and
+    "served_idle_seconds" (forward's thread waiting for positions).
+
+    A pure function of (net, options, seed, first_seed), up to BLAS rounding.
 
     Returns a dict. Per searched decision (N rows; with record_fast False only full searches),
     game by game in play order: "x" (N, GRAPH_INPUT_SIZE) float32 (float16 with half), "mask"
@@ -537,7 +578,12 @@ def graph_az_selfplay(net: GraphNet, games: int, first_seed: int = 1,
     in the two-part layout: type shares in the type columns, each type's argument shares in its
     section, as expert.visit_target, in the net's layout), "phase", "type", "arg" (the move
     played), "seat", "full" (1: a full search, a policy target) (N,) uint8, "root_value" (N,)
-    float32 (the decider's visit-weighted root value), "game", "step" (the seat's rows before
+    float32 (the decider's visit-weighted root value), "net_value" (N,) float32 (the net's own
+    value of the position), "played_q" (N,) float32 (the completed Q of the move played), and
+    (N, net.mask_size) float32 in the target's layout, 0 where illegal: "logits" (the net's log
+    P(type) and log P(arg | type)), "q" (the completed Q of every legal move, at its argument's
+    entry or, for a type without argument, at the type's) and "improved" (the search's improved
+    policy, two-part like "target"); "game", "step" (the seat's rows before
     this one), "turn" (N,) int32. Per game: "winner" (-1: a cap ended it), "capped", "vp" (G, 2),
     "turns", "actions", "searches", "full_searches", "forced" (G,) int32, "simulations",
     "evaluations" (G,) int64. "n_seats", and "stats" as graph_rollout's. ValueError for bad
