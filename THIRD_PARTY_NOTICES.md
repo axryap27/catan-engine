@@ -2,18 +2,43 @@
 
 ## jvstokes/catan
 
-https://github.com/jvstokes/catan, used under the MIT License below.
+- **Source:** https://github.com/jvstokes/catan
+- **Licence:** MIT, Copyright (c) 2026 Jackson Stokes. The full text is [below](#licence-text).
 
-Files in this repository that copy or adapt its code:
+Three files in this repository copy or adapt its code.
 
-| file | what derives from jvstokes/catan |
-|---|---|
-| `train/catan_rl/mlx_net/kernels.py` | the Metal kernel sources (LayerNorm forward/backward, fused node and tile update, their backward kernels, readout and edge-readout kernels and their backward kernels, the erf/GELU helpers) and the `mx.custom_function` wrappers (`Fused`, the norm VJP), from `catan/kernels.py`. The RMSNorm kernel pair and the table builder from our topology are ours. |
-| `train/catan_rl/mlx_net/model.py` | `HexBlock.fused` and the fused head path in `GraphNet._board_heads`, adapted from `HexBlock.fused` and `HexNet.__call__` in `catan/model.py` (merged input multiplies, residual bias carried as a norm shift, `mx.addmm` residual, readout kernels). |
-| `encode/src/graph_encode.cpp` | `vp_gain` (the `vp_gain_me` / `vp_gain_op` features), adapted from `vp_gain`, and `op_knight` (P(the opponent holds a knight)) from `belief`, both in `engine/catan.cpp`. |
+### `train/catan_rl/mlx_net/kernels.py`
 
-The PyTorch `train/catan_rl/graphnet.py` follows the architecture of their HexNet (rewritten, no
-code or weights copied).
+From `catan/kernels.py`:
+
+- the Metal kernel sources: LayerNorm forward and backward; the fused node and tile updates and their backward kernels; the readout and edge-readout kernels and their backward kernels; the erf/GELU helpers;
+- the `mx.custom_function` wrappers: `Fused` and the norm VJP.
+
+The RMSNorm kernel pair and the table builder that uses our topology are ours.
+
+### `train/catan_rl/mlx_net/model.py`
+
+`HexBlock.fused` and the fused head path in `GraphNet._board_heads`, adapted from `HexBlock.fused` and `HexNet.__call__` in `catan/model.py`: merged input multiplies, residual bias carried as a norm shift, `mx.addmm` residual, readout kernels.
+
+### `encode/src/graph_encode.cpp`
+
+From `engine/catan.cpp`:
+
+- `vp_gain` (the `vp_gain_me` and `vp_gain_op` features), adapted from `vp_gain`;
+- `op_knight` (the probability that the opponent holds a knight), adapted from `belief`.
+
+### Methods, reimplemented
+
+These follow the method of their code but were written for this engine:
+
+- `search/src/search.cpp`: exact chance nodes, after `select_outcome` and `node_value0` in `engine/catan.cpp`;
+- `tools/h2h.py`: the luck-adjusted score, after `catan/luck.py`.
+
+### Architecture only
+
+The PyTorch network in `train/catan_rl/graphnet.py` follows the architecture of their HexNet. It is rewritten: no code or weights were copied.
+
+### Licence text
 
 ```
 MIT License

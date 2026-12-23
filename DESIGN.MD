@@ -1,17 +1,42 @@
 # Catan Engine: System Design
 
-A C++ engine for 4-player Settlers of Catan, plus a self-play pipeline that trains a neural network agent with PPO. Python is used only for the training loop. Why the design looks like this is explained in `OVERVIEW.MD`.
+A C++ engine for Settlers of Catan (the 4-player base game and a 2-player ranked variant), plus self-play pipelines that train a neural-network agent. Python is used for the training loops and tools.
+
+This document describes the structure of the system and marks what is planned rather than built. `OVERVIEW.MD` explains why the design looks like this, and `README.md` covers usage, layouts and results.
 
 ## Principles
 
-1. **C++ everywhere except gradients.** Game logic, inference, search, and evaluation are C++. Python only trains the model.
+1. **C++ everywhere except gradients.** Game logic, search and high-volume game generation, including its inference, are C++. Python trains the models and drives the experiments.
 2. **One loop for everything.** Self-play, search, evaluation, and human play all drive the engine through the same decision loop.
-3. **State is plain data.** A game state is a small fixed-size struct (~250 bytes) that can be copied in nanoseconds, which search relies on.
+3. **State is plain data.** A game state is a small fixed-size struct (280 bytes) that is trivially copyable, which search relies on.
 4. **Public and hidden information are separate.** What everyone can see is kept apart from what only some players know, so hidden cards can be resampled.
 5. **Randomness lives outside the state.** Dice and card draws are explicit chance events, so games replay exactly and search never sees the future.
+   The rules in play and the board layout are not in the state either: they belong to the immutable `Board`.
 6. **The action space never shrinks or reshapes.** Player trading is declared but disabled; enabling it later only adds outputs.
 
 ## System overview
+
+### Built: training in one process
+
+```
+ ┌──────────────── Python trainer process ─────────────────┐
+ │                                                         │
+ │  trainer (PyTorch or MLX)                               │
+ │     │ exported weights                 ▲ training data  │
+ │     ▼                                  │ (in memory)    │
+ │  ┌───────────── catan_engine (C++) ────┴─────────────┐  │
+ │  │ worker threads: engine + belief + encoder +       │  │
+ │  │ network on the CPU, optionally with search        │  │
+ │  └───────────────────────────────────────────────────┘  │
+ └────────────┬────────────────────────────────────────────┘
+              │ checkpoints, exported weights
+              ▼
+   evaluation: catan_match (C++), evaluate.py, h2h.py
+```
+
+The trainer calls C++ through the `bind` module. C++ plays a whole batch of games on several threads and returns the training data in memory. The PyTorch trainer can also step its games from Python.
+
+### Planned: separate processes
 
 ```
  ┌──────────────────────────── C++ self-play process ────────────────────────────┐
@@ -36,45 +61,54 @@ A C++ engine for 4-player Settlers of Catan, plus a self-play pipeline that trai
  └──────────────────────┘
 ```
 
-In the planned pipeline the only link between C++ and Python is files: game data flows one way, model checkpoints flow back. Today the learning-stage trainer (`train/`) instead plays its games through the `bind` module, in one process: step by step from Python, or (`--rollout cpp`) a whole batch at once in C++, where `selfplay`'s rollout plays the games on several threads with `infer`'s networks and hands the training data back in memory, with the weights handed over as an exported file's bytes.
+In this design the only link between C++ and Python is files: game data flows one way, model checkpoints flow back. The self-play process, the GPU inference thread and the trajectory files do not exist yet.
 
 ## Modules
 
 ```
-                 ┌────────┐
-                 │  core  │  rules, state, legal moves
-                 └───┬────┘
-                     │
-                 ┌───▼────┐
-                 │ belief │  what each player knows about hidden cards
-                 └───┬────┘
-                     │
-                 ┌───▼────┐
-                 │ encode │  state -> network input
-                 └───┬────┘
-             ┌───────┴────────┐        ┌───────────┐
-         ┌───▼────┐      ┌────▼─────┐  │   infer   │  model runtime,
-         │ search │      │ selfplay │◄─┤ Evaluator │  behind an interface
-         └───┬────┘      └────┬─────┘  └───────────┘
-             └───────┬────────┘     (selfplay's expert games are searched)
-                 ┌───▼────┐
-                 │  eval  │  tournaments, baselines, ratings
-                 └────────┘
+   core            rules, state, legal moves
+    └─ belief      what each player knows about hidden cards
+        ├─ encode      state -> network input
+        │   └─ infer       networks' forward passes, move sampling
+        │       └─ evaluator   one interface over networks + encoders
+        └─ eval        bots, paired matches
 
-   bind: Python bindings for debugging and tests (and the learning-stage trainer's
-         games, step by step or through selfplay's rollout), not in the planned pipeline
+   search    built on evaluator and eval
+   selfplay  built on search, evaluator and eval
+   bind      Python module over encode, eval and selfplay
 ```
 
 | Module | Responsibility |
 | --- | --- |
-| `core` | Board, game state, rules, legal-move masks. Knows nothing about networks or players' knowledge |
-| `belief` | Tracks, per player, which opponents' cards are known; samples plausible hidden hands |
-| `encode` | Turns a state, from one player's point of view, into a network input |
-| `infer` | Runs the exported model; other modules see only an `Evaluator` interface. Built so far: the CPU forward passes of both policy networks behind one `Network` interface (`network.h`): the MLP (`mlp.h`) and the attention-over-tiles network (`tilenet.h`), weights from `train/catan_rl/export.py`; and the two-part move distribution (`sample.h`); no `Evaluator` interface or GPU yet |
-| `search` | Look-ahead search (ISMCTS) used at evaluation time. Built (`search.h`): single-observer information-set MCTS over determinizations of the searcher's belief, one tree for all of them, with PUCT on the network's move probabilities and its value head (or rollouts) at the leaves; opponents searched with their own values (max^n, the default), drawn from the network's policy, or played by the greedy bot (opponent-model exploitation, reported apart). About +5 to +8 points against 3 greedy bots at 32-512 simulations (README: Search). It copies out the public state, its own cards and its own belief row before anything else, so it never reads the true hidden state. Also the network and search players for eval's matches (`players.h`, used by `catan_match`) |
-| `selfplay` | Runs many games in parallel and writes training data. Built so far: a multithreaded rollout (`rollout.h`) that plays a batch of games with networks and bots and returns the learner's moves in memory, through `bind`; and expert-iteration games (`expert.h`): search guided by a network plays one seat against 3 greedy bots and records, at each of its searched decisions, the observation, the mask and the root visit distribution in the network's two-part move space, plus each game's outcome (for `train/expert.py`, which trains the network toward them); no files yet |
-| `eval` | Plays matches and measures strength. Matches track every seat's belief for the players that encode it, and can run on several threads with the same results |
-| `bind` | Thin Python bindings for notebooks, debugging, and comparisons with other engines; also how the learning-stage trainer plays its games (and calls `selfplay`'s rollout) until the file-based pipeline exists |
+| `core` | Board, rules variants, game state, legal-move masks. Knows nothing about networks or players' knowledge |
+| `belief` | Tracks, per observer, which of the other players' cards are known; deals plausible hidden cards |
+| `encode` | Turns a state, from one player's point of view, into a network input: the flat observation (`encode.h`) or, for 2-player games, graph features (`graph_encode.h`) |
+| `infer` | CPU forward passes of the MLP (`mlp.h`), the attention-over-tiles network (`tilenet.h`) and the board-graph network (`graphnet.h`), and the two-part move distribution (`sample.h`). Weights come from `train/catan_rl/export.py` and `graphnet_export.py` |
+| `evaluator` | `PositionEvaluator`: a position in, move logits and the chance of winning out, whatever the network and encoder. Supports batches |
+| `eval` | The random and greedy bots, and paired-seed matches with seat rotation. Tracks every seat's belief for players that need it. Results do not depend on the thread count |
+| `search` | Look-ahead search, described below, and the network and search players for matches (`players.h`) |
+| `selfplay` | Plays many games in parallel and returns training data in memory, described below |
+| `bind` | Python bindings and text rendering, for the trainers, tools, debugging and terminal play |
+
+### Search
+
+`search.h` implements single-observer information-set Monte Carlo tree search (ISMCTS). It uses one tree for all determinizations (deals of the hidden cards drawn from the searcher's belief), PUCT on the network's move probabilities, and the network's value head or a rollout at the leaves.
+
+- **Opponents** are searched with their own values (max^n, the default), drawn from the network's policy, or played by the greedy bot. The last exploits a known opponent and is reported separately.
+- **In 2-player games** the defaults change: a leaf is evaluated once, for the player to move, and the other seat gets the complement; observed chance outcomes are visited in proportion to their probability instead of being sampled.
+- **Hidden state is never read.** The search copies out the public state, its own cards and its own belief row before anything else.
+- **Batching:** a search can run in steps, handing its pending evaluations to the caller.
+
+The README's Search section has the measured gains.
+
+### Self-play
+
+| Header | Games | Data |
+| --- | --- | --- |
+| `rollout.h` | 4-player, with networks and bots | The learner's moves, for policy-gradient training |
+| `expert.h` | 4-player, search in one seat against 3 greedy bots | At each searched decision, the observation, the mask and the root visit distribution; each game's outcome |
+| `batch_rollout.h` | 1v1, GraphNets and bots; several games per thread in lockstep | The learner's decisions with a choice, for PPO |
+| `az.h` | 1v1, search in both seats; evaluations batched across a thread's games | At each searched decision, the input, the mask, the root visit distribution and the root value; each game's outcome |
 
 ## The decision loop
 
@@ -102,24 +136,26 @@ The engine never "plays a turn." It reports who must decide what next, and appli
 ```
 
 - The deciding player is not always the player whose turn it is; after a 7, other players discard.
-- Moves with only one legal option are applied automatically, without asking the network.
+- `Decision::n_legal == 1` marks a forced move. Search and the 1v1 self-play apply it without asking the network. The engine itself still reports it as a decision.
 - Multi-part actions (Road Building, Year of Plenty, bank trades, discards) are broken into a sequence of single decisions.
 
 ## Game state
 
 ```
- GameState (~250 bytes, copied freely)
+ GameState (280 bytes, copied freely)
  ┌───────────────────────────────────┬──────────────────────────────┐
  │ PublicState                       │ HiddenState                  │
  │ board, buildings, roads, bank,    │ each player's resource cards │
  │ hand sizes, VP, robber, phase,    │ each player's dev cards      │
- │ turn counters                     │ dev card deck                │
+ │ turn counters, balanced dice      │ dev card deck                │
  └───────────────────────────────────┴──────────────────────────────┘
                kept as-is                 resampled from beliefs
                                           when searching
 ```
 
-The fixed board layout (which hexes touch which corners and edges) is built once and shared, never copied.
+`PublicState` is 224 bytes and `HiddenState` 56. The fixed topology (which hexes touch which corners and edges) is built once and shared. Each game's `Board` (resources, dice numbers, harbors, rules) is also shared by all of its states.
+
+State arrays always have 4 seats. In a 2-player game the last two stay empty.
 
 ## Choosing an action
 
@@ -127,16 +163,18 @@ The network picks an action in parts: first a type, then its details.
 
 ```
  observation ──► shared trunk ──┬──► type head (13)       "build a settlement"
-                                ├──► vertex head (54)     "on corner 31"
+                                ├──► vertex heads (2x54)  "on corner 31": settlement, city
                                 ├──► edge head (72)
                                 ├──► tile head (19)
                                 ├──► devcard head (5)
                                 ├──► player head (3)
                                 ├──► resource head (5)
-                                └──► value head (4)       expected outcome per seat
+                                └──► value head (1)       outcome for the player to move
 ```
 
-Legal-move masks come from `core` with every decision, so the network can never choose an illegal move. All heads run in one GPU call.
+Legal-move masks come from `core` with every decision, so the network can never choose an illegal move. All heads come out of one forward pass. The mask has 225 entries; a 1v1 GraphNet can drop the two player entries a 2-player game never uses.
+
+The original plan was a value per seat from one pass (see `OVERVIEW.MD`). The networks built so far predict one value, for the observer. Search gets the other seats' values by evaluating their observations, or as the complement in 2-player games.
 
 ## Training cycle
 
@@ -146,19 +184,23 @@ Legal-move masks come from `core` with every decision, so the network can never 
       └──────────── opponents drawn from past checkpoints ◄───────┘
 ```
 
-- One or more seats play the current model; the rest play recent past versions.
-- Games are cut into fixed-length chunks so training data is not skewed toward short games.
+- One or more seats play the current model. In a league, the rest play recent past versions, mixed with bots in the 4-player trainer.
 - Checkpoints save everything needed to resume exactly, not just the weights.
+- Games are played whole. Cutting them into fixed-length chunks, so that a batch of fixed size is not skewed toward short games, belongs to the planned pipeline.
+
+The 1v1 trainer has two more modes: search-guided training (self-play with search, a replay buffer, then training toward the search's visit distributions) and distillation from positions labelled by another network.
 
 ## Evaluation
 
-- The current model plays fixed sets of boards and dice against past versions and simple baselines, rotating through every seat.
-- Win rate is the headline number; 25% is break-even in a 4-player game.
-- Look-ahead search is used only for milestone evaluations, because it is too slow for routine tracking.
+- The current model plays fixed sets of boards and dice against past versions and simple baselines, with every seat played equally often.
+- Win rate is the headline number. Break-even is 25% in a 4-player game and 50% in 1v1.
+- Routine tracking during training uses the raw network. Look-ahead search is too slow for that, and is measured in separate matches.
+- 1v1 matches against the jvstokes/catan players run both engines in lockstep (`tools/h2h.py`).
 
 ## Testing
 
-- Rule invariants checked after every move: card totals conserved, hand sizes match hands, legal-move lists never empty.
-- Legal-move masks cross-checked against an independent, slow legality check and against another Catan engine (Catanatron).
-- Beliefs checked against the true hidden state; resampled hands must look identical to the observer.
+- Rule invariants are checked after every move in the checked builds: card totals conserved, hand sizes match hands, legal-move lists never empty.
+- Legal-move masks are cross-checked against an independent, slow legality check.
+- The `dcog1v1` rules are compared with the jvstokes/catan engine, move by move, when a build of it is available.
+- Beliefs are checked against the true hidden state. Resampled hands must look identical to the observer.
 - Recorded games replay to the exact same final state.
