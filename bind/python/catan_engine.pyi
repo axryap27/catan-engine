@@ -461,14 +461,19 @@ class GraphPlayer:
     GraphEvaluator): with simulations 0 or 1 the network's top move (or, with sample, a move
     drawn from its two-part distribution with the rng), else SO-ISMCTS (search/search.h) with
     `simulations`, `determinizations`, `c_puct`, `temperature`, `opponents` ("network": max^n,
-    "policy" or "greedy") and `leaf` ("value", "greedy-rollout", "net-rollout"). Reads only what
+    "policy" or "greedy"), `leaf` ("value", "greedy-rollout", "net-rollout"), `values` (how value
+    leaves back up: "zerosum", the decider's value w and 1 - w for the other seat, one forward
+    pass per leaf; "perseat", each seat's own value head; "auto": zerosum in 2-player games) and
+    `chance` ("exact": stratified chance outcomes valued by their probabilities; "sampled": one
+    sampled outcome per simulation; "auto": exact in 2-player games). Reads only what
     the decider may know (encode_graph; the search copies out the public state, its own cards
     and its own belief), so the true Game can be passed. Keeps per-player counters and scratch:
     one per thread. ValueError for bad settings or a net that does not read encode_graph."""
 
     def __init__(self, net: GraphNet, simulations: int = 0, sample: bool = False,
                  determinizations: int = 8, c_puct: float = 0.05, temperature: float = 0.0,
-                 opponents: str = "network", leaf: str = "value") -> None: ...
+                 opponents: str = "network", leaf: str = "value", values: str = "auto",
+                 chance: str = "auto") -> None: ...
     def choose(self, game: Game, rng: int = 0) -> tuple[int, int]:
         """(type, arg) for game's decider; rng seeds the search or the sampled move (forced
         decisions are returned without a forward pass). ValueError unless a player is to act
@@ -512,12 +517,13 @@ def graph_az_selfplay(net: GraphNet, games: int, first_seed: int = 1,
                       fast_noise: bool = False, temperature: float = 1.0,
                       temperature_turns: int = 0, opponents: str = "network",
                       half: bool = False, variant: str = "dcog1v1", record: bool = True,
-                      record_fast: bool = True) -> dict:
+                      record_fast: bool = True, values: str = "auto",
+                      chance: str = "auto") -> dict:
     """Search self-play of `net` in every seat for expert iteration (selfplay/az.h), on
     `threads` threads with the GIL released, each thread searching `batch` games together (the
     positions all its searches wait on evaluated in one forward pass). Game i is on board seed
     first_seed + i. Each decision with a choice is searched (search.h, SO-ISMCTS with value
-    leaves; `opponents` "network" or "policy"): a full search of `simulations` with root
+    leaves; `opponents` "network" or "policy"; `values` and `chance` as GraphPlayer's): a full search of `simulations` with root
     Dirichlet noise (root_noise, root_alpha), or with fast_simulations > 0 and probability
     1 - full_fraction a fast one without noise (playout cap randomization). While the turn is
     below temperature_turns the move is drawn from the root visits ** (1 / temperature), else it

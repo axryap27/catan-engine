@@ -227,7 +227,9 @@ def _graph_player_or_skip():
 
 
 @pytest.mark.parametrize("kw", [{}, {"sample": True}, {"simulations": 16, "determinizations": 2},
-                                {"simulations": 8, "opponents": "policy", "c_puct": 0.5}])
+                                {"simulations": 8, "opponents": "policy", "c_puct": 0.5},
+                                {"simulations": 8, "values": "perseat", "chance": "sampled"},
+                                {"simulations": 8, "values": "zerosum", "chance": "exact"}])
 def test_graph_player_plays_legal_deterministic_games(kw):
     _graph_player_or_skip()
     net = ce.GraphNet(GX.to_bytes(make(2), ce.GRAPH_FEATURE_VERSION))
@@ -255,6 +257,10 @@ def test_graph_player_refusals():
         ce.GraphPlayer(net, simulations=8, opponents="nobody")
     with pytest.raises(ValueError):
         ce.GraphPlayer(net, simulations=-1)
+    with pytest.raises(ValueError):
+        ce.GraphPlayer(net, simulations=8, values="both")
+    with pytest.raises(ValueError):
+        ce.GraphPlayer(net, simulations=8, chance="stratified")
     with pytest.raises(ValueError):
         ce.GraphPlayer(net).choose(ce.Game(1), 0)  # a 4-player game
     g = ce.Game(1, variant="dcog1v1", auto_chance=False)

@@ -43,6 +43,7 @@ struct Edge {
     uint32_t visits = 0;
     uint32_t available = 0;  // the parent's selections in which this move was legal
     Values value{};          // sums of backed-up values, per seat
+    double mass = 0;         // chance: p(outcome) summed over the node's selections
 };
 
 enum class Kind : uint8_t { DECISION, CHANCE };
@@ -69,11 +70,15 @@ bool same_mask(const ActionMask& a, const ActionMask& b) {
 }
 
 // 1 for the winner, 0 for everyone else; nobody wins a game ended by the turn or action cap
-// (rules: winner).
-Values terminal_values(const Board& board, const GameState& s) {
+// (rules: winner), which is worth 1/2 to each of two seats when values are zero-sum.
+Values terminal_values(const Board& board, const GameState& s, bool zero_sum) {
     Values v{};
     const uint8_t w = winner(board, s.pub);
-    if (w != NONE) v[w] = 1;
+    if (w != NONE) {
+        v[w] = 1;
+    } else if (zero_sum) {
+        v[0] = v[1] = 0.5;
+    }
     return v;
 }
 
@@ -122,6 +127,9 @@ struct Search::Impl {
     // The simulation in progress: its key, and how many values it has drawn from it.
     uint64_t sim_key = 0;
     uint64_t draws = 0;
+    // The search's resolved modes (SearchConfig::values and ::chance for this board).
+    bool zero_sum = false;
+    bool exact_chance = false;
 
     Impl(unique_ptr<ObsEvaluator> o, const PositionEvaluator& e, const SearchConfig& c)
         : owned(std::move(o)), eval(e), config(c) {}
@@ -202,7 +210,7 @@ struct Search::Impl {
             Edge& edge = node.edges[e];
             if (!edge.legal) continue;
             ++edge.available;
-            const double q = edge.visits ? edge.value[p] / edge.visits : fpu;
+            const double q = edge.visits ? edge_value(edge, p) : fpu;
             const double u = config.c_puct * edge.prior *
                              sqrt(static_cast<double>(edge.available)) / (1.0 + edge.visits);
             if (q + u > best_score) {
@@ -309,7 +317,65 @@ struct Search::Impl {
             }
             if (config.leaf == Leaf::NETWORK_ROLLOUT) observe(b, s.pub, events);
         }
-        return terminal_values(*board, s);
+        return terminal_values(*board, s, zero_sum);
+    }
+
+    // Adds this selection's probabilities (the determinization's distribution) to the edges'
+    // mass of chance node n, every possible outcome's edge made.
+    void add_mass(int n, const ChanceDist& chance) {
+        for (int o = 0; o < chance.n_outcomes; ++o) {
+            if (chance.weight[o] == 0) continue;
+            const int e = edge_for(n, {ActionType::ROLL, static_cast<uint8_t>(o)});
+            nodes[n].edges[e].mass += static_cast<double>(chance.weight[o]) / chance.total;
+        }
+    }
+
+    // ChanceMode::EXACT: the outcome of chance node n to descend into, among those possible
+    // under `chance` (this determinization's distribution): the largest mean p(o) / (N(o) + 1),
+    // ties to the lowest outcome (add_mass first).
+    int select_outcome(int n, const ChanceDist& chance) {
+        int best = -1;
+        double best_score = -1;
+        for (int e = 0; e < static_cast<int>(nodes[n].edges.size()); ++e) {
+            const Edge& edge = nodes[n].edges[e];
+            const int o = edge.action.arg;
+            if (o >= chance.n_outcomes || chance.weight[o] == 0) continue;
+            const double score = edge.mass / (edge.visits + 1.0);
+            if (score > best_score) {
+                best_score = score;
+                best = e;
+            }
+        }
+        return best;
+    }
+
+    // Seat p's value of a move: the mean backed-up value through the edge, or with
+    // ChanceMode::EXACT, when every simulation through it went on (past forced decisions) into
+    // one chance node, the mass-weighted mean of that node's visited outcomes, renormalized over
+    // their mass. 0 if unvisited.
+    double edge_value(const Edge& edge, int p) const {
+        if (!edge.visits) return 0;
+        const double plain = edge.value[p] / edge.visits;
+        if (!exact_chance) return plain;
+        int c = edge.child;
+        uint32_t through = edge.visits;
+        for (;;) {
+            if (c < 0) return plain;
+            const Node& node = nodes[c];
+            if (node.alt >= 0 || node.visits != through) return plain;
+            if (node.kind == Kind::CHANCE) break;
+            if (node.edges.size() != 1 || node.logits >= 0) return plain;  // not forced
+            c = node.edges[0].child;
+            through = node.edges[0].visits;
+            if (through != node.visits) return plain;
+        }
+        double mass = 0, v = 0;
+        for (const Edge& o : nodes[c].edges) {
+            if (!o.visits) continue;
+            mass += o.mass;
+            v += o.mass * o.value[p] / o.visits;
+        }
+        return mass > 0 ? v / mass : plain;
     }
 
     // ---- the stepwise search (search.h): simulations that stop to wait on the network --------
@@ -375,17 +441,26 @@ struct Search::Impl {
         for (;;) {
             const Decision d = next_decision(*board, s);
             if (d.kind == DecisionKind::TERMINAL) {
-                backup(terminal_values(*board, s), -1);
+                backup(terminal_values(*board, s, zero_sum), -1);
                 return true;
             }
             EventList events;
             if (d.kind == DecisionKind::CHANCE) {
-                const uint8_t outcome = pick_outcome(d.chance, draw());
+                uint8_t outcome;
                 if (visible(d.chance, s.pub, me)) {
                     const int n = node_at(via_node, via_edge, Kind::CHANCE, NONE, d.phase);
                     via_node = n;
-                    via_edge = edge_for(n, {ActionType::ROLL, outcome});
+                    add_mass(n, d.chance);  // in both modes: chance_nodes() reports it
+                    if (exact_chance) {
+                        via_edge = select_outcome(n, d.chance);
+                        outcome = nodes[n].edges[via_edge].action.arg;
+                    } else {
+                        outcome = pick_outcome(d.chance, draw());
+                        via_edge = edge_for(n, {ActionType::ROLL, outcome});
+                    }
                     path.emplace_back(via_node, via_edge);
+                } else {
+                    outcome = pick_outcome(d.chance, draw());
                 }
                 events = apply_chance(*board, s, outcome);
             } else if (d.player != me && config.opponents == OpponentModel::GREEDY) {
@@ -409,8 +484,8 @@ struct Search::Impl {
                     wait = Wait::LEAF;
                     // Only the searcher chooses against the greedy and policy models (the leaf
                     // is then its own decision), so only its value is read, unless the values
-                    // are shared out.
-                    if (config.leaf == Leaf::VALUE) {
+                    // are shared out. Zero-sum values need only the decider's.
+                    if (config.leaf == Leaf::VALUE && !zero_sum) {
                         const bool all =
                             config.opponents == OpponentModel::NETWORK || config.value_share;
                         for (uint8_t q = 0; q < seats(); ++q) {
@@ -480,7 +555,11 @@ struct Search::Impl {
             case Wait::LEAF: {
                 store_logits(wait_node, l);
                 Values v{};
-                if (config.leaf == Leaf::VALUE) {
+                if (config.leaf == Leaf::VALUE && zero_sum) {
+                    const uint8_t q = requests[0].seat;
+                    v[q] = value_of(0);
+                    v[1 - q] = 1 - v[q];
+                } else if (config.leaf == Leaf::VALUE) {
                     for (size_t k = 0; k < requests.size(); ++k) v[requests[k].seat] = value_of(k);
                     if (config.value_share) {
                         double total = 0;
@@ -521,7 +600,7 @@ struct Search::Impl {
             if (!is_legal(d.mask, d.phase, edge.action)) continue;
             RootMove move{edge.action, edge.prior, edge.visits, {}};
             for (int q = 0; q < NUM_PLAYERS; ++q) {
-                if (edge.visits) move.value[q] = edge.value[q] / edge.visits;
+                move.value[q] = edge_value(edge, q);
             }
             result.root.push_back(move);
         }
@@ -533,6 +612,14 @@ struct Search::Impl {
         if (d.kind != DecisionKind::PLAYER) {
             throw invalid_argument("Search::run: not a player decision");
         }
+        const bool two = b.rules.num_players == 2;
+        if (config.values == LeafValues::ZERO_SUM && !two) {
+            throw invalid_argument("Search: zero-sum values need a 2-player game");
+        }
+        zero_sum = config.values == LeafValues::ZERO_SUM ||
+                   (config.values == LeafValues::AUTO && two);
+        exact_chance = config.chance == ChanceMode::EXACT ||
+                       (config.chance == ChanceMode::AUTO && two);
         result = SearchResult{};
         requests.clear();
         wait = Wait::NONE;
@@ -691,6 +778,30 @@ void Search::answer(const float* logits, const float* win_prob) {
 }
 
 bool Search::done() const { return impl_->finished; }
+
+vector<ChanceNodeStats> Search::chance_nodes() const {
+    const Impl& m = *impl_;
+    vector<int> depth(m.nodes.size(), 0);
+    for (size_t n = 0; n < m.nodes.size(); ++n) {
+        for (const Edge& e : m.nodes[n].edges) {
+            for (int c = e.child; c >= 0; c = m.nodes[c].alt) depth[c] = depth[n] + 1;
+        }
+    }
+    vector<ChanceNodeStats> out;
+    for (size_t n = 0; n < m.nodes.size(); ++n) {
+        const Node& node = m.nodes[n];
+        if (node.kind != Kind::CHANCE) continue;
+        ChanceNodeStats st;
+        st.visits = node.visits;
+        st.depth = depth[n];
+        for (const Edge& e : node.edges) {
+            st.outcome_visits[e.action.arg] = e.visits;
+            st.mass[e.action.arg] = e.mass;
+        }
+        out.push_back(st);
+    }
+    return out;
+}
 
 const SearchResult& Search::result() const {
     if (!impl_->finished) throw logic_error("Search::result: the search is not done");

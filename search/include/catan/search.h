@@ -2,6 +2,8 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "catan/action.h"
@@ -53,14 +55,18 @@
 // probability (sample.h) from p's own observation, renormalized over the moves legal now; it is
 // computed the first time the node is reached with a choice, so at an opponent's node it comes
 // from that first determinization's deal (an approximation; at the searcher's nodes it is exact).
-// Forced decisions are passed through; chance outcomes are sampled from the determinization's
-// true distribution (dice, its deck, the victim's dealt hand).
+// Forced decisions are passed through; chance outcomes come from the determinization's true
+// distribution (dice, its deck, the victim's dealt hand): sampled, or stratified with
+// ChanceMode::EXACT (the default in 2-player games, see ChanceMode).
 //
 // The simulation ends at the first decision with a choice whose node has no network output yet
 // (only the searcher's, unless opponents are searched too), or at the end of the game, and backs
 // up one value per seat:
-//   * at the end of the game: 1 for the winner, 0 for the others (all 0 at the turn cap);
-//   * Leaf::VALUE: each seat's value head from its own observation of the determinized state
+//   * at the end of the game: 1 for the winner, 0 for the others (all 0 at the turn cap; 1/2
+//     each with LeafValues::ZERO_SUM);
+//   * Leaf::VALUE with LeafValues::ZERO_SUM (the default in 2-player games, see LeafValues): the
+//     decider's value head w, 1 - w for the other seat, one forward pass per leaf;
+//   * Leaf::VALUE with LeafValues::PER_SEAT: each seat's value head from its own observation of the determinized state
 //     (seat q's belief there is the searcher's, with q's own dealt hand exact:
 //     resampled_belief), clamped to [0, 1]; with value_share, divided by their sum. The value
 //     head estimates the seat's (discounted) chance of winning. One forward pass is the
@@ -78,7 +84,8 @@
 //     observer is the one to move: read there, it is in its training distribution.
 //   * OpponentModel::NETWORK: opponents searched like the searcher, each maximizing its own
 //     value (max^n), so every leaf needs all four values, three of them (and at an opponent's
-//     leaf, the searcher's own) read where the observer is not the one to move.
+//     leaf, the searcher's own) read where the observer is not the one to move; in a 2-player
+//     game with LeafValues::ZERO_SUM, one value instead, the decider's, always in distribution.
 //   * OpponentModel::GREEDY: eval's greedy bot plays the opponents (no node): opponent-model
 //     exploitation, sound only against that bot, and reported apart.
 //
@@ -114,6 +121,46 @@ enum class OpponentModel : uint8_t {
     GREEDY,   // opponents play the greedy bot: opponent-model exploitation
 };
 
+// How a value leaf's numbers become every seat's backed-up value.
+//   * PER_SEAT: each seat's value head from its own observation (see above); in a 2-player game
+//     at an opponent's leaf that reads the searcher's value where the searcher is not the one to
+//     move, an input the value head never trained on, and costs a second forward pass.
+//   * ZERO_SUM (2 players only): one forward pass, the decider's; its value w is the decider's
+//     and 1 - w the other seat's (the value is a win probability). The leaf is then always read
+//     where its observer is the one to move. A game ended by the turn cap is worth 1/2 to each.
+//   * AUTO: ZERO_SUM when the board's rules have 2 players, else PER_SEAT.
+enum class LeafValues : uint8_t { AUTO, PER_SEAT, ZERO_SUM };
+
+// How the outcomes of chance events the searcher observes are chosen (dice, its own development
+// draws, steals it takes part in).
+//   * SAMPLED: one outcome per simulation drawn from the determinization's distribution; the
+//     chance node's value is the plain mean of its simulations.
+//   * EXACT: stratified. The simulation descends into the outcome possible in its determinization
+//     with the largest p(o) / (N(o) + 1), p(o) the outcome's probability averaged over the
+//     node's visits so far (exact for dice, whose distribution is public; for draws and steals it
+//     depends on the dealt hidden cards), N(o) its visits; visits then follow the probabilities
+//     deterministically. A move whose child is a chance node (forced decisions passed through) is
+//     valued at the probability-weighted mean of the visited outcomes' means, renormalized over
+//     their mass (jvstokes/catan's search: select_outcome and node_value0).
+//   * AUTO: EXACT when the board's rules have 2 players, else SAMPLED.
+// Chance the searcher does not observe is always sampled (no node).
+enum class ChanceMode : uint8_t { AUTO, SAMPLED, EXACT };
+
+// The option names of LeafValues ("auto", "perseat", "zerosum") and ChanceMode ("auto",
+// "sampled", "exact"); std::invalid_argument for any other.
+inline LeafValues leaf_values_from(const std::string& name) {
+    if (name == "auto") return LeafValues::AUTO;
+    if (name == "perseat") return LeafValues::PER_SEAT;
+    if (name == "zerosum") return LeafValues::ZERO_SUM;
+    throw std::invalid_argument("leaf values must be auto, perseat or zerosum, got " + name);
+}
+inline ChanceMode chance_mode_from(const std::string& name) {
+    if (name == "auto") return ChanceMode::AUTO;
+    if (name == "sampled") return ChanceMode::SAMPLED;
+    if (name == "exact") return ChanceMode::EXACT;
+    throw std::invalid_argument("chance mode must be auto, sampled or exact, got " + name);
+}
+
 enum class Leaf : uint8_t {
     VALUE,            // the value head, from every seat's own observation
     GREEDY_ROLLOUT,   // play the determinized game to its end with the greedy bot in every seat
@@ -137,6 +184,18 @@ struct SearchConfig {
     // from random_u64(seed, 11, n). 0: none (play); self-play for training uses about 0.25.
     double root_noise = 0;
     double root_alpha = 0.3;
+    LeafValues values = LeafValues::AUTO;  // value_share applies only to PER_SEAT
+    ChanceMode chance = ChanceMode::AUTO;
+};
+
+// One chance node of the last search's tree (Search::chance_nodes, for tests and diagnostics).
+struct ChanceNodeStats {
+    uint32_t visits = 0;
+    int depth = 0;  // nodes above it on its path, the root's depth 0
+    // Per outcome (ChanceDist's index): visits, and the probability summed over the node's
+    // selections in which the outcome was possible (EXACT; divided by visits: the mean p(o)).
+    std::array<uint32_t, 11> outcome_visits{};
+    std::array<double, 11> mass{};
 };
 
 // One root move after a search.
@@ -193,8 +252,9 @@ public:
     // run() is exactly this with each request evaluated alone, so the steps give run()'s result
     // whenever the network gives the same numbers in a batch as alone (GraphNet's portable
     // backend). A simulation asks at most once per node: at its leaf (the decider's logits and
-    // value first, then the other seats' values when they are read; win_prob may be null only
-    // for rollout leaves), or at an opponent's node under OpponentModel::POLICY (logits only).
+    // value first, then, with per-seat values, the other seats' values when they are read;
+    // zero-sum values ask for the decider's alone; win_prob may be null only for rollout
+    // leaves), or at an opponent's node under OpponentModel::POLICY (logits only).
     // The requests point into the search and the board must outlive it; they stay valid until
     // the next answer() or start(). std::logic_error for an answer() with nothing pending, or a
     // result() before done().
@@ -204,6 +264,9 @@ public:
     const std::vector<EvalPosition>& requests() const;
     void answer(const float* logits, const float* win_prob);
     const SearchResult& result() const;
+
+    // The chance nodes of the last search's tree, in creation order (empty before any search).
+    std::vector<ChanceNodeStats> chance_nodes() const;
 
 private:
     Search(std::unique_ptr<ObsEvaluator> owned, const PositionEvaluator* evaluator,

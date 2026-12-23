@@ -537,6 +537,16 @@ TEST_CASE("Search refuses bad configurations and non-player decisions") {
     Decision chance = p.decision;
     chance.kind = DecisionKind::CHANCE;
     CHECK_THROWS_AS(s.run(p.board, p.state, p.belief, chance, 1), invalid_argument);
+    // Zero-sum values are for two players; these positions have four.
+    REQUIRE(p.board.rules.num_players == 4);
+    SearchConfig zero_sum = config(8);
+    zero_sum.values = LeafValues::ZERO_SUM;
+    Search four(value_net(), zero_sum);
+    CHECK_THROWS_AS(four.run(p.board, p.state, p.belief, p.decision, 1), invalid_argument);
+    CHECK_THROWS_AS(leaf_values_from("zero-sum"), invalid_argument);
+    CHECK_THROWS_AS(chance_mode_from("stratified"), invalid_argument);
+    CHECK(leaf_values_from("zerosum") == LeafValues::ZERO_SUM);
+    CHECK(chance_mode_from("exact") == ChanceMode::EXACT);
     NetworkPlayer net(value_net(), false);
     SearchPlayer searcher(value_net(), config(8));
     CHECK_THROWS_AS(net.choose(p.board, p.state, p.decision, 1), logic_error);

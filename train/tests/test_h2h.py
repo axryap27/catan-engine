@@ -86,7 +86,9 @@ def test_their_action_inverts_composites():
 
 
 @pytest.mark.parametrize("a,b", [("ours:NET", "theirs:checkpoint:weights/catan.safetensors"),
-                                 ("theirs:greedy", "ours:NET?sims=8&dets=2")])
+                                 ("theirs:greedy", "ours:NET?sims=8&dets=2"),
+                                 ("theirs:greedy",
+                                  "ours:NET?sims=8&dets=2&leaf=perseat&chance=sampled&c=0.3")])
 def test_engines_stay_in_lockstep(net_path, a, b):
     """Full state comparison after every move (dcog_diff's views), both seat orders."""
     ctx = H.Context(a.replace("NET", net_path), b.replace("NET", net_path), H.LUCK_DEFAULT)
@@ -94,6 +96,15 @@ def test_engines_stay_in_lockstep(net_path, a, b):
         r = H.play_game(ctx, 7, side, check=True)
         assert r["winner_seat"] in (0, 1) or r["capped"]
         assert r["draws"][0] > 20  # dice were forced in both
+
+
+def test_our_graph_spec_search_options(net_path):
+    """leaf=zerosum|perseat is short for leaf=value&values=...; chance and c pass through."""
+    for q in ("leaf=zerosum&chance=exact", "values=perseat&chance=sampled", "c=0.3"):
+        H.OurGraph(ce, f"{net_path}?sims=4&{q}")
+    for q in ("leaf=both", "values=both", "chance=stratified"):
+        with pytest.raises(ValueError):
+            H.OurGraph(ce, f"{net_path}?sims=4&{q}")
 
 
 def test_deterministic_and_worker_independent(net_path, tmp_path):

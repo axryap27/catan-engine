@@ -90,6 +90,10 @@ void set_option(SearchConfig& c, const string& kv) {
         c.leaf = Leaf::GREEDY_ROLLOUT;
     } else if (k == "leaf" && v == "net-rollout") {
         c.leaf = Leaf::NETWORK_ROLLOUT;
+    } else if (k == "values") {
+        c.values = leaf_values_from(v);
+    } else if (k == "chance") {
+        c.chance = chance_mode_from(v);
     } else if (k == "share" && (v == "0" || v == "1")) {
         c.value_share = v == "1";
     } else {

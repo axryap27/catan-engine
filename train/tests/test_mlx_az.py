@@ -3,6 +3,7 @@
 iteration loop with checkpoints / metrics / exact resume, and the real C++ search self-play
 (ce.graph_az_selfplay) on a tiny net."""
 
+import dataclasses
 import json
 import subprocess
 import sys
@@ -282,6 +283,15 @@ def test_cpp_selfplay_rows_are_consistent(tmp_path):
     assert np.isfinite(float(m["loss"])) and float(m["kl"]) >= -1e-4
     with pytest.raises(ValueError):
         ce.graph_az_selfplay(ce.GraphNet(path.read_bytes()), 1, simulations=1)
+    with pytest.raises(ValueError):
+        ce.graph_az_selfplay(ce.GraphNet(path.read_bytes()), 1, simulations=4, values="both")
+    with pytest.raises(ValueError):
+        ce.graph_az_selfplay(ce.GraphNet(path.read_bytes()), 1, simulations=4, chance="nope")
+    # the old search settings, spelled out, give other games than the 1v1 defaults
+    old = AZ.CppAZSource(threads=1, batch=3, backend="portable")(
+        str(path), 3, 11, dataclasses.replace(cfg, values="perseat", chance="sampled"))
+    per_search = lambda r: r["evaluations"].sum() / r["searches"].sum()  # noqa: E731
+    assert per_search(old) > 1.5 * per_search(raw)  # two forward passes per leaf, not one
 
 
 @needs_az
@@ -294,3 +304,12 @@ def test_cli_az_smoke(tmp_path):
     assert out.returncode == 0, out.stderr[-2000:]
     assert "iter    1" in out.stdout
     assert (run / "checkpoint.safetensors").exists() and (run / "export" / "iter_000001.bin").exists()
+
+
+def test_resume_of_a_checkpoint_from_before_the_search_modes():
+    """A saved config without values / chance ran per-seat values and sampled chance."""
+    saved = dataclasses.asdict(AZ.AZConfig())
+    del saved["values"], saved["chance"]
+    with pytest.raises(ValueError, match="values"):
+        AZ._check_resume(AZ.AZConfig(), saved)
+    AZ._check_resume(AZ.AZConfig(values="perseat", chance="sampled"), saved)

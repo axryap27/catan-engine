@@ -896,7 +896,8 @@ void bind_game(py::module_& m) {
 class GraphPlayer {
 public:
     GraphPlayer(shared_ptr<GraphNet> net, int simulations, bool sample, int determinizations,
-                double c_puct, double temperature, const string& opponents, const string& leaf)
+                double c_puct, double temperature, const string& opponents, const string& leaf,
+                const string& values, const string& chance)
         : net_(std::move(net)), eval_(make_eval(*net_)) {
         if (simulations < 0) throw py::value_error("GraphPlayer: simulations must be >= 0");
         if (simulations >= 2) {
@@ -913,6 +914,12 @@ public:
                 c.opponents = OpponentModel::GREEDY;
             } else {
                 throw py::value_error("GraphPlayer: opponents must be network, policy or greedy");
+            }
+            try {
+                c.values = leaf_values_from(values);
+                c.chance = chance_mode_from(chance);
+            } catch (const invalid_argument& e) {
+                throw py::value_error(string("GraphPlayer: ") + e.what());
             }
             if (leaf == "value") {
                 c.leaf = Leaf::VALUE;
@@ -983,11 +990,12 @@ void bind_graph_player(py::module_& m) {
     py::class_<GraphPlayer>(m, "GraphPlayer",
                             "A GraphNet choosing a dcog1v1 Game's move: raw or with search.")
         .def(py::init<shared_ptr<GraphNet>, int, bool, int, double, double, const string&,
-                      const string&>(),
+                      const string&, const string&, const string&>(),
              py::arg("net"), py::arg("simulations") = 0, py::arg("sample") = false,
              py::arg("determinizations") = 8, py::arg("c_puct") = 0.05,
              py::arg("temperature") = 0.0, py::arg("opponents") = "network",
-             py::arg("leaf") = "value")
+             py::arg("leaf") = "value", py::arg("values") = "auto",
+             py::arg("chance") = "auto")
         .def("choose", &GraphPlayer::choose, py::arg("game"), py::arg("rng") = 0)
         .def("stats", &GraphPlayer::stats);
 }

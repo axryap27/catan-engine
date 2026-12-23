@@ -74,6 +74,8 @@ class AZConfig:
     temperature: float = 1.0
     temperature_turns: int = 8       # moves drawn from the visits while turn < this (setup = 0)
     opponents: str = "network"       # search's opponent model: network (max^n) or policy
+    values: str = "auto"             # leaf values: zerosum, perseat, auto (zerosum in 1v1)
+    chance: str = "auto"             # chance outcomes: exact, sampled, auto (exact in 1v1)
     # replay buffer and optimisation
     buffer_rows: int = 250_000       # ~1.8 GB at fp16 inputs
     sample_reuse: float = 3.0        # expected uses of a row over its life in the buffer
@@ -133,7 +135,7 @@ class CppAZSource:
             full_fraction=cfg.full_fraction, determinizations=cfg.dets, c_puct=cfg.c_puct,
             root_noise=cfg.root_noise, root_alpha=cfg.root_alpha, temperature=cfg.temperature,
             temperature_turns=cfg.temperature_turns, opponents=cfg.opponents, half=True,
-            variant=self.variant)
+            variant=self.variant, values=cfg.values, chance=cfg.chance)
         self.last_stats = raw.pop("stats")
         return raw
 
@@ -477,8 +479,13 @@ class AZTrainer:
             self.metrics_path.write_text("".join(ln + "\n" for ln in kept))
 
 
+# What a checkpoint saved before a key existed ran with: resuming it needs these settings.
+_LEGACY = {"values": "perseat", "chance": "sampled"}
+
+
 def _check_resume(config: AZConfig, saved: dict) -> None:
     now = dataclasses.asdict(config)
+    saved = {**_LEGACY, **saved}
     diff = {k: (saved.get(k), now[k]) for k in now if k not in _RESUME_FREE and saved.get(k) != now[k]}
     if diff:
         raise ValueError(f"config differs from the checkpoint's (saved, now): {diff}")

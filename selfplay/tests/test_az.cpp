@@ -7,6 +7,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -17,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "catan/az.h"
@@ -166,20 +168,32 @@ TEST_CASE("stepwise search with batched requests gives run()'s result exactly", 
     vector<Point> pts = dcog_points(11);
     REQUIRE(pts.size() > 10);
     pts.resize(10);
+    const vector<pair<LeafValues, ChanceMode>> modes = {
+        {LeafValues::AUTO, ChanceMode::AUTO},
+        {LeafValues::PER_SEAT, ChanceMode::SAMPLED},
+        {LeafValues::ZERO_SUM, ChanceMode::SAMPLED},
+        {LeafValues::PER_SEAT, ChanceMode::EXACT}};
+    vector<SearchConfig> configs;
     for (const OpponentModel opp : {OpponentModel::NETWORK, OpponentModel::POLICY}) {
-        for (const double noise : {0.0, 0.25}) {
-            SearchConfig c;
-            c.simulations = 24;
-            c.determinizations = 4;
-            c.opponents = opp;
-            c.root_noise = noise;
-            const vector<SearchResult> batched = run_batched(ev, c, pts, 100);
-            for (size_t i = 0; i < pts.size(); ++i) {
-                Search alone(ev, c);
-                const Point& p = pts[i];
-                require_same(alone.run(p.board, p.state, p.belief, p.decision, 100 + i),
-                             batched[i]);
+        for (const auto& [values, chance] : modes) {
+            for (const double noise : {0.0, 0.25}) {
+                SearchConfig c;
+                c.simulations = 24;
+                c.determinizations = 4;
+                c.opponents = opp;
+                c.root_noise = noise;
+                c.values = values;
+                c.chance = chance;
+                configs.push_back(c);
             }
+        }
+    }
+    for (const SearchConfig& c : configs) {
+        const vector<SearchResult> batched = run_batched(ev, c, pts, 100);
+        for (size_t i = 0; i < pts.size(); ++i) {
+            Search alone(ev, c);
+            const Point& p = pts[i];
+            require_same(alone.run(p.board, p.state, p.belief, p.decision, 100 + i), batched[i]);
         }
     }
 }
@@ -191,14 +205,15 @@ TEST_CASE("stepwise search: requests, answers and their checks", "[az][search]")
     const Point& p = pts.at(3);
     SearchConfig c;
     c.simulations = 6;
+    c.values = LeafValues::PER_SEAT;
     Search s(ev, c);
     REQUIRE(s.done());  // nothing started
     REQUIRE_THROWS_AS(s.answer(nullptr, nullptr), logic_error);
     s.start(p.board, p.state, p.belief, p.decision, 1);
     REQUIRE_FALSE(s.done());
     REQUIRE_THROWS_AS(s.result(), logic_error);
-    // The first request is the root: the searcher's own view; with OpponentModel::NETWORK the
-    // other seat's value comes with it.
+    // The first request is the root: the searcher's own view; with OpponentModel::NETWORK and
+    // per-seat values the other seat's value comes with it.
     REQUIRE(s.requests().size() == 2);
     REQUIRE(s.requests()[0].seat == p.decision.player);
     REQUIRE(s.requests()[1].seat == 1 - p.decision.player);
@@ -260,6 +275,182 @@ TEST_CASE("root noise: deterministic by seed, priors still a distribution", "[az
     bad = plain;
     bad.root_alpha = 0;
     REQUIRE_THROWS_AS(Search(ev, bad), invalid_argument);
+}
+
+// ---- 2-player search: zero-sum leaves and exact chance (search.h LeafValues, ChanceMode) ------
+
+namespace {
+
+// One search driven stepwise, each request evaluated alone; what was asked along the way.
+struct Driven {
+    SearchResult result;
+    vector<size_t> sizes;  // requests per answer
+    int other_seat = 0;    // answers whose first request was the other seat's
+    vector<ChanceNodeStats> chance;
+};
+
+Driven drive(const GraphEvaluator& ev, Search& s, const Point& p, uint64_t seed) {
+    Driven out;
+    s.start(p.board, p.state, p.belief, p.decision, seed);
+    EvalScratch scratch;
+    vector<float> logits, values;
+    while (!s.done()) {
+        const vector<EvalPosition>& r = s.requests();
+        const size_t n = r.size();
+        logits.resize(n * MASK_SIZE);
+        values.resize(n);
+        for (size_t k = 0; k < n; ++k) {
+            ev.evaluate(&r[k], 1, nullptr, logits.data() + k * MASK_SIZE, values.data() + k,
+                        scratch);
+        }
+        out.sizes.push_back(n);
+        if (r[0].seat != p.decision.player) ++out.other_seat;
+        s.answer(logits.data(), values.data());
+    }
+    out.result = s.result();
+    out.chance = s.chance_nodes();
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("zero-sum leaves: one forward pass per expanded leaf, the decider's", "[az][search]") {
+    const GraphNet net = graph_net(21);
+    const GraphEvaluator ev(net);
+    vector<Point> pts = dcog_points(21);
+    REQUIRE(pts.size() >= 8);
+    pts.resize(8);
+    for (const OpponentModel opp : {OpponentModel::NETWORK, OpponentModel::POLICY}) {
+        SearchConfig c;  // values AUTO: zero-sum in a 2-player game
+        c.simulations = 32;
+        c.determinizations = 4;
+        c.opponents = opp;
+        int other = 0;
+        for (size_t i = 0; i < pts.size(); ++i) {
+            Search s(ev, c);
+            const Driven d = drive(ev, s, pts[i], 30 + i);
+            for (const size_t n : d.sizes) REQUIRE(n == 1);
+            REQUIRE(d.result.evaluations == static_cast<int>(d.sizes.size()));
+            // Under NETWORK every answer is a leaf (the root's the first), at most one per
+            // simulation; under POLICY the opponents' nodes ask for their priors mid-descent.
+            if (opp == OpponentModel::NETWORK) {
+                REQUIRE(d.sizes.size() <= static_cast<size_t>(c.simulations));
+            }
+            other += d.other_seat;
+            // The same search with ZERO_SUM spelled out.
+            SearchConfig explicit_c = c;
+            explicit_c.values = LeafValues::ZERO_SUM;
+            Search e(ev, explicit_c);
+            require_same(d.result, e.run(pts[i].board, pts[i].state, pts[i].belief,
+                                         pts[i].decision, 30 + i));
+        }
+        // Opponents' leaves (NETWORK) and nodes (POLICY) are read from the opponent's own view.
+        REQUIRE(other > 0);
+    }
+    // Per-seat values: both seats' value heads at every leaf, two forward passes.
+    SearchConfig per_seat;
+    per_seat.simulations = 32;
+    per_seat.determinizations = 4;
+    per_seat.values = LeafValues::PER_SEAT;
+    for (size_t i = 0; i < pts.size(); ++i) {
+        Search s(ev, per_seat);
+        const Driven d = drive(ev, s, pts[i], 30 + i);
+        for (const size_t n : d.sizes) REQUIRE(n == 2);
+        REQUIRE(d.result.evaluations == 2 * static_cast<int>(d.sizes.size()));
+    }
+}
+
+TEST_CASE("zero-sum values: the two seats' values sum to 1", "[az][search]") {
+    const GraphNet net = graph_net(22);
+    const GraphEvaluator ev(net);
+    vector<Point> pts = dcog_points(22, 7);
+    REQUIRE(pts.size() >= 10);
+    pts.resize(10);
+    int checked = 0;
+    for (const OpponentModel opp : {OpponentModel::NETWORK, OpponentModel::POLICY}) {
+        for (const ChanceMode chance : {ChanceMode::SAMPLED, ChanceMode::EXACT}) {
+            SearchConfig c;
+            c.simulations = 48;
+            c.determinizations = 4;
+            c.opponents = opp;
+            c.chance = chance;
+            for (size_t i = 0; i < pts.size(); ++i) {
+                Search s(ev, c);
+                const Point& p = pts[i];
+                const SearchResult r = s.run(p.board, p.state, p.belief, p.decision, 50 + i);
+                for (const RootMove& m : r.root) {
+                    if (!m.visits) continue;
+                    REQUIRE(m.value[0] >= 0);
+                    REQUIRE(m.value[1] >= 0);
+                    REQUIRE(fabs(m.value[0] + m.value[1] - 1.0) < 1e-9);
+                    ++checked;
+                }
+            }
+        }
+    }
+    REQUIRE(checked > 40);
+    // Per-seat values read two value heads that need not sum to 1.
+    SearchConfig per_seat;
+    per_seat.simulations = 48;
+    per_seat.values = LeafValues::PER_SEAT;
+    double worst = 0;
+    for (size_t i = 0; i < pts.size(); ++i) {
+        Search s(ev, per_seat);
+        const Point& p = pts[i];
+        for (const RootMove& m : s.run(p.board, p.state, p.belief, p.decision, 50 + i).root) {
+            if (m.visits) worst = max(worst, fabs(m.value[0] + m.value[1] - 1.0));
+        }
+    }
+    REQUIRE(worst > 1e-3);
+}
+
+TEST_CASE("exact chance: outcome visits follow the probabilities", "[az][search]") {
+    const GraphNet net = graph_net(23);
+    const GraphEvaluator ev(net);
+    vector<Point> pts = dcog_points(23, 5);
+    REQUIRE(pts.size() >= 12);
+    pts.resize(12);
+    // Per chance mode: the summed |N(o) - mass(o)| over the outcomes of well-visited chance
+    // nodes, and their visits; mass(o) is p(o) summed over the node's selections, its expected
+    // visit count.
+    double dev[2] = {0, 0}, visits[2] = {0, 0};
+    int nodes = 0;
+    for (int mode = 0; mode < 2; ++mode) {
+        SearchConfig c;
+        c.simulations = 300;
+        c.determinizations = 4;
+        c.chance = mode ? ChanceMode::EXACT : ChanceMode::SAMPLED;
+        for (size_t i = 0; i < pts.size(); ++i) {
+            Search s(ev, c);
+            const Point& p = pts[i];
+            s.run(p.board, p.state, p.belief, p.decision, 70 + i);
+            for (const ChanceNodeStats& st : s.chance_nodes()) {
+                uint32_t sum = 0;
+                double mass = 0;
+                for (int o = 0; o < 11; ++o) {
+                    sum += st.outcome_visits[o];
+                    mass += st.mass[o];
+                    if (st.mass[o] == 0) REQUIRE(st.outcome_visits[o] == 0);  // impossible
+                }
+                REQUIRE(sum == st.visits);
+                REQUIRE(fabs(mass - st.visits) < 1e-6 * (1 + st.visits));
+                if (st.visits < 30) continue;
+                for (int o = 0; o < 11; ++o) {
+                    const double d = fabs(st.outcome_visits[o] - st.mass[o]);
+                    // Stratified: within a couple of visits of the expectation (D'Hondt-style
+                    // apportionment, the probabilities varying a little between deals).
+                    if (mode) REQUIRE(d <= 2.0 + 0.02 * st.visits);
+                    dev[mode] += d;
+                }
+                visits[mode] += st.visits;
+                nodes += mode;
+            }
+        }
+    }
+    REQUIRE(nodes >= 5);
+    REQUIRE(visits[0] > 0);
+    // Sampling's deviations are of order sqrt(N p); stratification's of order 1.
+    REQUIRE(dev[1] / visits[1] < 0.5 * dev[0] / visits[0]);
 }
 
 TEST_CASE("visit_target_in_layout: visit_target's entries in the 1v1 layout", "[az]") {

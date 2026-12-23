@@ -67,7 +67,9 @@ Player specs:
                                    runs/1v1/ppo1/export/ckpt_*.bin. Keys: sims=N (search; 0
                                    or 1: raw net), sample=1 (raw net samples its move), dets=8,
                                    c=0.05, temp=0, opp=network|policy|greedy, leaf=value|...,
-                                   backend=portable|blas
+                                   values=auto|zerosum|perseat (leaf=zerosum|perseat is
+                                   short for leaf=value&values=...), chance=auto|exact|sampled
+                                   (auto: zerosum and exact in 1v1), backend=portable|blas
   theirs:<load_player spec>        e.g. theirs:greedy, theirs:checkpoint:weights/catan.safetensors,
                                    theirs:search:weights/catan.safetensors?sims=64
   theirs:full                      their strongest player (weights/policy.txt)
@@ -108,8 +110,11 @@ STREAM_THEIRS = 60      # + side: their views' determinization / rng
 # ---- the two engines --------------------------------------------------------------------------
 
 def import_ce():
-    """catan_engine with GraphPlayer: build/h2h-python if built there, else build/python."""
-    for d in (REPO / "build" / "h2h-python" / "bind", REPO / "build" / "python" / "bind"):
+    """catan_engine with GraphPlayer: the first PYTHONPATH entry that holds one (so workers use
+    the caller's build), else build/h2h-python if built there, else build/python."""
+    env = [Path(x) for x in os.environ.get("PYTHONPATH", "").split(os.pathsep) if x]
+    for d in (*env, REPO / "build" / "h2h-python" / "bind", REPO / "build" / "python" / "bind"):
+        d = d if d.is_absolute() else Path.cwd() / d
         if (d / "catan_engine.pyi").exists():
             while str(d) in sys.path:
                 sys.path.remove(str(d))
@@ -166,11 +171,15 @@ class OurGraph:
         if "backend" in kv:
             net.set_backend(kv["backend"])
         self.sims = int(kv.get("sims", 0))
+        # leaf=zerosum / leaf=perseat: value leaves backed up that way (the `values` option).
+        leaf, values = kv.get("leaf", "value"), "auto"
+        if leaf in ("zerosum", "perseat"):
+            leaf, values = "value", leaf
         self.player = ce.GraphPlayer(
             net, simulations=self.sims, sample=kv.get("sample", "0") == "1",
             determinizations=int(kv.get("dets", 8)), c_puct=float(kv.get("c", 0.05)),
             temperature=float(kv.get("temp", 0)), opponents=kv.get("opp", "network"),
-            leaf=kv.get("leaf", "value"))
+            leaf=leaf, values=kv.get("values", values), chance=kv.get("chance", "auto"))
 
     def reset(self, seat: int, seed: int):
         pass
@@ -312,6 +321,7 @@ def play_game(ctx: Context, board: int, side: int, check: bool = False) -> dict:
     events: dict[int, list] = {0: [], 1: []}   # public dev history per seat (their VP belief)
     ends = 0
     t_game = time.perf_counter()
+    stats0 = {seat: _search_stats(pl) for seat, pl in by_seat.items()}
 
     def chance_kind(a: int) -> int:
         return 0 if a == A_ROLL else 1 if a == A_BUYDEV else 2
@@ -455,7 +465,25 @@ def play_game(ctx: Context, board: int, side: int, check: bool = False) -> dict:
             "turns": g.turn, "actions": g.actions, "luck_a": luck, "pred_var": pred_var,
             "think_a": think[a_seat], "think_b": think[1 - a_seat],
             "decisions_a": decisions[a_seat], "decisions_b": decisions[1 - a_seat],
-            "seconds": time.perf_counter() - t_game, "draws": draws, "rolls": rolls}
+            "seconds": time.perf_counter() - t_game, "draws": draws, "rolls": rolls,
+            **_search_deltas(by_seat, stats0, a_seat)}
+
+
+def _search_stats(player) -> dict | None:
+    """Our GraphPlayer's cumulative counters (searched decisions, forward passes), else None."""
+    gp = getattr(player, "player", None)
+    return dict(gp.stats()) if gp is not None and hasattr(gp, "stats") else None
+
+
+def _search_deltas(by_seat: dict, stats0: dict, a_seat: int) -> dict:
+    """This game's searched decisions and forward passes per side ("searched_a", "evals_a"...)."""
+    out = {}
+    for seat, k in ((a_seat, "a"), (1 - a_seat, "b")):
+        now, before = _search_stats(by_seat[seat]), stats0[seat]
+        if now is not None and before is not None:
+            out[f"searched_{k}"] = int(now["searched"] - before["searched"])
+            out[f"evals_{k}"] = int(now["evaluations"] - before["evaluations"])
+    return out
 
 
 class _RefShim:
@@ -611,6 +639,9 @@ def summarize(rows: list[dict]) -> dict:
     for k in "ab":
         d = sum(r[f"decisions_{k}"] for r in ok)
         out[f"ms_per_decision_{k}"] = 1000 * sum(r[f"think_{k}"] for r in ok) / max(1, d)
+        if all(f"evals_{k}" in r for r in ok):
+            out[f"evals_per_decision_{k}"] = (sum(r[f"evals_{k}"] for r in ok)
+                                              / max(1, sum(r[f"searched_{k}"] for r in ok)))
     return out
 
 
@@ -639,6 +670,10 @@ def format_summary(key: str, s: dict) -> str:
                  f"{100 * s.get('score_a_seat1', float('nan')):.1f}%; mean turns "
                  f"{s['mean_turns']:.1f}; {s['sec_per_game']:.2f} s/game; ms/decision A "
                  f"{s['ms_per_decision_a']:.2f}, B {s['ms_per_decision_b']:.2f}")
+    ev = [f"{k.upper()} {s[f'evals_per_decision_{k}']:.1f}" for k in "ab"
+          if f"evals_per_decision_{k}" in s]
+    if ev:
+        lines.append("  forward passes per decision with a choice: " + ", ".join(ev))
     return "\n".join(lines)
 
 

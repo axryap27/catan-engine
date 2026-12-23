@@ -314,7 +314,8 @@ py::dict graph_az_selfplay(const shared_ptr<GraphNet>& net, int64_t games, uint6
                            int64_t determinizations, double c_puct, double root_noise,
                            double root_alpha, bool fast_noise, double temperature,
                            int64_t temperature_turns, const string& opponents, bool half,
-                           const string& variant, bool record, bool record_fast) {
+                           const string& variant, bool record, bool record_fast,
+                           const string& values, const string& chance) {
     if (!net) throw py::value_error("graph_az_selfplay: net is None");
     if (games < 1 || games > (1 << 30)) throw py::value_error("graph_az_selfplay: games >= 1");
     if (threads < 1 || batch < 1 || batch > 4096) {
@@ -339,6 +340,12 @@ py::dict graph_az_selfplay(const shared_ptr<GraphNet>& net, int64_t games, uint6
         o.search.opponents = OpponentModel::POLICY;
     } else {
         throw py::value_error("graph_az_selfplay: opponents must be network or policy");
+    }
+    try {
+        o.search.values = leaf_values_from(values);
+        o.search.chance = chance_mode_from(chance);
+    } catch (const invalid_argument& e) {
+        throw py::value_error(string("graph_az_selfplay: ") + e.what());
     }
     o.fast_simulations =
         static_cast<int>(min<int64_t>(max<int64_t>(fast_simulations, -1), 1 << 24));
@@ -555,6 +562,7 @@ void bind_graph(py::module_& m) {
           py::arg("temperature") = 1.0, py::arg("temperature_turns") = 0,
           py::arg("opponents") = "network", py::arg("half") = false,
           py::arg("variant") = "dcog1v1", py::arg("record") = true, py::arg("record_fast") = true,
+          py::arg("values") = "auto", py::arg("chance") = "auto",
           "Search self-play of a GraphNet for expert iteration (selfplay/az.h; see "
           "catan_engine.pyi).");
 }
