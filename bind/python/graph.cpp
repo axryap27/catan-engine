@@ -32,6 +32,12 @@ namespace py = pybind11;
 using namespace std;
 using namespace catan;
 
+namespace catan_bind {
+// graph.cpp: a Python forward(x) as the BatchForward of served_evaluator.h, taking the GIL back
+// for each call. `forward` must outlive it.
+BatchForward batch_forward(const py::object& forward, int mask_size, const char* who);
+}
+
 namespace {
 
 Variant variant_arg(const string& name) {
@@ -388,23 +394,8 @@ py::dict graph_az_selfplay(const shared_ptr<GraphNet>& net, int64_t games, uint6
     o.served_min = static_cast<int>(served_min);
     o.stop_after = stop_after;
     if (!forward.is_none()) {
-        // Called on this thread (run_az_selfplay serves on its caller's), with the GIL taken back.
-        o.forward = [&forward, mask_size](const uint16_t* in, int rows, float* logits,
-                                          float* win_prob) {
-            const py::gil_scoped_acquire gil;
-            const py::array x(py::dtype("float16"), vector<py::ssize_t>{rows, GRAPH_INPUT_SIZE},
-                              in);  // a copy: the callee may keep it
-            const auto out = forward(x).cast<pair<F32, F32>>();
-            const F32& l = out.first;
-            const F32& v = out.second;
-            if (l.ndim() != 2 || l.shape(0) != rows || l.shape(1) != mask_size ||
-                v.ndim() != 1 || v.shape(0) != rows) {
-                throw py::value_error("graph_az_selfplay: forward(x) must return (logits (n, " +
-                                      to_string(mask_size) + "), win_prob (n,))");
-            }
-            memcpy(logits, l.data(), sizeof(float) * static_cast<size_t>(l.size()));
-            memcpy(win_prob, v.data(), sizeof(float) * static_cast<size_t>(rows));
-        };
+        // Called on this thread (run_az_selfplay serves on its caller's).
+        o.forward = catan_bind::batch_forward(forward, mask_size, "graph_az_selfplay");
     }
     const size_t in_bytes = half ? eval->input_bytes() / 2 : eval->input_bytes();
     const py::ssize_t width = static_cast<py::ssize_t>(GRAPH_INPUT_SIZE);
@@ -545,6 +536,25 @@ py::dict graph_az_selfplay(const shared_ptr<GraphNet>& net, int64_t games, uint6
 }  // namespace
 
 namespace catan_bind {
+
+BatchForward batch_forward(const py::object& forward, int mask_size, const char* who) {
+    return [&forward, mask_size, who = string(who)](const uint16_t* in, int rows, float* logits,
+                                                    float* win_prob) {
+        const py::gil_scoped_acquire gil;
+        const py::array x(py::dtype("float16"), vector<py::ssize_t>{rows, GRAPH_INPUT_SIZE},
+                          in);  // a copy: the callee may keep it
+        const auto out = forward(x).cast<pair<F32, F32>>();
+        const F32& l = out.first;
+        const F32& v = out.second;
+        if (l.ndim() != 2 || l.shape(0) != rows || l.shape(1) != mask_size || v.ndim() != 1 ||
+            v.shape(0) != rows) {
+            throw py::value_error(who + ": forward(x) must return (logits (n, " +
+                                  to_string(mask_size) + "), win_prob (n,))");
+        }
+        memcpy(logits, l.data(), sizeof(float) * static_cast<size_t>(l.size()));
+        memcpy(win_prob, v.data(), sizeof(float) * static_cast<size_t>(rows));
+    };
+}
 
 void bind_graph(py::module_& m) {
     m.attr("GRAPH_FEATURE_VERSION") = GRAPH_FEATURE_VERSION;

@@ -28,6 +28,7 @@
 #include "catan/graph_encode.h"
 #include "catan/graphnet.h"
 #include "catan/players.h"
+#include "catan/playout.h"
 #include "catan/policy.h"
 #include "catan/rng.h"
 #include "catan/rules.h"
@@ -42,6 +43,9 @@ using namespace catan;
 namespace catan_bind {
 void bind_rollout(py::module_& m);  // rollout.cpp: MlpNet and rollout()
 void bind_graph(py::module_& m);    // graph.cpp: GraphNet and graph_rollout()
+// graph.cpp: a Python forward(x) as the BatchForward of served_evaluator.h, taking the GIL back
+// for each call. `forward` must outlive it.
+BatchForward batch_forward(const py::object& forward, int mask_size, const char* who);
 }
 
 namespace {
@@ -1052,7 +1056,74 @@ private:
     unique_ptr<NetworkPlayer> net_player_;
 };
 
+// graph_playouts: selfplay/playout.h over a list of Games (see catan_engine.pyi).
+py::dict graph_playouts(const shared_ptr<GraphNet>& net, const vector<const Game*>& games,
+                        const vector<vector<pair<int64_t, int64_t>>>& first,
+                        const vector<uint64_t>& streams, int samples, int first_sample,
+                        uint64_t seed, const vector<int>& horizons, bool to_end, int simulations,
+                        bool early_stop, int threads, int batch, const py::object& forward,
+                        int max_batch) {
+    if (!net) throw py::value_error("graph_playouts: net is None");
+    if (first.size() != games.size() || streams.size() != games.size()) {
+        throw py::value_error("graph_playouts: games, first and streams must have equal lengths");
+    }
+    vector<PlayoutJob> jobs(games.size());
+    for (size_t i = 0; i < games.size(); ++i) {
+        if (!games[i] || !games[i]->player_to_act()) {
+            throw py::value_error("graph_playouts: every game needs a player to act");
+        }
+        const Game& g = *games[i];
+        jobs[i] = {&g.board, g.state, g.belief, g.decision.player, {}, streams[i]};
+        for (const auto& [type, arg] : first[i]) {
+            const optional<Action> a = to_action(type, arg);
+            if (!a) throw py::value_error("graph_playouts: no such move " + action_label(type, arg));
+            jobs[i].first.push_back(*a);
+        }
+    }
+    PlayoutResults r;
+    py::ssize_t shape[3] = {static_cast<py::ssize_t>(jobs.size()), samples,
+                            static_cast<py::ssize_t>(horizons.size())};
+    try {
+        const GraphEvaluator eval(*net);
+        PlayoutOptions o;
+        o.samples = samples;
+        o.first_sample = first_sample;
+        o.seed = seed;
+        o.horizons = horizons;
+        o.to_end = to_end;
+        o.search.simulations = simulations;
+        o.search.early_stop = early_stop && simulations >= 2;
+        o.threads = min(threads, 1024);
+        o.batch = min(batch, 4096);
+        o.max_batch = max_batch;
+        if (!forward.is_none()) {
+            o.forward =
+                catan_bind::batch_forward(forward, eval.mask_layout().size(), "graph_playouts");
+        }
+        py::gil_scoped_release nogil;
+        r = run_playouts(eval, jobs, o);
+    } catch (const invalid_argument& e) {
+        throw py::value_error(e.what());
+    }
+    py::array_t<float> result({shape[0], shape[1]}), value({shape[0], shape[1], shape[2]});
+    py::array_t<int32_t> evaluations({shape[0], shape[1]});
+    copy(r.result.begin(), r.result.end(), result.mutable_data());
+    copy(r.value.begin(), r.value.end(), value.mutable_data());
+    copy(r.evaluations.begin(), r.evaluations.end(), evaluations.mutable_data());
+    py::dict out;
+    out["result"] = result;
+    out["value"] = value;
+    out["evaluations"] = evaluations;
+    return out;
+}
+
 void bind_graph_player(py::module_& m) {
+    m.def("graph_playouts", graph_playouts, py::arg("net"), py::arg("games"), py::arg("first"),
+          py::arg("streams"), py::arg("samples"), py::arg("first_sample") = 0,
+          py::arg("seed") = 0, py::arg("horizons") = vector<int>{}, py::arg("to_end") = true,
+          py::arg("simulations") = 0, py::arg("early_stop") = true, py::arg("threads") = 1,
+          py::arg("batch") = 64, py::arg("forward") = py::none(), py::arg("max_batch") = 1024,
+          "Playouts of positions in bulk (selfplay/playout.h; see catan_engine.pyi).");
     py::class_<GraphPlayer>(m, "GraphPlayer",
                             "A GraphNet choosing a dcog1v1 Game's move: raw or with search.")
         .def(py::init<shared_ptr<GraphNet>, int, bool, int, double, double, const string&,

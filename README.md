@@ -74,7 +74,7 @@ envs = ce.VecGames(256)      # batched games: observe() / step(types, args)
 | `infer/` | C++ forward passes of the three networks, move sampling | `mlp.h`, `tilenet.h`, `graphnet.h`, `sample.h` |
 | `evaluator/` | One interface over every network and its encoder | `evaluator.h` |
 | `search/` | Look-ahead search, the 1v1 opening planner, and the network and search players | `search.h`, `opening.h`, `players.h` |
-| `selfplay/` | Multithreaded game generation for training | `rollout.h`, `batch_rollout.h`, `expert.h`, `az.h` |
+| `selfplay/` | Multithreaded game generation for training | `rollout.h`, `batch_rollout.h`, `expert.h`, `az.h`, `playout.h` |
 | `bind/` | The `catan_engine` Python module, text rendering, terminal play | `catan_engine.pyi`, `play.py` |
 | `tools/` | C++ command-line tools; Python tools for 1v1 matches, comparisons and data | see [Evaluation tools](#evaluation-tools) |
 | `train/` | Trainers (`catan_rl/`, and `catan_rl/mlx_net/` for MLX), scripts, sweep specs | `train.py`, `train_mlx.py` |
@@ -229,7 +229,9 @@ Searches can also run in steps (`start`, `requests`, `answer`), so that a caller
 | `batch_rollout.h` (`ce.graph_rollout`) | 1v1 | GraphNets against themselves or snapshots, bots | Learner decisions with more than one legal move | `train_mlx.py train` |
 | `az.h` (`ce.graph_az_selfplay`) | 1v1 | Search in both seats | Input, mask, root visit distribution, root value, outcome | `train_mlx.py az` |
 
-All of them play whole games on several threads and return the data in memory. The two 1v1 generators also step several games per thread together, so one forward pass evaluates many positions.
+`playout.h` (`ce.graph_playouts`) is not a generator of games but of values: many playouts of given 1v1 positions, the moves of one decision under common random numbers.
+
+The generators play whole games on several threads and return the data in memory. The two 1v1 generators also step several games per thread together, so one forward pass evaluates many positions.
 
 ## Training the 4-player game (PyTorch)
 

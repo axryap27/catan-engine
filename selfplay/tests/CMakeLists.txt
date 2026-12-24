@@ -24,3 +24,10 @@ target_include_directories(test_az PRIVATE ${PROJECT_SOURCE_DIR}/infer/tests)
 target_link_libraries(test_az PRIVATE catan::selfplay Catch2::Catch2WithMain)
 target_compile_options(test_az PRIVATE -Wall -Wextra -Wpedantic -Werror)
 catch_discover_tests(test_az)
+
+add_executable(test_playout test_playout.cpp)
+# graph_testing.h: random GraphNets, shared with infer/tests.
+target_include_directories(test_playout PRIVATE ${PROJECT_SOURCE_DIR}/infer/tests)
+target_link_libraries(test_playout PRIVATE catan::selfplay Catch2::Catch2WithMain)
+target_compile_options(test_playout PRIVATE -Wall -Wextra -Wpedantic -Werror)
+catch_discover_tests(test_playout)

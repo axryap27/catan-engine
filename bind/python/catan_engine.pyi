@@ -24,7 +24,7 @@ Conventions
 """
 
 import enum
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 import numpy as np
 import numpy.typing as npt
@@ -543,6 +543,25 @@ def gumbel_root(prior: npt.ArrayLike, visits: npt.ArrayLike, q: npt.ArrayLike, r
                 c_visit: float = 50.0, c_scale: float = 0.1
                 ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
     """(completed Q, sigma(completed Q)) of a root's moves (search.h)."""
+
+def graph_playouts(net: GraphNet, games: Sequence[Game],
+                   first: Sequence[Sequence[tuple[int, int]]], streams: Sequence[int],
+                   samples: int, first_sample: int = 0, seed: int = 0,
+                   horizons: Sequence[int] = (), to_end: bool = True, simulations: int = 0,
+                   early_stop: bool = True, threads: int = 1, batch: int = 64,
+                   forward: Callable[[npt.NDArray[np.float16]], tuple] | None = None,
+                   max_batch: int = 1024) -> dict:
+    """`samples` playouts of every games[j] (2 players, a player to act) after the moves first[j]
+    (legal, no chance between them; may be empty): selfplay/playout.h. `net` plays both seats, its
+    top move or with simulations >= 2 a PUCT search per choice (early_stop: GraphPlayer's). Jobs
+    of equal streams[j] share deals, dice and draws sample by sample. `forward`, `max_batch` and
+    `threads` x `batch` as graph_az_selfplay's.
+
+    Returns float32 "result" (J, samples): 1 if games[j]'s decider won, 0 lost, 0.5 at a cap;
+    float32 "value" (J, samples, len(horizons)): the net's P(win) for that seat at the first
+    choice whose turn is >= the game's turn + horizon, or the result if the playout ended before;
+    int32 "evaluations" (J, samples), forward passes. to_end=False stops at the last horizon."""
+
 
 def graph_az_selfplay(net: GraphNet, games: int, first_seed: int = 1,
                       standard_board: bool = False, seed: int = 0, threads: int = 1,
