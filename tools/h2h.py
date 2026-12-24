@@ -76,6 +76,8 @@ Player specs:
                                    search the runner-up can no longer win, cap=N extends close
                                    ones to at most N simulations, close=0.3 the runner-up's
                                    share of the most visits that counts as close.
+                                   setup=N: N simulations for each setup placement (cap
+                                   does not apply to them; default: sims).
                                    plan=1: the opening planner (opening.h) reviews setup
                                    placements: pk=6 candidates, pn=32 screening and pc=128
                                    confirming playouts, pt=8 turns played after the setup,
@@ -189,8 +191,9 @@ class OurGraph:
             leaf, values = "value", leaf
         # A net of version 1 graph features plays on through the encoder's version 1 projection.
         old = {"legacy_features": True} if net.feature_version == 1 < ce.GRAPH_FEATURE_VERSION else {}
-        self.player = ce.GraphPlayer(
-            net, simulations=self.sims, sample=kv.get("sample", "0") == "1",
+        self.setup_phase = ce.Phase.SETUP
+        opts = dict(
+            sample=kv.get("sample", "0") == "1",
             determinizations=int(kv.get("dets", 8)), c_puct=float(kv.get("c", 0.05)),
             temperature=float(kv.get("temp", 0)), opponents=kv.get("opp", "network"),
             leaf=leaf, values=kv.get("values", values), chance=kv.get("chance", "auto"),
@@ -202,12 +205,16 @@ class OurGraph:
             plan_candidates=int(kv.get("pk", 6)), plan_screen=int(kv.get("pn", 32)),
             plan_confirm=int(kv.get("pc", 128)), plan_turns=int(kv.get("pt", 8)),
             plan_z=float(kv.get("pz", 2)), plan_min_gain=float(kv.get("pmin", 0.01)), **old)
+        self.player = ce.GraphPlayer(net, simulations=self.sims, **opts)
+        setup = int(kv.get("setup", 0))
+        opts["max_simulations"] = 0
+        self.setup = ce.GraphPlayer(net, simulations=setup, **opts) if setup else self.player
 
     def reset(self, seat: int, seed: int):
         pass
 
     def choose(self, g, rng: int) -> tuple[int, int]:
-        return self.player.choose(g, rng)
+        return (self.setup if g.phase == self.setup_phase else self.player).choose(g, rng)
 
 
 class OurGreedy:
@@ -492,9 +499,14 @@ def play_game(ctx: Context, board: int, side: int, check: bool = False) -> dict:
 
 
 def _search_stats(player) -> dict | None:
-    """Our GraphPlayer's cumulative counters (searched decisions, forward passes), else None."""
+    """Our GraphPlayers' cumulative counters (searched decisions, forward passes), else None."""
     gp = getattr(player, "player", None)
-    return dict(gp.stats()) if gp is not None and hasattr(gp, "stats") else None
+    if gp is None or not hasattr(gp, "stats"):
+        return None
+    out = dict(gp.stats())
+    if getattr(player, "setup", gp) is not gp:
+        out = {k: v + player.setup.stats()[k] for k, v in out.items()}
+    return out
 
 
 def _search_deltas(by_seat: dict, stats0: dict, a_seat: int) -> dict:

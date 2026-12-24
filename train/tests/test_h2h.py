@@ -151,6 +151,30 @@ def test_adaptive_and_planner_options(net_path):
         H.OurGraph(ce, f"{net_path}?plan=1")  # the planner reviews a search
 
 
+def test_setup_simulations(net_path):
+    """setup=N searches the setup placements with N simulations and nothing else; both players'
+    work is counted."""
+    p = H.OurGraph(ce, f"{net_path}?sims=8&dets=2&cap=12&setup=24")
+    g = ce.Game(4, variant="dcog1v1")
+    setup = 0
+    while not g.done and g.turn < 3:
+        if len(g.legal_actions()) > 1:
+            phase = g.phase
+            move = p.choose(g, g.ply)
+            if phase == ce.Phase.SETUP:
+                setup += 1
+                assert p.setup.last_search()["simulations"] == 24
+            else:
+                assert 8 <= p.player.last_search()["simulations"] <= 12
+        else:
+            move = g.legal_actions()[0]
+        g.step(*move)
+    assert setup == 8 and p.setup.stats()["searched"] == 8 and p.player.stats()["searched"] > 0
+    total = H._search_stats(p)
+    assert total["searched"] == 8 + p.player.stats()["searched"]
+    assert H._search_stats(H.OurGraph(ce, f"{net_path}?sims=8"))["searched"] == 0
+
+
 def test_deterministic_and_worker_independent(net_path, tmp_path):
     a = f"ours:{net_path}?sims=8&dets=2"
     b = "theirs:search:weights/catan.safetensors?sims=8"
