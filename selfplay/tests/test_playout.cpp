@@ -3,6 +3,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
@@ -69,6 +70,12 @@ struct Fixture {
         }
     }
 };
+
+float half_to_float(uint16_t h) {
+    const int e = (h >> 10) & 31, m = h & 1023;  // finite values only
+    const float v = e ? ldexp(1024.0f + static_cast<float>(m), e - 25) : ldexp(static_cast<float>(m), -24);
+    return h & 0x8000 ? -v : v;
+}
 
 // Playout i of a job from the header's description, one decision at a time.
 void by_hand(const PositionEvaluator& net, const PlayoutJob& job, const PlayoutOptions& o, int i,
@@ -167,6 +174,43 @@ TEST_CASE("playouts are the ones described, whatever the threads and batch", "[p
     require_by_hand(ev, f, o);
 }
 
+TEST_CASE("recorded inputs are what the first horizon's value was read from", "[playout]") {
+    const GraphNet net = graph_net(8);
+    const GraphEvaluator ev(net);
+    const Fixture f;
+    PlayoutOptions o;
+    o.samples = 3;
+    o.record = 2;
+    o.horizons = {2, 9};
+    o.threads = 2;
+    o.batch = 5;
+    const PlayoutResults r = run_playouts(ev, f.jobs, o);
+    const size_t width = ev.input_bytes() / sizeof(float);
+    REQUIRE(r.input.size() == f.jobs.size() * 2 * width);
+    REQUIRE(r.input_mine.size() == f.jobs.size() * 2);
+    EvalScratch scratch;
+    int ended = 0, opponents = 0;
+    for (size_t j = 0; j < f.jobs.size(); ++j) {
+        for (size_t i = 0; i < 2; ++i) {
+            const size_t row = j * 2 + i;
+            const float value = r.value[(j * 3 + i) * 2];
+            if (r.input_mine[row] == NONE) {
+                ++ended;
+                REQUIRE(value == r.result[j * 3 + i]);
+                continue;
+            }
+            vector<float> x(width);
+            for (size_t k = 0; k < width; ++k) x[k] = half_to_float(r.input[row * width + k]);
+            float logits[MASK_SIZE], win;
+            ev.forward(x.data(), 1, nullptr, logits, &win, scratch);
+            opponents += r.input_mine[row] == 0;
+            REQUIRE(abs((r.input_mine[row] ? win : 1 - win) - value) < 2e-3f);  // half precision
+        }
+    }
+    REQUIRE(opponents > 0);
+    REQUIRE(ended < static_cast<int>(r.input_mine.size()));
+}
+
 TEST_CASE("playouts by search are the ones described", "[playout]") {
     const GraphNet net = graph_net(4);
     const GraphEvaluator ev(net);
@@ -242,6 +286,9 @@ TEST_CASE("bad playout options are refused", "[playout]") {
     refused([](auto& o, auto&) { o.horizons = {3, 1}; });
     refused([](auto& o, auto&) { o.to_end = false; });
     refused([](auto& o, auto&) { o.search.simulations = -1; });
+    refused([](auto& o, auto&) { o.record = 1; });
+    refused([](auto& o, auto&) { o.record = 2, o.horizons = {0}; });
+    refused([](auto& o, auto&) { o.record = 1, o.horizons = {0}, o.search.simulations = 4; });
     refused([](auto&, auto& jobs) { jobs[0].first = {{ActionType::DISCARD, 0}}; });
     refused([](auto&, auto& jobs) { jobs[0].seat ^= 1; });
     refused([](auto&, auto& jobs) { jobs[0].board = nullptr; });

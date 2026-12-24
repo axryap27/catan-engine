@@ -53,6 +53,10 @@ struct PlayoutOptions {
     uint64_t seed = 0;
     std::vector<int> horizons;  // ascending, >= 0
     bool to_end = true;         // false: stop at the last horizon (`result` is then its value)
+    // Record the network's input at the first horizon's decision (training rows for its value)
+    // of each job's first `record` samples. 0 .. samples; needs a horizon, a float (graph) input
+    // and top-move playouts.
+    int record = 0;
     SearchConfig search{.simulations = 0};  // 0 or 1: the network's top move
     int threads = 1;
     int batch = 64;  // playouts a thread runs at once
@@ -66,6 +70,10 @@ struct PlayoutResults {
     std::vector<float> result;        // jobs x samples
     std::vector<float> value;         // jobs x samples x horizons
     std::vector<int32_t> evaluations;  // jobs x samples: network forward passes
+    // jobs x record: half-float inputs (input_bytes() / 4 each), and who decided there: 1 the
+    // job's seat, 0 its opponent, NONE if the playout ended before (the input is then 0).
+    std::vector<uint16_t> input;
+    std::vector<uint8_t> input_mine;
 };
 
 // std::invalid_argument for options out of range, a network without a value head, a game that

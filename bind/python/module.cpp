@@ -1062,7 +1062,7 @@ py::dict graph_playouts(const shared_ptr<GraphNet>& net, const vector<const Game
                         const vector<uint64_t>& streams, int samples, int first_sample,
                         uint64_t seed, const vector<int>& horizons, bool to_end, int simulations,
                         bool early_stop, int threads, int batch, const py::object& forward,
-                        int max_batch) {
+                        int max_batch, int record) {
     if (!net) throw py::value_error("graph_playouts: net is None");
     if (first.size() != games.size() || streams.size() != games.size()) {
         throw py::value_error("graph_playouts: games, first and streams must have equal lengths");
@@ -1091,6 +1091,7 @@ py::dict graph_playouts(const shared_ptr<GraphNet>& net, const vector<const Game
         o.seed = seed;
         o.horizons = horizons;
         o.to_end = to_end;
+        o.record = record;
         o.search.simulations = simulations;
         o.search.early_stop = early_stop && simulations >= 2;
         o.threads = min(threads, 1024);
@@ -1114,6 +1115,14 @@ py::dict graph_playouts(const shared_ptr<GraphNet>& net, const vector<const Game
     out["result"] = result;
     out["value"] = value;
     out["evaluations"] = evaluations;
+    if (record > 0) {
+        out["input"] = py::array(py::dtype("float16"),
+                                 vector<py::ssize_t>{shape[0], record, GRAPH_INPUT_SIZE},
+                                 r.input.data());
+        py::array_t<uint8_t> mine({shape[0], static_cast<py::ssize_t>(record)});
+        copy(r.input_mine.begin(), r.input_mine.end(), mine.mutable_data());
+        out["input_mine"] = mine;
+    }
     return out;
 }
 
@@ -1123,6 +1132,7 @@ void bind_graph_player(py::module_& m) {
           py::arg("seed") = 0, py::arg("horizons") = vector<int>{}, py::arg("to_end") = true,
           py::arg("simulations") = 0, py::arg("early_stop") = true, py::arg("threads") = 1,
           py::arg("batch") = 64, py::arg("forward") = py::none(), py::arg("max_batch") = 1024,
+          py::arg("record") = 0,
           "Playouts of positions in bulk (selfplay/playout.h; see catan_engine.pyi).");
     py::class_<GraphPlayer>(m, "GraphPlayer",
                             "A GraphNet choosing a dcog1v1 Game's move: raw or with search.")

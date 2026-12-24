@@ -56,6 +56,18 @@ def test_a_served_forward_is_close_to_the_cpu(nets):
     np.testing.assert_array_equal(gpu["result"], gpu["value"][:, :, 0])
 
 
+def test_recorded_inputs_give_the_recorded_values(nets):
+    g = position()
+    r = ce.graph_playouts(nets[1], [g, g], [[a] for a in g.legal_actions()[:2]], [0, 0], samples=4, horizons=[1],
+                          to_end=False, record=3)
+    assert r["input"].shape == (2, 3, ce.GRAPH_INPUT_SIZE) and r["input"].dtype == np.float16
+    live = r["input_mine"] != 255
+    assert live.any()
+    v = nets[1].forward(r["input"][live].astype(np.float32))[1]
+    p = 1 / (1 + np.exp(-np.asarray(v)))
+    np.testing.assert_allclose(np.where(r["input_mine"][live] == 1, p, 1 - p), r["value"][:, :3, 0][live], atol=2e-3)
+
+
 def test_bad_arguments(nets):
     g = position()
     ok = [g.legal_actions()[0]]

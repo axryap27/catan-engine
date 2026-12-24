@@ -550,7 +550,7 @@ def graph_playouts(net: GraphNet, games: Sequence[Game],
                    horizons: Sequence[int] = (), to_end: bool = True, simulations: int = 0,
                    early_stop: bool = True, threads: int = 1, batch: int = 64,
                    forward: Callable[[npt.NDArray[np.float16]], tuple] | None = None,
-                   max_batch: int = 1024) -> dict:
+                   max_batch: int = 1024, record: int = 0) -> dict:
     """`samples` playouts of every games[j] (2 players, a player to act) after the moves first[j]
     (legal, no chance between them; may be empty): selfplay/playout.h. `net` plays both seats, its
     top move or with simulations >= 2 a PUCT search per choice (early_stop: GraphPlayer's). Jobs
@@ -560,7 +560,10 @@ def graph_playouts(net: GraphNet, games: Sequence[Game],
     Returns float32 "result" (J, samples): 1 if games[j]'s decider won, 0 lost, 0.5 at a cap;
     float32 "value" (J, samples, len(horizons)): the net's P(win) for that seat at the first
     choice whose turn is >= the game's turn + horizon, or the result if the playout ended before;
-    int32 "evaluations" (J, samples), forward passes. to_end=False stops at the last horizon."""
+    int32 "evaluations" (J, samples), forward passes. to_end=False stops at the last horizon.
+    With record > 0 also, for the first `record` samples, the net's input where the first horizon was
+    read: float16 "input" (J, record, GRAPH_INPUT_SIZE) and uint8 "input_mine" (J, record), 1 if the
+    decider there is games[j]'s, 0 if the other seat, 255 if the playout had ended (input 0)."""
 
 
 def graph_az_selfplay(net: GraphNet, games: int, first_seed: int = 1,

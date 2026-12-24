@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -13,6 +14,7 @@
 #include <stdexcept>
 #include <thread>
 
+#include "catan/batch_rollout.h"
 #include "catan/chance.h"
 #include "catan/encode.h"
 #include "catan/mask.h"
@@ -119,6 +121,24 @@ private:
         out_.evaluations[i] = s.evaluations;
     }
 
+    // Records the slot's network input if its first horizon is reached here (see `record`).
+    void record(const Slot& s, const uint8_t* input) {
+        const auto k = static_cast<size_t>(s.index % options_.samples);
+        if (k >= static_cast<size_t>(options_.record) || s.next_horizon > 0 ||
+            s.state.pub.turn < s.job->state.pub.turn + options_.horizons[0]) {
+            return;
+        }
+        const size_t row = static_cast<size_t>(s.index / options_.samples) *
+                               static_cast<size_t>(options_.record) + k;
+        const size_t width = net_.input_bytes() / sizeof(float);
+        for (size_t f = 0; f < width; ++f) {
+            float x;
+            memcpy(&x, input + sizeof(float) * f, sizeof x);
+            out_.input[row * width + f] = float_to_half(x);
+        }
+        out_.input_mine[row] = s.decision.player == s.job->seat ? 1 : 0;
+    }
+
     // Records the horizons reached at the slot's decision, whose player's P(win) is `win`; true
     // if the playout ends here.
     bool reached(Slot& s, double win) {
@@ -175,6 +195,7 @@ private:
                 a = r.action;
                 win = r.root_value;
             } else {
+                if (options_.record > 0) record(s, inputs_.data() + bytes * j);
                 ++j;
                 ++s.evaluations;
                 encode_mask(s.decision, mask_);
@@ -221,6 +242,13 @@ void check(const PositionEvaluator& net, const vector<PlayoutJob>& jobs,
     if (!o.to_end && o.horizons.empty()) {
         throw invalid_argument("run_playouts: to_end = false needs a horizon");
     }
+    if (o.record < 0 || o.record > o.samples) {
+        throw invalid_argument("run_playouts: record must be 0 .. samples");
+    }
+    if (o.record > 0 && (o.horizons.empty() || o.search.simulations >= 2 ||
+                         net.input_kind() != InputKind::GRAPH)) {
+        throw invalid_argument("run_playouts: record needs a horizon, a graph network and no search");
+    }
     if (o.search.simulations < 0) throw invalid_argument("run_playouts: simulations >= 0");
     if (o.search.simulations >= 2) Search checked(net, o.search);
     for (const PlayoutJob& job : jobs) {
@@ -256,6 +284,9 @@ PlayoutResults run_playouts(const PositionEvaluator& net, const vector<PlayoutJo
     out.result.resize(total);
     out.value.resize(total * options.horizons.size());
     out.evaluations.resize(total);
+    const size_t recorded = jobs.size() * static_cast<size_t>(options.record);
+    out.input.resize(recorded * (net.input_bytes() / sizeof(float)));
+    out.input_mine.resize(recorded, NONE);
     if (total == 0) return out;
 
     atomic<int64_t> next{0};
