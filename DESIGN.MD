@@ -97,6 +97,8 @@ In this design the only link between C++ and Python is files: game data flows on
 - **Opponents** are searched with their own values (max^n, the default), drawn from the network's policy, or played by the greedy bot. The last exploits a known opponent and is reported separately.
 - **In 2-player games** the defaults change: a leaf is evaluated once, for the player to move, and the other seat gets the complement; observed chance outcomes are visited in proportion to their probability instead of being sampled.
 - **Hidden state is never read.** The search copies out the public state, its own cards and its own belief row before anything else.
+- **Adaptive budgets (optional):** a search can stop once its choice is settled, and run on while its top two moves are close.
+- **Opening planner (optional, 1v1):** `opening.h` reviews the search's setup placements with playouts to the end of the setup or a few turns beyond, behind a significance gate.
 - **Batching:** a search can run in steps, handing its pending evaluations to the caller.
 
 The README's Search section has the measured gains.

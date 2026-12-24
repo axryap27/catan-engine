@@ -527,6 +527,29 @@ struct Search::Impl {
     // the budget.
     int total_simulations() const { return config.simulations + (gumbel ? 1 : 0); }
 
+    // Whether simulation sim_index is to run: the fixed budget, or the adaptive one (search.h).
+    bool more() const {
+        const int total = total_simulations(), cap = config.max_simulations;
+        if (sim_index == 0 || (!config.early_stop && cap == 0)) return sim_index < total;
+        uint32_t most = 0, second = 0;
+        for (const Edge& e : nodes[0].edges) {
+            if (e.visits > most) {
+                second = most;
+                most = e.visits;
+            } else if (e.visits > second) {
+                second = e.visits;
+            }
+        }
+        // The runner-up's visits if every simulation up to `end` went to it.
+        const auto reach = [&](int end) { return second + static_cast<uint32_t>(end - sim_index); };
+        if (sim_index < total) {
+            const double bar = cap > 0 ? config.extend_ratio * most : most;
+            return !(config.early_stop && reach(total) < bar);
+        }
+        if (sim_index >= cap || second < config.extend_ratio * most) return false;
+        return !(config.early_stop && reach(cap) < most);
+    }
+
     void begin_simulation(int i) {
         size_t k = static_cast<size_t>(i);
         if (gumbel && i > 0) {
@@ -648,7 +671,7 @@ struct Search::Impl {
 
     // Runs simulations until one waits on the network or the budget is spent.
     void pump() {
-        while (sim_index < total_simulations()) {
+        while (in_sim || more()) {
             if (!in_sim) {
                 begin_simulation(sim_index);
                 in_sim = true;
@@ -728,7 +751,7 @@ struct Search::Impl {
         result.root_value = root_net_value;
         result.action = pick >= 0 ? root.edges[pick].action
                                   : top_move(pool.data() + root.logits, mask.data(), d.phase);
-        result.simulations = config.simulations;
+        result.simulations = sim_index - (gumbel ? 1 : 0);
         result.evaluations = evaluations;
         result.nodes = static_cast<int>(nodes.size());
         result.max_depth = max_depth;
@@ -896,6 +919,16 @@ Search::Search(unique_ptr<ObsEvaluator> owned, const PositionEvaluator* evaluato
         if (config.temperature > 0 || config.root_noise > 0) {
             throw invalid_argument("Search: a Gumbel root takes no temperature or root noise");
         }
+    }
+    if (config.max_simulations != 0 && config.max_simulations < config.simulations) {
+        throw invalid_argument("Search: max_simulations must be 0 or >= simulations");
+    }
+    if (!(config.extend_ratio > 0 && config.extend_ratio <= 1)) {
+        throw invalid_argument("Search: extend_ratio must be in (0, 1]");
+    }
+    if ((config.early_stop || config.max_simulations > 0) &&
+        (config.root == RootMode::GUMBEL || config.temperature > 0)) {
+        throw invalid_argument("Search: adaptive budgets need a PUCT root and temperature 0");
     }
     if (config.leaf == Leaf::VALUE && !e.has_value()) {
         throw invalid_argument("Search: value leaves need a network with a value head");

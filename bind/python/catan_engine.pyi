@@ -469,7 +469,13 @@ class GraphPlayer:
     sampled outcome per simulation; "auto": exact in 2-player games) and `root` ("puct", or
     "gumbel": sequential halving over at most gumbel_m moves, the final choice by Gumbel noise
     (gumbel_scale; 0: deterministic play) + log prior + sigma(completed Q), sigma's constants
-    c_visit and c_scale; temperature must then be 0). Reads only what
+    c_visit and c_scale; temperature must then be 0). Adaptive budgets (PUCT, temperature 0):
+    `early_stop` ends a search whose runner-up can no longer catch up, `max_simulations` (0: off)
+    extends one whose runner-up has at least `extend_ratio` of the most visits. `plan`: the
+    opening planner (search/opening.h) reviews each searched setup placement: plan_screen
+    playouts of plan_candidates moves, then plan_confirm fresh ones of the best against the
+    search's move, which it replaces if the gain exceeds max(plan_min_gain, plan_z standard
+    errors); playouts read the value plan_turns turns after the setup. Reads only what
     the decider may know (encode_graph; the search copies out the public state, its own cards
     and its own belief), so the true Game can be passed. Keeps per-player counters and scratch:
     one per thread. ValueError for bad settings or a net that does not read encode_graph (one of
@@ -482,18 +488,25 @@ class GraphPlayer:
                  chance: str = "auto", legacy_features: bool = False,
                  root: str = "puct", gumbel_m: int = 16,
                  gumbel_scale: float = 0.0, c_visit: float = 50.0,
-                 c_scale: float = 0.1) -> None: ...
+                 c_scale: float = 0.1, early_stop: bool = False, max_simulations: int = 0,
+                 extend_ratio: float = 0.3, plan: bool = False, plan_candidates: int = 6,
+                 plan_screen: int = 32, plan_confirm: int = 128, plan_turns: int = 8,
+                 plan_z: float = 2.0, plan_min_gain: float = 0.01) -> None: ...
     def last_search(self) -> dict:
         """The latest searched decision: "action", "simulations", "evaluations", "root_value"
         (the net's own value of the root) and "root", a list of dicts, one per legal move:
         "action", "visits", "prior", "log_prior" (the net's, without noise), "q" (completed Q,
-        P(win) for the decider) and "policy" (the improved policy). ValueError before any."""
+        P(win) for the decider) and "policy" (the improved policy); "plan" is None, or for a
+        setup placement the planner reviewed a dict: "action" (the move played), "challenger",
+        "overridden", "gain" and "std_error" (P(win)), "samples", "evaluations" (not in the
+        search's). ValueError before any."""
     def choose(self, game: Game, rng: int = 0) -> tuple[int, int]:
         """(type, arg) for game's decider; rng seeds the search or the sampled move (forced
         decisions are returned without a forward pass). ValueError unless a player is to act
         in a 2-player game."""
     def stats(self) -> dict[str, float]:
-        """"decisions", "searched", "simulations", "evaluations", "seconds" so far."""
+        """"decisions", "searched", "simulations", "evaluations" (the planner's included),
+        "planned" and "overrides" (the planner's), "seconds" so far."""
 
 def graph_rollout(nets: list[GraphNet], lineup: npt.ArrayLike, first_seed: int = 1,
                   standard_board: bool = False, seed: int = 0, threads: int = 1,

@@ -40,6 +40,7 @@ From `engine/catan.cpp`:
 These follow the method of their code but were written for this engine:
 
 - `search/src/search.cpp`: exact chance nodes, after `select_outcome` and `node_value0` in `engine/catan.cpp`;
+- `search/src/opening.cpp`: the opening planner, after `catan/opening_solver.py`, `catan/setup_rollout.py` and `catan/rollout.py` (candidates from the search, continuations by the network's own play, a cut-off value);
 - `tools/h2h.py`: the luck-adjusted score, after `catan/luck.py`.
 
 ### Architecture only

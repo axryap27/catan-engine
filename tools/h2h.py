@@ -72,6 +72,14 @@ Player specs:
                                    (auto: zerosum and exact in 1v1), backend=portable|blas,
                                    root=puct|gumbel (gumbel: m=16 moves considered, gscale=0
                                    Gumbel noise, cvisit=50, cscale=0.1).
+                                   Adaptive budgets (puct, temp=0; search.h): stop=1 ends a
+                                   search the runner-up can no longer win, cap=N extends close
+                                   ones to at most N simulations, close=0.3 the runner-up's
+                                   share of the most visits that counts as close.
+                                   plan=1: the opening planner (opening.h) reviews setup
+                                   placements: pk=6 candidates, pn=32 screening and pc=128
+                                   confirming playouts, pt=8 turns played after the setup,
+                                   gate pz=2 standard errors and pmin=0.01 P(win).
                                    A net of graph feature version 1 is given version 1
                                    features, so old and new nets can meet
   theirs:<load_player spec>        e.g. theirs:greedy, theirs:checkpoint:weights/catan.safetensors,
@@ -188,7 +196,12 @@ class OurGraph:
             leaf=leaf, values=kv.get("values", values), chance=kv.get("chance", "auto"),
             root=kv.get("root", "puct"), gumbel_m=int(kv.get("m", 16)),
             gumbel_scale=float(kv.get("gscale", 0)), c_visit=float(kv.get("cvisit", 50)),
-            c_scale=float(kv.get("cscale", 0.1)), **old)
+            c_scale=float(kv.get("cscale", 0.1)),
+            early_stop=kv.get("stop", "0") == "1", max_simulations=int(kv.get("cap", 0)),
+            extend_ratio=float(kv.get("close", 0.3)), plan=kv.get("plan", "0") == "1",
+            plan_candidates=int(kv.get("pk", 6)), plan_screen=int(kv.get("pn", 32)),
+            plan_confirm=int(kv.get("pc", 128)), plan_turns=int(kv.get("pt", 8)),
+            plan_z=float(kv.get("pz", 2)), plan_min_gain=float(kv.get("pmin", 0.01)), **old)
 
     def reset(self, seat: int, seed: int):
         pass

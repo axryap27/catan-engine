@@ -123,6 +123,16 @@
 //     a round are compared on the same deals (common random numbers), and each move's visits
 //     cover the deals evenly. (With PUCT simulation i uses deal i % determinizations.)
 //
+// Adaptive budgets (SearchConfig::early_stop and ::max_simulations; PUCT root, temperature 0).
+// Let b be the visits of the most visited root move and r those of the runner-up.
+//   * early_stop: a simulation adds at most one root visit, so once r + (simulations left) < b
+//     the choice is settled and the search stops. The move is always the one the full budget
+//     would have chosen (test_search checks this); only the statistics are cut short.
+//   * max_simulations: when the budget is spent with r >= extend_ratio * b, the search goes on
+//     until that no longer holds or max_simulations have run. This can change the move, which is
+//     its purpose. With both, the early stop also waits until the extension is ruled out,
+//     r + left < extend_ratio * b, so it never changes the move of the extended search either.
+//
 // No cheating. run() is handed the true state (the driver's), but first copies out of it what
 // the searcher may know, the public state and its own cards, and out of the belief only the
 // searcher's row; everything after reads those copies. A different deal of the hidden cards
@@ -235,6 +245,10 @@ struct SearchConfig {
     double gumbel_scale = 0;    // 0: deterministic (play); self-play for training uses 1
     double c_visit = 50;        // sigma's constants
     double c_scale = 0.1;
+    // Adaptive budgets (see above); off by default.
+    bool early_stop = false;    // stop once the runner-up cannot catch up
+    int max_simulations = 0;    // extend close decisions up to this many; 0: never
+    double extend_ratio = 0.3;  // close: runner-up visits >= extend_ratio * the most visits
 };
 
 // ---- the Gumbel root's arithmetic (exposed for tests and trainers) ------------------------------
@@ -294,8 +308,9 @@ struct SearchResult {
 class Search {
 public:
     // std::invalid_argument for a negative budget, determinizations < 1, a negative c_puct or
-    // temperature, a Gumbel root with bad constants, temperature or root noise, or value leaves with a net that has no value head. `evaluator` must outlive
-    // this.
+    // temperature, a Gumbel root with bad constants, temperature or root noise, bad
+    // adaptive settings or ones with a Gumbel root or a temperature, or value leaves with a net
+    // that has no value head. `evaluator` must outlive this.
     Search(const PositionEvaluator& evaluator, const SearchConfig& config);
     // The same with a Network read through encode() (ObsEvaluator); `net` must outlive this.
     Search(const Network& net, const SearchConfig& config);

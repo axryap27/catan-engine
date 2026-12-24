@@ -4,6 +4,7 @@
 
 #include "catan/evaluator.h"
 #include "catan/network.h"
+#include "catan/opening.h"
 #include "catan/policy.h"
 #include "catan/search.h"
 
@@ -21,6 +22,8 @@ struct PlayerStats {
     int64_t searched = 0;     // decisions with a choice (a forward pass or a search)
     int64_t simulations = 0;
     int64_t evaluations = 0;  // network forward passes
+    int64_t planned = 0;      // setup decisions given to the opening planner
+    int64_t overrides = 0;    // ... whose searched move it replaced
     double seconds = 0;       // wall time spent on the searched decisions
 
     PlayerStats& operator+=(const PlayerStats& o);
@@ -51,11 +54,16 @@ private:
     PlayerStats stats_;
 };
 
-// Search (search.h) for every decision, seeded with play_game's rng.
+// Search (search.h) for every decision, seeded with play_game's rng; with opening.enabled, the
+// opening planner (opening.h) then reviews each setup placement of a 2-player game.
 class SearchPlayer final : public Policy {
 public:
-    SearchPlayer(const Network& net, const SearchConfig& config);
-    SearchPlayer(const PositionEvaluator& evaluator, const SearchConfig& config);
+    // std::invalid_argument for a bad configuration, or an opening planner with fewer than 2
+    // simulations (it starts from a searched decision).
+    SearchPlayer(const Network& net, const SearchConfig& config,
+                 const OpeningConfig& opening = {});
+    SearchPlayer(const PositionEvaluator& evaluator, const SearchConfig& config,
+                 const OpeningConfig& opening = {});
     const char* name() const override { return "search"; }
     Action choose(const Board& board, const GameState& state, const Decision& d,
                   uint64_t rng) override;
@@ -64,9 +72,18 @@ public:
                               uint64_t rng) override;
     const PlayerStats& stats() const { return stats_; }
     const SearchResult& last() const { return last_; }  // the latest decision's search
+    // The planner's review of the latest decision, or null if it had none.
+    const OpeningPlan* last_plan() const { return reviewed_ ? &plan_ : nullptr; }
 
 private:
+    SearchPlayer(std::unique_ptr<ObsEvaluator> owned, const PositionEvaluator* evaluator,
+                 const SearchConfig& config, const OpeningConfig& opening);
+
+    std::unique_ptr<ObsEvaluator> owned_;  // when built from a Network
     Search search_;
+    std::unique_ptr<OpeningPlanner> planner_;  // null unless enabled
+    OpeningPlan plan_;
+    bool reviewed_ = false;
     PlayerStats stats_;
     SearchResult last_;
 };

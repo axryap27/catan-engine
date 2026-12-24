@@ -31,6 +31,8 @@ PlayerStats& PlayerStats::operator+=(const PlayerStats& o) {
     searched += o.searched;
     simulations += o.simulations;
     evaluations += o.evaluations;
+    planned += o.planned;
+    overrides += o.overrides;
     seconds += o.seconds;
     return *this;
 }
@@ -71,11 +73,23 @@ Action NetworkPlayer::choose_with_belief(const Board& board, const GameState& st
     return a;
 }
 
-SearchPlayer::SearchPlayer(const Network& net, const SearchConfig& config)
-    : search_(net, config) {}
+SearchPlayer::SearchPlayer(const Network& net, const SearchConfig& config,
+                           const OpeningConfig& opening)
+    : SearchPlayer(make_unique<ObsEvaluator>(net), nullptr, config, opening) {}
 
-SearchPlayer::SearchPlayer(const PositionEvaluator& evaluator, const SearchConfig& config)
-    : search_(evaluator, config) {}
+SearchPlayer::SearchPlayer(const PositionEvaluator& evaluator, const SearchConfig& config,
+                           const OpeningConfig& opening)
+    : SearchPlayer(nullptr, &evaluator, config, opening) {}
+
+SearchPlayer::SearchPlayer(unique_ptr<ObsEvaluator> owned, const PositionEvaluator* evaluator,
+                           const SearchConfig& config, const OpeningConfig& opening)
+    : owned_(std::move(owned)), search_(owned_ ? *owned_ : *evaluator, config) {
+    if (!opening.enabled) return;
+    if (config.simulations < 2) {
+        throw invalid_argument("SearchPlayer: the opening planner needs at least 2 simulations");
+    }
+    planner_ = make_unique<OpeningPlanner>(owned_ ? *owned_ : *evaluator, opening);
+}
 
 Action SearchPlayer::choose(const Board&, const GameState&, const Decision&, uint64_t) {
     needs_belief("SearchPlayer");
@@ -85,14 +99,24 @@ Action SearchPlayer::choose_with_belief(const Board& board, const GameState& sta
                                         const BeliefState& belief, const Decision& d,
                                         uint64_t rng) {
     ++stats_.decisions;
+    reviewed_ = false;
     if (d.n_legal == 1) return nth_legal(d.mask, d.phase, 0);
     const auto t0 = chrono::steady_clock::now();
     last_ = search_.run(board, state, belief, d, rng);
     ++stats_.searched;
     stats_.simulations += last_.simulations;
     stats_.evaluations += last_.evaluations;
+    Action a = last_.action;
+    reviewed_ = planner_ && OpeningPlanner::applies(d);
+    if (reviewed_) {
+        plan_ = planner_->plan(board, state, belief, d, last_, rng);
+        ++stats_.planned;
+        stats_.overrides += plan_.overridden;
+        stats_.evaluations += plan_.evaluations;
+        a = plan_.action;
+    }
     stats_.seconds += since(t0);
-    return last_.action;
+    return a;
 }
 
 }  // namespace catan

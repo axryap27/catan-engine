@@ -898,9 +898,15 @@ public:
     GraphPlayer(shared_ptr<GraphNet> net, int simulations, bool sample, int determinizations,
                 double c_puct, double temperature, const string& opponents, const string& leaf,
                 const string& values, const string& chance, bool legacy_features,
-                const string& root, int gumbel_m, double gumbel_scale, double c_visit, double c_scale)
+                const string& root, int gumbel_m, double gumbel_scale, double c_visit, double c_scale,
+                bool early_stop, int max_simulations, double extend_ratio, bool plan,
+                int plan_candidates, int plan_screen, int plan_confirm, int plan_turns,
+                double plan_z, double plan_min_gain)
         : net_(std::move(net)), eval_(make_eval(*net_, legacy_features)) {
         if (simulations < 0) throw py::value_error("GraphPlayer: simulations must be >= 0");
+        if (plan && simulations < 2) {
+            throw py::value_error("GraphPlayer: the opening planner needs simulations >= 2");
+        }
         if (simulations >= 2) {
             SearchConfig c;
             c.simulations = simulations;
@@ -927,6 +933,17 @@ public:
             c.gumbel_scale = gumbel_scale;
             c.c_visit = c_visit;
             c.c_scale = c_scale;
+            c.early_stop = early_stop;
+            c.max_simulations = max_simulations;
+            c.extend_ratio = extend_ratio;
+            OpeningConfig o;
+            o.enabled = plan;
+            o.candidates = plan_candidates;
+            o.screen = plan_screen;
+            o.confirm = plan_confirm;
+            o.turns = plan_turns;
+            o.z = plan_z;
+            o.min_gain = plan_min_gain;
             if (leaf == "value") {
                 c.leaf = Leaf::VALUE;
             } else if (leaf == "greedy-rollout") {
@@ -938,7 +955,7 @@ public:
                     "GraphPlayer: leaf must be value, greedy-rollout or net-rollout");
             }
             try {
-                search_ = make_unique<SearchPlayer>(*eval_, c);
+                search_ = make_unique<SearchPlayer>(*eval_, c, o);
             } catch (const invalid_argument& e) {
                 throw py::value_error(e.what());
             }
@@ -989,6 +1006,21 @@ public:
         out["evaluations"] = r.evaluations;
         out["root_value"] = r.root_value;
         out["root"] = root;
+        out["plan"] = py::none();
+        if (const OpeningPlan* p = search_->last_plan()) {
+            const auto move = [](Action a) {
+                return py::make_tuple(idx(a.type), static_cast<int>(a.arg));
+            };
+            py::dict d;
+            d["action"] = move(p->action);
+            d["challenger"] = move(p->challenger);
+            d["overridden"] = p->overridden;
+            d["gain"] = p->gain;
+            d["std_error"] = p->std_error;
+            d["samples"] = p->samples;
+            d["evaluations"] = p->evaluations;
+            out["plan"] = d;
+        }
         return out;
     }
 
@@ -999,6 +1031,8 @@ public:
         d["searched"] = s.searched;
         d["simulations"] = s.simulations;
         d["evaluations"] = s.evaluations;
+        d["planned"] = s.planned;
+        d["overrides"] = s.overrides;
         d["seconds"] = s.seconds;
         return d;
     }
@@ -1023,14 +1057,20 @@ void bind_graph_player(py::module_& m) {
                             "A GraphNet choosing a dcog1v1 Game's move: raw or with search.")
         .def(py::init<shared_ptr<GraphNet>, int, bool, int, double, double, const string&,
                       const string&, const string&, const string&, bool, const string&,
-                      int, double, double, double>(),
+                      int, double, double, double, bool, int, double, bool, int, int, int, int,
+                      double, double>(),
              py::arg("net"), py::arg("simulations") = 0, py::arg("sample") = false,
              py::arg("determinizations") = 8, py::arg("c_puct") = 0.05,
              py::arg("temperature") = 0.0, py::arg("opponents") = "network",
              py::arg("leaf") = "value", py::arg("values") = "auto",
              py::arg("chance") = "auto", py::arg("legacy_features") = false,
              py::arg("root") = "puct", py::arg("gumbel_m") = 16, py::arg("gumbel_scale") = 0.0, py::arg("c_visit") = 50.0,
-             py::arg("c_scale") = 0.1)
+             py::arg("c_scale") = 0.1, py::arg("early_stop") = false,
+             py::arg("max_simulations") = 0, py::arg("extend_ratio") = 0.3,
+             py::arg("plan") = false, py::arg("plan_candidates") = 6,
+             py::arg("plan_screen") = 32, py::arg("plan_confirm") = 128,
+             py::arg("plan_turns") = 8, py::arg("plan_z") = 2.0,
+             py::arg("plan_min_gain") = 0.01)
         .def("last_search", &GraphPlayer::last_search)
         .def("choose", &GraphPlayer::choose, py::arg("game"), py::arg("rng") = 0)
         .def("stats", &GraphPlayer::stats);

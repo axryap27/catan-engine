@@ -73,7 +73,7 @@ envs = ce.VecGames(256)      # batched games: observe() / step(types, args)
 | `eval/` | Random and greedy bots, matches on paired boards | `policy.h`, `match.h` |
 | `infer/` | C++ forward passes of the three networks, move sampling | `mlp.h`, `tilenet.h`, `graphnet.h`, `sample.h` |
 | `evaluator/` | One interface over every network and its encoder | `evaluator.h` |
-| `search/` | Look-ahead search, and the network and search players | `search.h`, `players.h` |
+| `search/` | Look-ahead search, the 1v1 opening planner, and the network and search players | `search.h`, `opening.h`, `players.h` |
 | `selfplay/` | Multithreaded game generation for training | `rollout.h`, `batch_rollout.h`, `expert.h`, `az.h` |
 | `bind/` | The `catan_engine` Python module, text rendering, terminal play | `catan_engine.pyi`, `play.py` |
 | `tools/` | C++ command-line tools; Python tools for 1v1 matches, comparisons and data | see [Evaluation tools](#evaluation-tools) |
@@ -212,6 +212,11 @@ Two defaults depend on the number of players:
 |---|---|---|
 | Leaf values | One forward pass per seat | *Zero-sum*: one pass for the player to move, `w`; the other seat gets `1 - w` |
 | Observed chance events | One sampled outcome per simulation | *Exact*: outcomes visited in proportion to their probability and averaged with those weights |
+
+Two options are off by default:
+
+- **Adaptive budgets** (`stop`, `cap`, `close`). `stop=1` ends a search once the runner-up can no longer catch the most visited move, which never changes the move. `cap=N` lets a search whose top two moves are close run on, to at most N simulations.
+- **The opening planner** (`plan=1`, 1v1 only, `opening.h`). It plays candidate setup placements on through the setup and `pt` more turns, and replaces the search's placement only when the gain on fresh samples clearly exceeds its noise.
 
 Searches can also run in steps (`start`, `requests`, `answer`), so that a caller can batch the network evaluations of many games.
 
@@ -377,7 +382,7 @@ build/release/tools/catan_match net:w.tiles greedy 1000 --threads 4 --1v3       
 build/release/tools/catan_match search:w.tiles:128 greedy 250 --threads 4 --1v3   # 128 simulations per move
 ```
 
-Player names are `random`, `greedy`, `net:<weights>`, `net-sample:<weights>` and `search:<weights>:<simulations>[:key=value,...]`. Search options are `dets`, `c`, `temp`, `opp`, `leaf`, `share`, `values` and `chance`. GraphNet files are not supported here; use `h2h.py`.
+Player names are `random`, `greedy`, `net:<weights>`, `net-sample:<weights>` and `search:<weights>:<simulations>[:key=value,...]`. Search options are `dets`, `c`, `temp`, `opp`, `leaf`, `share`, `values`, `chance`, `root`, `m`, `gscale`, the adaptive `stop`, `cap` and `close`, and the opening planner's `plan`, `pk`, `pn`, `pc`, `pt`, `pz` and `pmin`. GraphNet files are not supported here; use `h2h.py`.
 
 Each board is played once per seat rotation (4 games, or 2 in 1v1) with the same dice. The result does not depend on `--threads`.
 
@@ -537,6 +542,19 @@ These matches use `h2h.py` on `dcog1v1`, and scores are for this project's playe
 - **Beating the other project's full player has not been shown.** That player adds opening and rollout analysis to search.
 
 These networks used version 1 graph features.
+
+**The search options**, measured with the distilled network (converted to version 2 features) against the same network at a fixed 64 simulations:
+
+| Setting | Evaluations | Measured on | Score |
+|---|---|---|---|
+| `stop=1&cap=128&close=0.3` | 63 per decision, as the fixed search | 1000 games | 51.8% luck-adjusted [50.0, 53.5] |
+| Opening planner (`plan=1`), 11,100 evaluations per setup | 43 times the plain setup's | 474 boards | 52.4% ± 0.8 |
+| Plain search, 2770 simulations in the setup only | the same as the planner | the same boards | 52.3% ± 0.8 |
+| Plain search, 1072 simulations in the setup only | 4,300 per setup | 149 boards | 52.0% ± 1.2 |
+
+- The setup rows play each board's opening twice with the seats swapped, then score both finished setups with 32 playouts by their network's raw policy, from which ours was distilled.
+- **The planner is no better than a plain search given the same evaluations** (difference +0.1 ± 0.9 points). Both beat 64 simulations in the setup.
+- `stop=1` alone plays the same moves with 38% fewer evaluations.
 
 ## Tests and CI
 

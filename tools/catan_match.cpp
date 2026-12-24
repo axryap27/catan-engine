@@ -12,7 +12,10 @@
 //   search:<weights>:<sims>[:k=v,...]     search (search/search.h) with <sims> simulations and
 //                                         options dets=8, c=0.05, temp=0, opp=net|policy|greedy,
 //                                         leaf=value|greedy-rollout|net-rollout, share=0|1,
-//                                         root=puct|gumbel, m=16, gscale=0
+//                                         root=puct|gumbel, m=16, gscale=0; adaptive budgets
+//                                         stop=0|1, cap=0, close=0.3 (search.h); the opening
+//                                         planner of the 2-player game plan=0|1, pk=6, pn=32,
+//                                         pc=128, pt=8, pz=2, pmin=0.01 (opening.h)
 // <weights> is a file of train/catan_rl/export.py (an MLP or a tiles network). Games run on
 // --threads workers (default 1), each with its own players; results do not depend on the count.
 // For network and search players, the time per move is printed after each lineup.
@@ -69,7 +72,7 @@ vector<string> split(const string& s, char sep) {
     return out;
 }
 
-void set_option(SearchConfig& c, const string& kv) {
+void set_option(SearchConfig& c, OpeningConfig& o, const string& kv) {
     const size_t eq = kv.find('=');
     if (eq == string::npos) throw invalid_argument("search option " + kv + " is not key=value");
     const string k = kv.substr(0, eq), v = kv.substr(eq + 1);
@@ -101,6 +104,26 @@ void set_option(SearchConfig& c, const string& kv) {
         c.gumbel_m = stoi(v);
     } else if (k == "gscale") {
         c.gumbel_scale = stod(v);
+    } else if (k == "stop" && (v == "0" || v == "1")) {
+        c.early_stop = v == "1";
+    } else if (k == "cap") {
+        c.max_simulations = stoi(v);
+    } else if (k == "close") {
+        c.extend_ratio = stod(v);
+    } else if (k == "plan" && (v == "0" || v == "1")) {
+        o.enabled = v == "1";
+    } else if (k == "pk") {
+        o.candidates = stoi(v);
+    } else if (k == "pn") {
+        o.screen = stoi(v);
+    } else if (k == "pc") {
+        o.confirm = stoi(v);
+    } else if (k == "pt") {
+        o.turns = stoi(v);
+    } else if (k == "pz") {
+        o.z = stod(v);
+    } else if (k == "pmin") {
+        o.min_gain = stod(v);
     } else if (k == "share" && (v == "0" || v == "1")) {
         c.value_share = v == "1";
     } else {
@@ -126,6 +149,7 @@ struct Spec {
     enum Kind { RANDOM, GREEDY, NET, NET_SAMPLE, SEARCH } kind = RANDOM;
     const Network* net = nullptr;
     SearchConfig search;
+    OpeningConfig opening;
 
     mutex mu;
     vector<shared_ptr<Policy>> built;
@@ -137,7 +161,7 @@ struct Spec {
             case GREEDY: return make_greedy_policy();
             case NET:
             case NET_SAMPLE: p = make_shared<NetworkPlayer>(*net, kind == NET_SAMPLE); break;
-            case SEARCH: p = make_shared<SearchPlayer>(*net, search); break;
+            case SEARCH: p = make_shared<SearchPlayer>(*net, search, opening); break;
         }
         const lock_guard<mutex> lock(mu);
         built.push_back(p);
@@ -172,9 +196,9 @@ unique_ptr<Spec> parse_spec(const string& text) {
         spec->net = &load_net(parts[1]);
         spec->search.simulations = stoi(parts[2]);
         if (parts.size() == 4) {
-            for (const string& kv : split(parts[3], ',')) set_option(spec->search, kv);
+            for (const string& kv : split(parts[3], ',')) set_option(spec->search, spec->opening, kv);
         }
-        Search check(*spec->net, spec->search);  // refuses a bad configuration now
+        SearchPlayer check(*spec->net, spec->search, spec->opening);  // refuses a bad configuration now
     } else {
         throw invalid_argument("unknown policy " + text);
     }
@@ -270,7 +294,8 @@ int main(int argc, char** argv) {
                 "[--csv FILE] [--variant standard|dcog1v1]\n"
                 "  a, b: random | greedy | net:<weights> | net-sample:<weights> |\n"
                 "        search:<weights>:<sims>[:dets=8,c=0.05,temp=0,opp=net|policy|greedy,\n"
-                "            leaf=value|greedy-rollout|net-rollout,share=0|1,root=puct|gumbel,m=16,gscale=0]\n");
+                "            leaf=value|greedy-rollout|net-rollout,share=0|1,root=puct|gumbel,m=16,gscale=0,\n"
+                "            stop=0|1,cap=0,close=0.3,plan=0|1,pk=6,pn=32,pc=128,pt=8,pz=2,pmin=0.01]\n");
         return 2;
     }
     unique_ptr<Spec> a, b;
@@ -282,6 +307,10 @@ int main(int argc, char** argv) {
         return 2;
     }
     Spec* pb = b ? b.get() : a.get();
+    if (rules_of(variant).num_players != 2 && (a->opening.enabled || pb->opening.enabled)) {
+        fprintf(stderr, "plan=1 needs --variant dcog1v1\n");
+        return 2;
+    }
     const int seeds = args.size() > 2 ? atoi(args[2].c_str()) : 250;
     const uint64_t first_seed = args.size() > 3 ? strtoull(args[3].c_str(), nullptr, 10) : 1;
     if (seeds <= 0) {

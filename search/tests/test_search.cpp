@@ -94,12 +94,12 @@ struct Position {
 };
 
 // Every `every`-th decision with a choice in `games` games of greedy bots.
-vector<Position> positions(int games, int every) {
+vector<Position> positions(int games, int every, Variant variant = Variant::STANDARD) {
     vector<Position> out;
     const auto greedy = make_greedy_policy();
     int counter = 0;
     for (uint64_t seed = 1; seed <= static_cast<uint64_t>(games); ++seed) {
-        const Board board = random_board(seed);
+        const Board board = random_board(seed, variant);
         GameState s = initial_state(board);
         BeliefState belief = initial_belief();
         for (Decision d = next_decision(board, s); d.kind != DecisionKind::TERMINAL;
@@ -483,6 +483,114 @@ TEST_CASE("the budget is respected: simulations, root visits and forward passes"
         }
     }
     CHECK(deep > 100);  // the trees do grow below the root
+}
+
+// ---- adaptive budgets ----------------------------------------------------------------------------
+
+namespace {
+
+// Visits of the most visited root move and of the runner-up.
+pair<uint32_t, uint32_t> top_two(const SearchResult& r) {
+    uint32_t most = 0, second = 0;
+    for (const RootMove& m : r.root) {
+        second = max(second, min(most, m.visits));
+        most = max(most, m.visits);
+    }
+    return {most, second};
+}
+
+// 4-player positions and dcog1v1 ones (zero-sum values, exact chance).
+const vector<Position>& both_games() {
+    static const vector<Position> p = [] {
+        vector<Position> out = fewer_positions();
+        for (const Position& q : positions(4, 11, Variant::DCOG_1V1)) out.push_back(q);
+        return out;
+    }();
+    return p;
+}
+
+}  // namespace
+
+TEST_CASE("the early stop never changes the move, only the simulations spent") {
+    int stopped = 0, searches = 0;
+    for (const Position& p : both_games()) {
+        for (const int sims : {2, 24, 65}) {
+            for (const double c_puct : {0.05, 0.5}) {
+                SearchConfig full = config(sims);
+                full.c_puct = c_puct;
+                SearchConfig early = full;
+                early.early_stop = true;
+                const SearchResult a = search(value_net(), full, p, 7);
+                const SearchResult b = search(value_net(), early, p, 7);
+                REQUIRE(same_action(a.action, b.action));
+                REQUIRE(a.simulations == sims);
+                REQUIRE(b.simulations <= sims);
+                REQUIRE(b.evaluations <= a.evaluations);
+                if (b.simulations < sims) {
+                    const auto [most, second] = top_two(b);
+                    REQUIRE(second + (sims - b.simulations) < most);
+                    ++stopped;
+                }
+                ++searches;
+            }
+        }
+    }
+    INFO(stopped << " of " << searches);
+    CHECK(stopped > searches / 5);
+    CHECK(stopped < searches);
+}
+
+TEST_CASE("close decisions are extended, clear ones are not, and the cap holds") {
+    int extended = 0, capped = 0, fixed = 0, saved = 0;
+    for (const Position& p : both_games()) {
+        const SearchConfig base = config(24);
+        SearchConfig extend = base;
+        extend.max_simulations = 60;
+        SearchConfig both = extend;
+        both.early_stop = true;
+        const SearchResult plain = search(value_net(), base, p, 3);
+        const SearchResult r = search(value_net(), extend, p, 3);
+        const auto [most, second] = top_two(plain);
+        if (second < base.extend_ratio * most) {
+            REQUIRE(same(plain, r));
+            ++fixed;
+        } else {
+            REQUIRE(r.simulations > 24);
+            REQUIRE(r.simulations <= 60);
+            const auto [m, s] = top_two(r);
+            if (r.simulations < 60) REQUIRE(s < base.extend_ratio * m);
+            ++extended;
+            capped += r.simulations == 60;
+        }
+        // The early stop does not change the extended search's move either.
+        const SearchResult q = search(value_net(), both, p, 3);
+        REQUIRE(same_action(q.action, r.action));
+        REQUIRE(q.simulations <= r.simulations);
+        saved += q.simulations < r.simulations;
+    }
+    CHECK(extended > 5);
+    CHECK(capped > 0);
+    CHECK(fixed > 5);
+    CHECK(saved > 5);
+}
+
+TEST_CASE("Search refuses adaptive budgets it does not define") {
+    SearchConfig c = config(24);
+    c.max_simulations = 23;
+    CHECK_THROWS_AS(Search(value_net(), c), invalid_argument);
+    c.max_simulations = 24;
+    CHECK_NOTHROW(Search(value_net(), c));
+    for (const double ratio : {0.0, 1.5}) {
+        c.extend_ratio = ratio;
+        CHECK_THROWS_AS(Search(value_net(), c), invalid_argument);
+    }
+    c = config(24);
+    c.early_stop = true;
+    c.temperature = 1;
+    CHECK_THROWS_AS(Search(value_net(), c), invalid_argument);
+    c.temperature = 0;
+    c.root = RootMode::GUMBEL;
+    CHECK_THROWS_AS(Search(value_net(), c), invalid_argument);
 }
 
 TEST_CASE("forced decisions are returned without a forward pass") {

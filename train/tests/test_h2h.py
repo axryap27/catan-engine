@@ -107,6 +107,50 @@ def test_our_graph_spec_search_options(net_path):
             H.OurGraph(ce, f"{net_path}?sims=4&{q}")
 
 
+def test_adaptive_and_planner_options(net_path):
+    """stop, cap and close (adaptive budgets) and plan, pk, pn, ... (the opening planner) reach
+    the search; both are off by default."""
+    g = ce.Game(4, variant="dcog1v1")
+    plain = H.OurGraph(ce, f"{net_path}?sims=40&dets=2")
+    move = plain.choose(g, 3)
+    last = plain.player.last_search()
+    assert last["simulations"] == 40 and last["plan"] is None
+
+    plan = H.OurGraph(ce, f"{net_path}?sims=40&dets=2&plan=1&pk=3&pn=4&pc=8&pt=1&pz=0&pmin=0")
+    first = plan.choose(g, 3)
+    last = plan.player.last_search()
+    assert last["action"] == move  # the plain search under the review
+    p = last["plan"]
+    assert p["action"] == first and p["samples"] in (3 * 4, 3 * 4 + 2 * 8)
+    assert first == (p["challenger"] if p["overridden"] else move)
+    s = plan.player.stats()
+    assert s["planned"] == 1 and s["overrides"] == p["overridden"]
+    assert s["evaluations"] == last["evaluations"] + p["evaluations"]
+    never = H.OurGraph(ce, f"{net_path}?sims=40&dets=2&plan=1&pk=3&pn=4&pc=8&pmin=1")
+    assert never.choose(g, 3) == move
+
+    early = H.OurGraph(ce, f"{net_path}?sims=40&dets=2&stop=1")
+    wide = H.OurGraph(ce, f"{net_path}?sims=40&dets=2&cap=90&close=0.2")
+    spent, longest = [], 0
+    while not g.done and g.ply < 400:
+        move = plain.choose(g, g.ply)
+        if len(g.legal_actions()) > 1:
+            assert early.choose(g, g.ply) == move
+            spent.append(early.player.last_search()["simulations"])
+            wide.choose(g, g.ply)
+            longest = max(longest, wide.player.last_search()["simulations"])
+        g.step(*move)
+    assert max(spent) <= 40 and min(spent) < 40
+    assert 40 < longest <= 90
+
+    for q in ("stop=1&root=gumbel", "stop=1&temp=1", "cap=39", "cap=80&close=0", "plan=1&pk=1",
+              "plan=1&pc=1", "plan=1&pt=-1"):
+        with pytest.raises(ValueError):
+            H.OurGraph(ce, f"{net_path}?sims=40&{q}")
+    with pytest.raises(ValueError):
+        H.OurGraph(ce, f"{net_path}?plan=1")  # the planner reviews a search
+
+
 def test_deterministic_and_worker_independent(net_path, tmp_path):
     a = f"ours:{net_path}?sims=8&dets=2"
     b = "theirs:search:weights/catan.safetensors?sims=8"
