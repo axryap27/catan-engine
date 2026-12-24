@@ -361,6 +361,7 @@ PYTHONPATH=build/python/bind .venv/bin/python tools/reencode_shards.py data/dist
 | `train/evaluate.py` | PyTorch runs, checkpoints and clones, compared on the same boards |
 | `train/paired_match.py` | Paired difference between two `catan_match --csv` files |
 | `tools/h2h.py` | GraphNet players against jvstokes/catan players, or any two of them |
+| `tools/eval_server.py` | One GPU process that batches all `h2h.py` workers' evaluations of a jvstokes/catan network |
 | `tools/dcog_diff.py` | Checks the `dcog1v1` rules against the jvstokes/catan engine |
 | `tools/feature_diff.py` | Compares the graph features with the jvstokes/catan encoder |
 | `infer/tools/graphnet_bench.cpp` | GraphNet throughput by batch size, thread count and backend |
@@ -401,6 +402,8 @@ This plays each source against 3 greedy bots, both sampling its moves and playin
     theirs:checkpoint:weights/catan.safetensors --boards 200 --out runs/h2h/ppo.jsonl
 .venv/bin/python tools/h2h.py summary runs/h2h/ppo.jsonl
 ```
+
+With several workers, a match against their search evaluates their network in one shared process that batches the positions of all games. It plays the same games as separate workers (`--no-server`) and works best with about three workers per core; 1,000 games at 256 simulations take about 12 minutes on an M3 Pro instead of 44. Matches against their opening player do not use it.
 
 This needs MLX and `CATAN_THEIRS`, as for distillation. Without `sims` the raw network plays. `theirs:full` is the other project's strongest player.
 

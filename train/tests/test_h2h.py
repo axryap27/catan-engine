@@ -35,6 +35,22 @@ torch = pytest.importorskip("torch")
 from catan_rl import graphnet as G  # noqa: E402
 from catan_rl import graphnet_export as GX  # noqa: E402
 
+
+
+def same_games(one, two):
+    """Equal records up to timing; the luck reference may round differently in another batch."""
+    key = lambda r: (r["board"], r["side"])  # noqa: E731
+    one, two = (sorted(map(strip, x), key=key) for x in (one, two))
+    assert len(one) == len(two)
+    for a, b in zip(one, two):
+        assert a.keys() == b.keys()
+        for k in a:
+            if k in ("luck_a", "pred_var", "trace"):
+                np.testing.assert_allclose(np.array(a[k], float), np.array(b[k], float), atol=1e-4)
+            else:
+                assert a[k] == b[k], k
+
+
 TIMING = ("seconds", "think_a", "think_b", "match", "a", "b")
 
 
@@ -109,6 +125,11 @@ def test_our_graph_spec_search_options(net_path):
     for q in ("leaf=both", "values=both", "chance=stratified"):
         with pytest.raises(ValueError):
             H.OurGraph(ce, f"{net_path}?sims=4&{q}")
+
+
+def test_unknown_options_are_refused(net_path):
+    with pytest.raises(ValueError, match="unknown options sim, zz"):
+        H.OurGraph(ce, f"{net_path}?sim=8&zz=1&dets=2")
 
 
 def test_adaptive_and_planner_options(net_path):
@@ -189,11 +210,69 @@ def test_deterministic_and_worker_independent(net_path, tmp_path):
     assert first == again
     one = H.run_match(a, b, [11, 12], str(tmp_path / "w1.jsonl"), workers=1, log=lambda s: None)
     two = H.run_match(a, b, [11, 12], str(tmp_path / "w2.jsonl"), workers=2, log=lambda s: None)
-    key = lambda r: (r["board"], r["side"])  # noqa: E731
-    assert sorted(map(strip, one), key=key) == sorted(map(strip, two), key=key)
-    assert sorted((strip(r) for r in one if r["board"] == 11), key=key) == first
+    same_games(one, two)
+    same_games([r for r in one if r["board"] == 11], first)
     # Resume: nothing left to play.
     assert H.run_match(a, b, [11, 12], str(tmp_path / "w1.jsonl"), log=lambda s: None) == []
+
+
+def test_the_evaluation_server_plays_the_same_games(net_path, tmp_path):
+    a = f"ours:{net_path}?sims=8&dets=2"
+    b = "theirs:search:weights/catan.safetensors?sims=32"
+    log = []
+    runs = [H.run_match(a, b, [21, 22], str(tmp_path / f"s{s}.jsonl"), workers=4, server=s,
+                        log=log.append) for s in (False, True)]
+    assert all("error" not in r for r in runs[0] + runs[1])
+    same_games(*runs)
+    assert sum("evaluation server" in x for x in log) == 1 and "unused" not in log[-1]
+
+
+def test_evaluation_server_batches():
+    from collections import deque
+    from types import SimpleNamespace as NS
+
+    import eval_server as V
+    x, y = NS(ckpt="x"), NS(ckpt="y")
+    q = deque([(x, 100), (y, 5), (x, 40), (x, 28), (x, 1)])
+    assert V.take_batch(q) == [(x, 100), (x, 28)]      # whole requests, one net, at most 128
+    assert list(q) == [(y, 5), (x, 40), (x, 1)]        # the rest in order of arrival
+    assert V.take_batch(q) == [(y, 5)]
+    assert V.take_batch(q) == [(x, 40), (x, 1)] and not q
+
+
+def test_evaluation_server_outputs_and_errors():
+    import eval_server as V
+    from catan import engine as E
+    from catan import search as S
+    path = str(THEIRS / "weights" / "catan.safetensors")
+    dim = E.OBS_DIMS[2].obs_dim
+    x = np.random.default_rng(0).integers(0, 2, (300, dim)).astype(np.float32)
+    local = S.load_evaluator(path)
+    with V.EvalServer(THEIRS) as srv:
+        ev = V.RemoteEvaluator(srv.address, path, dim, E.NUM_ACTIONS)
+        logits, values = ev(x, None, 300)              # more than a pass: in parts
+        for lo in range(0, 300, 64):
+            part = np.zeros((64, dim), np.float32)
+            n = min(64, 300 - lo)
+            part[:n] = x[lo:lo + n]
+            lg, v = local(part, None, n)
+            np.testing.assert_array_equal(logits[lo:lo + n], lg)
+            np.testing.assert_array_equal(values[lo:lo + n], v)
+        bad = V.RemoteEvaluator(srv.address, "/no/such/net.safetensors", dim, E.NUM_ACTIONS)
+        with pytest.raises(RuntimeError, match="evaluation server"):
+            bad(x, None, 3)
+        assert ev(x, None, 3)[0].shape == (3, E.NUM_ACTIONS)      # and it goes on serving
+        srv.proc.kill()
+        srv.proc.join()
+        with pytest.raises((EOFError, OSError)):       # a dead server is an error, not a hang
+            ev(x, None, 3)
+
+
+def test_which_matches_use_the_evaluation_server():
+    luck = H.LUCK_DEFAULT
+    assert H.servable("ours:x.bin", "theirs:search:w?sims=9", luck)
+    assert not H.servable("ours:x.bin", "theirs:opening:w?sims=9", luck)
+    assert not H.servable("ours:x.bin", "ours:greedy", None)
 
 
 def test_pairs_share_the_dice():

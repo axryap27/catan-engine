@@ -105,6 +105,7 @@ import os
 import sys
 import time
 from collections import defaultdict
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 
@@ -177,10 +178,15 @@ def mix(*xs: int) -> int:
 
 class OurGraph:
     side = "ours"
+    # Spec keys. Any other is an error: a match must not run without an option its label names.
+    KEYS = frozenset("""sims sample dets c temp opp leaf values chance backend root m gscale cvisit
+        cscale stop cap close setup plan pk pn pc pt pz pmin""".split())
 
     def __init__(self, ce, spec: str):
         path, _, query = spec.partition("?")
         kv = dict(x.split("=", 1) for x in query.split("&") if x)
+        if unknown := sorted(set(kv) - self.KEYS):
+            raise ValueError(f"player spec {spec!r}: unknown options {', '.join(unknown)}")
         p = Path(path)
         if not p.is_absolute() and not p.exists():
             p = REPO / p
@@ -541,12 +547,38 @@ _CTX: Context | None = None
 _INIT_ERROR: str | None = None
 
 
-def _init(spec_a: str, spec_b: str, luck: str | None, device: str):
+def servable(*specs: str | None) -> bool:
+    """Whether a match gains from the shared evaluation server: some search or luck net of theirs
+    asks for small batches, and no opening player, whose rollouts already fill large ones."""
+    theirs = [s for s in specs if s and s.startswith("theirs:")]
+    return any("search:" in s or s is specs[-1] for s in theirs) and not any(
+        s.startswith(("theirs:opening", "theirs:full")) for s in theirs)
+
+
+def _use_server(address: str):
+    """Their nets, wherever their code loads one from now on, evaluate on the server."""
+    from catan import engine as E
+    from catan import search as S
+
+    from eval_server import RemoteEvaluator
+    local = S.load_evaluator
+
+    def load(path, min_batch=64, dtype=None):
+        if dtype is not None:
+            return local(path, min_batch=min_batch, dtype=dtype)
+        return RemoteEvaluator(address, str(path), E.OBS_DIMS[2].obs_dim, E.NUM_ACTIONS)
+    S.load_evaluator = load
+
+
+def _init(spec_a: str, spec_b: str, luck: str | None, device: str, server: str | None = None):
     global _CTX, _INIT_ERROR
     try:  # an initializer that raises makes Pool respawn workers forever: report it per job
         if device == "cpu":
             import mlx.core as mx
             mx.set_default_device(mx.cpu)
+        if server:
+            import_theirs()
+            _use_server(server)
         _CTX = Context(spec_a, spec_b, luck)
     except Exception as e:
         _INIT_ERROR = f"worker setup failed: {type(e).__name__}: {e}"
@@ -577,7 +609,10 @@ def load_results(paths) -> list[dict]:
 
 def run_match(spec_a: str, spec_b: str, boards: list[int], out: str, workers: int = 1,
               luck: str | None = LUCK_DEFAULT, device: str = "gpu", check: bool = False,
-              log=print) -> list[dict]:
+              log=print, server: bool | None = None) -> list[dict]:
+    """`server`: evaluate their nets in one process that batches every worker's positions
+    (eval_server.py; the same games, several times faster with ~3 workers a core). Default:
+    whenever the match gains from it."""
     spec_a, spec_b = resolve_spec(spec_a), resolve_spec(spec_b)
     key = match_key(spec_a, spec_b, luck)
     done = {(r["board"], r["side"]) for r in load_results([out])
@@ -587,16 +622,20 @@ def run_match(spec_a: str, spec_b: str, boards: list[int], out: str, workers: in
     rows = []
     if not jobs:
         return rows
+    if server is None:
+        server = workers > 1 and device == "gpu" and servable(spec_a, spec_b, luck)
     t0 = time.time()
     Path(out).parent.mkdir(parents=True, exist_ok=True)
-    with open(out, "a") as f:
-        if workers <= 1:
+    from eval_server import EvalServer
+    with open(out, "a") as f, (EvalServer(THEIRS_ROOT) if server else nullcontext()) as srv:
+        if workers <= 1 and not server:
             _init(spec_a, spec_b, luck, device)
             results = map(_job, jobs)
             pool = None
         else:
             pool = mp.get_context("spawn").Pool(workers, initializer=_init,
-                                                initargs=(spec_a, spec_b, luck, device))
+                                                initargs=(spec_a, spec_b, luck, device,
+                                                          srv.address if srv else None))
             results = pool.imap_unordered(_job, jobs)
         for i, r in enumerate(results, 1):
             r = {"match": key, "a": spec_a, "b": spec_b, **r}
@@ -612,6 +651,8 @@ def run_match(spec_a: str, spec_b: str, boards: list[int], out: str, workers: in
         if pool is not None:
             pool.close()
             pool.join()
+        if srv is not None:
+            log("  " + srv.summary())
     return rows
 
 
@@ -746,6 +787,9 @@ def main() -> int:
                    help="MLX device for their nets")
     r.add_argument("--check", action="store_true",
                    help="compare the two engines' full states after every move (slow)")
+    r.add_argument("--server", action=argparse.BooleanOptionalAction, default=None,
+                   help="one GPU process batches every worker's evaluations of their nets "
+                        "(default: when it helps; use ~3 workers a core)")
     s = sub.add_parser("summary", help="summarize results files")
     s.add_argument("paths", nargs="+")
     args = ap.parse_args()
@@ -754,7 +798,8 @@ def main() -> int:
         return 0
     luck = None if args.luck == "none" else args.luck
     boards = list(range(args.first_board, args.first_board + args.boards))
-    run_match(args.a, args.b, boards, args.out, args.workers, luck, args.device, args.check)
+    run_match(args.a, args.b, boards, args.out, args.workers, luck, args.device, args.check,
+              server=args.server)
     print()
     summary_main([args.out], match_key(resolve_spec(args.a), resolve_spec(args.b), luck))
     return 0
