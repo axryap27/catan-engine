@@ -31,3 +31,10 @@ target_include_directories(test_playout PRIVATE ${PROJECT_SOURCE_DIR}/infer/test
 target_link_libraries(test_playout PRIVATE catan::selfplay Catch2::Catch2WithMain)
 target_compile_options(test_playout PRIVATE -Wall -Wextra -Wpedantic -Werror)
 catch_discover_tests(test_playout)
+
+add_executable(test_move_check test_move_check.cpp)
+# graph_testing.h: random GraphNets, shared with infer/tests.
+target_include_directories(test_move_check PRIVATE ${PROJECT_SOURCE_DIR}/infer/tests)
+target_link_libraries(test_move_check PRIVATE catan::selfplay Catch2::Catch2WithMain)
+target_compile_options(test_move_check PRIVATE -Wall -Wextra -Wpedantic -Werror)
+catch_discover_tests(test_move_check)

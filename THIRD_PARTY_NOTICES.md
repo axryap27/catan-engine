@@ -41,6 +41,7 @@ These follow the method of their code but were written for this engine:
 
 - `search/src/search.cpp`: exact chance nodes, after `select_outcome` and `node_value0` in `engine/catan.cpp`;
 - `search/src/opening.cpp`: the opening planner, after `catan/opening_solver.py`, `catan/setup_rollout.py` and `catan/rollout.py` (candidates from the search, continuations by the network's own play, a cut-off value);
+- `selfplay/src/move_check.cpp`: the move check, after `_check` in `catan/opening_player.py` (paired policy rollouts of the searched move and alternatives, a screening, then a gate on fresh ones);
 - `tools/h2h.py`: the luck-adjusted score, after `catan/luck.py`.
 
 ### Architecture only

@@ -27,6 +27,7 @@
 #include "catan/evaluator.h"
 #include "catan/graph_encode.h"
 #include "catan/graphnet.h"
+#include "catan/move_check.h"
 #include "catan/players.h"
 #include "catan/playout.h"
 #include "catan/policy.h"
@@ -905,11 +906,14 @@ public:
                 const string& root, int gumbel_m, double gumbel_scale, double c_visit, double c_scale,
                 bool early_stop, int max_simulations, double extend_ratio, bool plan,
                 int plan_candidates, int plan_screen, int plan_confirm, int plan_turns,
-                double plan_z, double plan_min_gain)
+                double plan_z, double plan_min_gain, bool check, py::object check_forward)
         : net_(std::move(net)), eval_(make_eval(*net_, legacy_features)) {
         if (simulations < 0) throw py::value_error("GraphPlayer: simulations must be >= 0");
         if (plan && simulations < 2) {
             throw py::value_error("GraphPlayer: the opening planner needs simulations >= 2");
+        }
+        if (check && simulations < 2) {
+            throw py::value_error("GraphPlayer: the move check needs simulations >= 2");
         }
         if (simulations >= 2) {
             SearchConfig c;
@@ -960,6 +964,16 @@ public:
             }
             try {
                 search_ = make_unique<SearchPlayer>(*eval_, c, o);
+                if (check) {
+                    MoveCheckConfig m;
+                    check_forward_ = std::move(check_forward);
+                    if (!check_forward_.is_none()) {
+                        m.forward = catan_bind::batch_forward(
+                            check_forward_, eval_->mask_layout().size(), "GraphPlayer");
+                    }
+                    check_ = make_unique<MoveCheck>(*eval_, m);
+                    search_->set_review(check_.get());
+                }
             } catch (const invalid_argument& e) {
                 throw py::value_error(e.what());
             }
@@ -1025,6 +1039,21 @@ public:
             d["evaluations"] = p->evaluations;
             out["plan"] = d;
         }
+        out["check"] = py::none();
+        if (const ReviewedMove* p = search_->last_review()) {
+            const auto move = [](Action a) {
+                return py::make_tuple(idx(a.type), static_cast<int>(a.arg));
+            };
+            py::dict d;
+            d["action"] = move(p->action);
+            d["challenger"] = move(p->challenger);
+            d["overridden"] = p->overridden;
+            d["gain"] = p->gain;
+            d["std_error"] = p->std_error;
+            d["samples"] = p->samples;
+            d["evaluations"] = p->evaluations;
+            out["check"] = d;
+        }
         return out;
     }
 
@@ -1037,6 +1066,8 @@ public:
         d["evaluations"] = s.evaluations;
         d["planned"] = s.planned;
         d["overrides"] = s.overrides;
+        d["reviewed"] = s.reviewed;
+        d["replaced"] = s.replaced;
         d["seconds"] = s.seconds;
         return d;
     }
@@ -1052,6 +1083,8 @@ private:
 
     shared_ptr<GraphNet> net_;
     unique_ptr<GraphEvaluator> eval_;
+    py::object check_forward_ = py::none();
+    unique_ptr<MoveCheck> check_;
     unique_ptr<SearchPlayer> search_;
     unique_ptr<NetworkPlayer> net_player_;
 };
@@ -1139,7 +1172,7 @@ void bind_graph_player(py::module_& m) {
         .def(py::init<shared_ptr<GraphNet>, int, bool, int, double, double, const string&,
                       const string&, const string&, const string&, bool, const string&,
                       int, double, double, double, bool, int, double, bool, int, int, int, int,
-                      double, double>(),
+                      double, double, bool, py::object>(),
              py::arg("net"), py::arg("simulations") = 0, py::arg("sample") = false,
              py::arg("determinizations") = 8, py::arg("c_puct") = 0.05,
              py::arg("temperature") = 0.0, py::arg("opponents") = "network",
@@ -1151,7 +1184,8 @@ void bind_graph_player(py::module_& m) {
              py::arg("plan") = false, py::arg("plan_candidates") = 6,
              py::arg("plan_screen") = 32, py::arg("plan_confirm") = 128,
              py::arg("plan_turns") = 8, py::arg("plan_z") = 2.0,
-             py::arg("plan_min_gain") = 0.01)
+             py::arg("plan_min_gain") = 0.01, py::arg("check") = false,
+             py::arg("check_forward") = py::none())
         .def("last_search", &GraphPlayer::last_search)
         .def("choose", &GraphPlayer::choose, py::arg("game"), py::arg("rng") = 0)
         .def("stats", &GraphPlayer::stats);

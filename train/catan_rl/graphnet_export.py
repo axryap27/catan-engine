@@ -226,4 +226,31 @@ def header(data: bytes) -> dict:
     return out
 
 
-__all__ = ["MAGIC", "VERSION", "HEADER", "to_bytes", "write", "header", "tensors"]
+def from_bytes(data: bytes) -> G.GraphNet:
+    """The net of a weights file (to_bytes' inverse). The file has no aux heads, so neither does it."""
+    h = header(data)
+    if h["magic"] != MAGIC or h["version"] != VERSION:
+        raise ValueError("not a GraphNet weights file of this version")
+    at, sections = 0, []
+    for name, size in h["mask_sections"]:
+        sections.append((name, at, size))
+        at += size
+    net = G.GraphNet(G.GraphConfig(
+        corner_features=h["corner_features"], edge_features=h["edge_features"],
+        tile_features=h["tile_features"], global_features=h["global_features"], width=h["width"],
+        hidden=h["hidden"], global_width=h["global_width"], depth=h["depth"],
+        global_every=h["global_every"], head=h["head"], norm="layer" if h["norm"] == 0 else "rms",
+        attention_layers=h["attention_layers"], attention_heads=h["attention_heads"],
+        mask_sections=tuple(sections), aux_heads=False))
+    at = HEADER.size + SECTION.size * h["sections"]
+    with torch.no_grad():
+        for t in tensors(net)[1]:       # the net's own tensors, in file order
+            t.copy_(torch.frombuffer(bytearray(data[at:at + 4 * t.numel()]), dtype=torch.float32)
+                    .view(t.shape))
+            at += 4 * t.numel()
+    if to_bytes(net, h["feature_version"]) != data:     # config fields this function does not know
+        raise ValueError("this weights file does not survive a round trip")
+    return net
+
+
+__all__ = ["MAGIC", "VERSION", "HEADER", "to_bytes", "from_bytes", "write", "header", "tensors"]

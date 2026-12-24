@@ -1,4 +1,5 @@
-"""One GPU process that evaluates their net for every h2h worker, with continuous batching.
+"""One GPU process that evaluates nets for every h2h worker, with continuous batching: theirs, and
+ours for the playouts of the move check (selfplay/move_check.h).
 
 Their search asks for about 14 positions at a time and pads them to 64, so workers that each own
 the GPU spend most of it on padding and on waiting for one another. Here a worker writes its
@@ -10,7 +11,8 @@ Same games: a pass is padded to one of BUCKETS and never exceeds MAX_ROWS. Their
 are bit-identical in passes of 64 (what their search pads to) and 128 rows; from 256 on some
 differ by about 1e-5, which can flip a near-tie. So a match plays the same games with and without
 the server (train/tests/test_h2h.py). The luck reference otherwise pads to 16 rows, so a game's
-luck may differ in the sixth decimal.
+luck may differ in the sixth decimal. Our net runs in half precision here, in a worker in single: a match
+with the move check can differ between the two in near-ties.
 """
 from __future__ import annotations
 
@@ -79,6 +81,19 @@ def take_batch(waiting: deque) -> list:
     return batch
 
 
+class OurNet:
+    """A GraphNet weights file (.bin) on the GPU in half precision: _forward(x) -> logits, P(win)."""
+
+    def __init__(self, path: str):
+        import sys
+        from pathlib import Path
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "train"))
+        from catan_rl import graphnet_export
+        from catan_rl.mlx_net import az, convert
+        net = graphnet_export.from_bytes(Path(path).read_bytes())
+        self._forward = az.MLXForward(convert.torch_to_mlx(net))._f
+
+
 class _Client:
     def __init__(self, conn):
         self.conn = conn
@@ -102,7 +117,7 @@ def _serve(address: str, theirs_root: str, ready, stats) -> None:
         try:
             ckpt = batch[0][0].ckpt
             if ckpt not in nets:
-                nets[ckpt] = load_evaluator(ckpt)
+                nets[ckpt] = OurNet(ckpt) if ckpt.endswith(".bin") else load_evaluator(ckpt)
             n = sum(k for _, k in batch)
             rows = next(b for b in BUCKETS if n <= b)
             x = np.zeros((rows, batch[0][0].x.shape[1]), np.float16)

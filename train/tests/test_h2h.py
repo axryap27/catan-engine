@@ -268,11 +268,30 @@ def test_evaluation_server_outputs_and_errors():
             ev(x, None, 3)
 
 
+def test_evaluation_server_runs_our_net(net_path):
+    import eval_server as V
+    net = ce.GraphNet(Path(net_path).read_bytes())
+    g = ce.Game(8, variant="dcog1v1")
+    x = []
+    while len(x) < 150:
+        x.append(g.graph_observation())
+        g.step(*g.greedy_action())
+    x = np.array(x, np.float32)
+    with V.EvalServer(THEIRS) as srv:
+        ev = V.RemoteEvaluator(srv.address, str(net_path), ce.GRAPH_INPUT_SIZE, net.mask_size)
+        logits, win = ev(x, None, 150)
+        np.testing.assert_array_equal(ev(x[128:], None, 22)[1], win[128:])     # the same in any pass
+    want, value = net.forward(x)
+    np.testing.assert_allclose(logits, want, atol=2e-2)
+    np.testing.assert_allclose(win, 1 / (1 + np.exp(-np.asarray(value))), atol=2e-3)
+
+
 def test_which_matches_use_the_evaluation_server():
     luck = H.LUCK_DEFAULT
     assert H.servable("ours:x.bin", "theirs:search:w?sims=9", luck)
     assert not H.servable("ours:x.bin", "theirs:opening:w?sims=9", luck)
     assert not H.servable("ours:x.bin", "ours:greedy", None)
+    assert H.servable("ours:x.bin?sims=9&check=1", "ours:greedy", None)
 
 
 def test_pairs_share_the_dice():
@@ -387,6 +406,103 @@ def test_our_players_ignore_the_opponents_dev_card(net_path):
         g2.step(*m2)
         checked += 1
     assert checked >= 2
+
+
+def test_the_move_check_ignores_the_opponents_dev_card(net_path):
+    """As above for the move check, at every choice of seat 0 while seat 1 holds an unplayed card
+    that differs between the two games: same move and the same playout statistics to the bit."""
+    net = ce.GraphNet(Path(net_path).read_bytes())
+    check = ce.GraphPlayer(net, simulations=16, check=True)
+    BUY, PLAY = int(ce.ActionType.BUY_DEV), int(ce.ActionType.PLAY_DEV)
+    reviews = 0
+    for board in range(9, 60):
+        g1, g2, bought = ce.Game(board, variant="dcog1v1", auto_chance=False), None, False
+        while not g1.done and (g2 is None or not g2.done):
+            if g1.kind == ce.DecisionKind.CHANCE:
+                w = g1.chance_weights()
+                live = [i for i, x in enumerate(w) if x > 0]
+                if bought and g2 is None and len(live) >= 2:
+                    g2 = g1.copy()
+                    g1.apply_chance(live[0])
+                    g2.apply_chance(live[-1])
+                    continue
+                k = max(live, key=lambda i: w[i])
+                if g2 is not None:
+                    if bought or g2.chance_weights() != w:
+                        break
+                    g2.apply_chance(k)
+                g1.apply_chance(k)
+                continue
+            legal = g1.legal_actions()
+            bought = g1.decider == 1 and g1.is_legal(BUY) and g2 is None
+            move = (BUY, 0) if bought else g1.greedy_action()
+            if g1.decider == 1 and g2 is not None:      # its hidden card must not show
+                move = next(((t, a) for t, a in [move, *legal] if t not in (PLAY, BUY)), None)
+                if move is None or not g2.is_legal(*move):
+                    break
+            if g2 is not None and g1.decider == 0:
+                assert g1.dev_cards(1) != g2.dev_cards(1)
+                assert legal == g2.legal_actions()
+                m1 = check.choose(g1, 77 + g1.ply)
+                if len(legal) > 1:
+                    r1 = check.last_search()["check"]
+                    assert check.choose(g2, 77 + g1.ply) == m1 and check.last_search()["check"] == r1
+                    reviews += r1 is not None
+                if reviews >= 12:
+                    return
+                if move[0] == BUY:
+                    break
+            g1.step(*move)
+            if g2 is not None:
+                g2.step(*move)
+    pytest.fail(f"only {reviews} reviewed decisions")
+
+
+def test_move_check_option(net_path):
+    """check=1 reviews moves after the setup, by the rule written out with graph_playouts, and is
+    off by default; the counts reach the game's record."""
+    net = ce.GraphNet(Path(net_path).read_bytes())
+    p = H.OurGraph(ce, f"{net_path}?sims=8&stop=1&check=1")
+    plain = H.OurGraph(ce, f"{net_path}?sims=8&stop=1")
+    g = ce.Game(3, variant="dcog1v1")
+    inside = (ce.Phase.SETUP, ce.Phase.YOP_PICK, ce.Phase.MONOPOLY_PICK, ce.Phase.EXCHANGE_RECV)
+    reviewed = 0
+    while not g.done and reviewed < 12:
+        move, base = p.choose(g, g.ply), plain.choose(g, g.ply)
+        if len(g.legal_actions()) > 1:
+            s = p.player.last_search()
+            assert s["action"] == base and plain.player.last_search()["check"] is None
+            r = s["check"]
+            assert (r is not None) == (g.phase not in inside)
+            if r:
+                rest = sorted((m for m in s["root"] if m["action"] != base),
+                              key=lambda m: (-m["visits"], -m["prior"]))[:3]
+                moves = [base] + [m["action"] for m in rest]
+                kw = dict(seed=g.ply, horizons=[8], to_end=False)
+                v = ce.graph_playouts(net, [g] * len(moves), [[m] for m in moves], [0] * len(moves),
+                                      samples=32, **kw)["result"].astype(float).mean(1)
+                best, want = 1 + int(v[1:].argmax()), base
+                if v[best] - v[0] >= 0.005:
+                    x = ce.graph_playouts(net, [g] * 2, [[base], [moves[best]]], [0, 0], samples=96,
+                                          first_sample=32, **kw)["result"].astype(float)
+                    d = x[1] - x[0]
+                    assert abs(d.mean() - r["gain"]) < 1e-6
+                    if d.mean() > max(0.005, d.std(ddof=1) / 96 ** 0.5):
+                        want = moves[best]
+                assert move == want == r["action"] and r["overridden"] == (want != base)
+                reviewed += 1
+        g.step(*move)
+    assert reviewed == 12
+    with pytest.raises(ValueError, match="move check"):
+        H.OurGraph(ce, f"{net_path}?check=1")
+
+
+def test_move_checks_on_the_evaluation_server(net_path, tmp_path):
+    a = f"ours:{net_path}?sims=8&dets=2&check=1"
+    log = []
+    rows = H.run_match(a, "ours:greedy", [31], str(tmp_path / "c.jsonl"), workers=2, luck=None, log=log.append)
+    assert all("error" not in r for r in rows) and "unused" not in log[-1]
+    assert all(r["reviewed_a"] > 0 and r["evals_a"] > 100 * r["reviewed_a"] for r in rows)
 
 
 def test_a_version_1_net_plays_a_version_2_net(net_path, tmp_path):

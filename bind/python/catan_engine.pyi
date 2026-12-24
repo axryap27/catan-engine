@@ -475,9 +475,14 @@ class GraphPlayer:
     opening planner (search/opening.h) reviews each searched setup placement: plan_screen
     playouts of plan_candidates moves, then plan_confirm fresh ones of the best against the
     search's move, which it replaces if the gain exceeds max(plan_min_gain, plan_z standard
-    errors); playouts read the value plan_turns turns after the setup. Reads only what
+    errors); playouts read the value plan_turns turns after the setup. `check`: the move check
+    (selfplay/move_check.h) reviews every searched move after the setup that is not a step inside
+    one: 32 paired playouts of the search's move and the next 3, read 8 turns on, then 96 fresh
+    ones of the best other against the search's, which it replaces if the gain exceeds max(0.005,
+    one standard error). check_forward evaluates the playouts in the net's place, as
+    graph_az_selfplay's `forward`, at most 128 positions a call. Reads only what
     the decider may know (encode_graph; the search copies out the public state, its own cards
-    and its own belief), so the true Game can be passed. Keeps per-player counters and scratch:
+    and its own belief; playouts deal the hidden cards afresh from that belief), so the true Game can be passed. Keeps per-player counters and scratch:
     one per thread. ValueError for bad settings or a net that does not read encode_graph (one of
     another feature version); with legacy_features a version 1 net is accepted and given the
     version 1 features of each position."""
@@ -491,7 +496,8 @@ class GraphPlayer:
                  c_scale: float = 0.1, early_stop: bool = False, max_simulations: int = 0,
                  extend_ratio: float = 0.3, plan: bool = False, plan_candidates: int = 6,
                  plan_screen: int = 32, plan_confirm: int = 128, plan_turns: int = 8,
-                 plan_z: float = 2.0, plan_min_gain: float = 0.01) -> None: ...
+                 plan_z: float = 2.0, plan_min_gain: float = 0.01, check: bool = False,
+                 check_forward: Callable[[npt.NDArray[np.float16]], tuple] | None = None) -> None: ...
     def last_search(self) -> dict:
         """The latest searched decision: "action", "simulations", "evaluations", "root_value"
         (the net's own value of the root) and "root", a list of dicts, one per legal move:
@@ -499,14 +505,15 @@ class GraphPlayer:
         P(win) for the decider) and "policy" (the improved policy); "plan" is None, or for a
         setup placement the planner reviewed a dict: "action" (the move played), "challenger",
         "overridden", "gain" and "std_error" (P(win)), "samples", "evaluations" (not in the
-        search's). ValueError before any."""
+        search's); "check" likewise for a move the move check reviewed. ValueError before any."""
     def choose(self, game: Game, rng: int = 0) -> tuple[int, int]:
         """(type, arg) for game's decider; rng seeds the search or the sampled move (forced
         decisions are returned without a forward pass). ValueError unless a player is to act
         in a 2-player game."""
     def stats(self) -> dict[str, float]:
-        """"decisions", "searched", "simulations", "evaluations" (the planner's included),
-        "planned" and "overrides" (the planner's), "seconds" so far."""
+        """"decisions", "searched", "simulations", "evaluations" (the planner's and the
+        check's included), "planned" and "overrides" (the planner's), "reviewed" and "replaced"
+        (the check's), "seconds" so far."""
 
 def graph_rollout(nets: list[GraphNet], lineup: npt.ArrayLike, first_seed: int = 1,
                   standard_board: bool = False, seed: int = 0, threads: int = 1,

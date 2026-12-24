@@ -85,6 +85,10 @@ Player specs:
                                    placements: pk=6 candidates, pn=32 screening and pc=128
                                    confirming playouts, pt=8 turns played after the setup,
                                    gate pz=2 standard errors and pmin=0.01 P(win).
+                                   check=1: the move check (selfplay/move_check.h) reviews
+                                   the moves after the setup by playouts; evals and ms per
+                                   decision then include them. Their positions go to the
+                                   evaluation server when the match runs one.
                                    A net of graph feature version 1 is given version 1
                                    features, so old and new nets can meet
   theirs:<load_player spec>        e.g. theirs:greedy, theirs:checkpoint:weights/catan.safetensors,
@@ -180,7 +184,7 @@ class OurGraph:
     side = "ours"
     # Spec keys. Any other is an error: a match must not run without an option its label names.
     KEYS = frozenset("""sims sample dets c temp opp leaf values chance backend root m gscale cvisit
-        cscale stop cap close setup plan pk pn pc pt pz pmin""".split())
+        cscale stop cap close setup plan pk pn pc pt pz pmin check""".split())
 
     def __init__(self, ce, spec: str):
         path, _, query = spec.partition("?")
@@ -214,6 +218,12 @@ class OurGraph:
             plan_candidates=int(kv.get("pk", 6)), plan_screen=int(kv.get("pn", 32)),
             plan_confirm=int(kv.get("pc", 128)), plan_turns=int(kv.get("pt", 8)),
             plan_z=float(kv.get("pz", 2)), plan_min_gain=float(kv.get("pmin", 0.01)), **old)
+        if kv.get("check", "0") == "1":
+            opts["check"] = True
+            if _SERVER:
+                from eval_server import RemoteEvaluator
+                ev = RemoteEvaluator(_SERVER, str(p.resolve()), ce.GRAPH_INPUT_SIZE, net.mask_size)
+                opts["check_forward"] = lambda x: ev(x, None, len(x))
         self.player = ce.GraphPlayer(net, simulations=self.sims, **opts)
         setup = int(kv.get("setup", 0))
         opts["max_simulations"] = 0
@@ -531,6 +541,9 @@ def _search_deltas(by_seat: dict, stats0: dict, a_seat: int) -> dict:
         if now is not None and before is not None:
             out[f"searched_{k}"] = int(now["searched"] - before["searched"])
             out[f"evals_{k}"] = int(now["evaluations"] - before["evaluations"])
+            if now.get("reviewed", 0) > before.get("reviewed", 0):     # the move check
+                out[f"reviewed_{k}"] = int(now["reviewed"] - before["reviewed"])
+                out[f"replaced_{k}"] = int(now["replaced"] - before["replaced"])
     return out
 
 
@@ -544,19 +557,26 @@ class _RefShim:
 # ---- running a match --------------------------------------------------------------------------
 
 _CTX: Context | None = None
+_SERVER: str | None = None      # the evaluation server's address, in a worker of a match with one
 _INIT_ERROR: str | None = None
 
 
 def servable(*specs: str | None) -> bool:
     """Whether a match gains from the shared evaluation server: some search or luck net of theirs
-    asks for small batches, and no opening player, whose rollouts already fill large ones."""
+    asks for small batches, and no opening player, whose rollouts already fill large ones; or a
+    player of ours runs the move check."""
+    if any(s.startswith("ours:") and "check=1" in s.partition("?")[2].split("&") for s in specs if s):
+        return True
     theirs = [s for s in specs if s and s.startswith("theirs:")]
     return any("search:" in s or s is specs[-1] for s in theirs) and not any(
         s.startswith(("theirs:opening", "theirs:full")) for s in theirs)
 
 
 def _use_server(address: str):
-    """Their nets, wherever their code loads one from now on, evaluate on the server."""
+    """Their nets, wherever their code loads one from now on, evaluate on the server; so do our
+    move checks."""
+    global _SERVER
+    _SERVER = address
     from catan import engine as E
     from catan import search as S
 

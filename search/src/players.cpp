@@ -33,6 +33,8 @@ PlayerStats& PlayerStats::operator+=(const PlayerStats& o) {
     evaluations += o.evaluations;
     planned += o.planned;
     overrides += o.overrides;
+    reviewed += o.reviewed;
+    replaced += o.replaced;
     seconds += o.seconds;
     return *this;
 }
@@ -91,6 +93,13 @@ SearchPlayer::SearchPlayer(unique_ptr<ObsEvaluator> owned, const PositionEvaluat
     planner_ = make_unique<OpeningPlanner>(owned_ ? *owned_ : *evaluator, opening);
 }
 
+void SearchPlayer::set_review(MoveReview* review) {
+    if (review && search_.config().simulations < 2) {
+        throw invalid_argument("SearchPlayer: a move review needs at least 2 simulations");
+    }
+    review_ = review;
+}
+
 Action SearchPlayer::choose(const Board&, const GameState&, const Decision&, uint64_t) {
     needs_belief("SearchPlayer");
 }
@@ -99,7 +108,7 @@ Action SearchPlayer::choose_with_belief(const Board& board, const GameState& sta
                                         const BeliefState& belief, const Decision& d,
                                         uint64_t rng) {
     ++stats_.decisions;
-    reviewed_ = false;
+    reviewed_ = checked_ = false;
     if (d.n_legal == 1) return nth_legal(d.mask, d.phase, 0);
     const auto t0 = chrono::steady_clock::now();
     last_ = search_.run(board, state, belief, d, rng);
@@ -114,6 +123,14 @@ Action SearchPlayer::choose_with_belief(const Board& board, const GameState& sta
         stats_.overrides += plan_.overridden;
         stats_.evaluations += plan_.evaluations;
         a = plan_.action;
+    }
+    checked_ = review_ && review_->applies(board, d);
+    if (checked_) {
+        check_ = review_->review(board, state, belief, d, last_, rng);
+        ++stats_.reviewed;
+        stats_.replaced += check_.overridden;
+        stats_.evaluations += check_.evaluations;
+        a = check_.action;
     }
     stats_.seconds += since(t0);
     return a;
