@@ -96,6 +96,10 @@ def test_engines_stay_in_lockstep(net_path, a, b):
         r = H.play_game(ctx, 7, side, check=True)
         assert r["winner_seat"] in (0, 1) or r["capped"]
         assert r["draws"][0] > 20  # dice were forced in both
+        turn, kind, mean, drawn, var = np.array(r["trace"]).T
+        assert (np.diff(turn) >= 0).all() and set(kind) <= {0, 1, 2}
+        assert abs((drawn - mean).sum() - r["luck_a"]) < 1e-4 * len(turn)
+        assert abs(var.sum() / 4 - r["pred_var"]) < 1e-6 * len(turn)
 
 
 def test_our_graph_spec_search_options(net_path):

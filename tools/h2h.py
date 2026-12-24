@@ -37,6 +37,9 @@ score is score_A - luck_A / 2 (V is in [-1, 1], the score in [0, 1]). Each term 
 given the past (it is drawn from exactly p), so the adjustment is unbiased for any V; a better
 V removes more of the variance the dice cause. pred_var (sum of the events' predicted
 variances / 4) checks calibration: mean(luck^2/4) should be close to mean(pred_var).
+"trace" lists these events as [turn, kind (0 roll, 1 dev draw, 2 steal), mean, f(drawn), variance]:
+the players' decisions between two events changed V by the later mean minus the earlier f(drawn).
+With the final +-1 these changes sum to 2 x adjusted score - 1: where in the game it was won.
 
 Hidden information. In 1v1 every resource transfer is seen by both players (a steal's card by
 thief and victim), so hands are public; hidden are the dev cards in a hand (their types; how
@@ -345,6 +348,7 @@ def play_game(ctx: Context, board: int, side: int, check: bool = False) -> dict:
     draws = [0, 0, 0]
     rolls = []
     luck = pred_var = 0.0
+    trace = []
     think = [0.0, 0.0]
     decisions = [0, 0]
     events: dict[int, list] = {0: [], 1: []}   # public dev history per seat (their VP belief)
@@ -462,7 +466,10 @@ def play_game(ctx: Context, board: int, side: int, check: bool = False) -> dict:
                 mean = float(probs @ f)
                 hit = int(np.flatnonzero(codes == outcome)[0])
                 luck += float(f[hit] - mean)
-                pred_var += float(probs @ (f - mean) ** 2) / 4
+                var = float(probs @ (f - mean) ** 2)
+                pred_var += var / 4
+                trace.append([g.turn, chance_kind(a), round(mean, 4), round(float(f[hit]), 4),
+                              round(var, 6)])
         elif len(codes):
             raise RuntimeError(f"board {board}: their action {a} has chance, ours none")
         if outcome is None:
@@ -492,6 +499,7 @@ def play_game(ctx: Context, board: int, side: int, check: bool = False) -> dict:
     return {"board": board, "side": side, "a_seat": a_seat, "winner_seat": w,
             "capped": bool(g.capped), "score_a": score, "vp_a": vp[a_seat], "vp_b": vp[1 - a_seat],
             "turns": g.turn, "actions": g.actions, "luck_a": luck, "pred_var": pred_var,
+            "trace": trace,
             "think_a": think[a_seat], "think_b": think[1 - a_seat],
             "decisions_a": decisions[a_seat], "decisions_b": decisions[1 - a_seat],
             "seconds": time.perf_counter() - t_game, "draws": draws, "rolls": rolls,
