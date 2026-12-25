@@ -3,6 +3,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -225,6 +226,64 @@ TEST_CASE("playouts by search are the ones described", "[playout]") {
     require_by_hand(ev, f, o);
 }
 
+// `net` in single precision behind the BatchForward of served_evaluator.h.
+BatchForward forward_of(const GraphNet& net, const GraphEvaluator& ev, atomic<int64_t>& rows) {
+    return [&](const uint16_t* in, int n, float* logits, float* win) {
+        rows += n;
+        const size_t width = ev.input_bytes() / sizeof(float);
+        vector<float> x(width * static_cast<size_t>(n));
+        for (size_t i = 0; i < x.size(); ++i) x[i] = half_to_float(in[i]);
+        GraphNet::Scratch scratch;
+        net.forward(x.data(), n, logits, win, scratch);
+        for (int i = 0; i < n; ++i) win[i] = 1 / (1 + exp(-win[i]));
+    };
+}
+
+TEST_CASE("equal positions share a row, and the split between CPU and forward is by sample",
+          "[playout]") {
+    const GraphNet net = graph_net(9);
+    const GraphEvaluator ev(net);
+    const Fixture f;
+    PlayoutOptions o;
+    o.samples = 40;
+    o.horizons = {2};
+    o.to_end = false;
+    o.batch = 80;
+    const PlayoutResults cpu = run_playouts(ev, f.jobs, o);
+    int64_t asked = 0;
+    for (const int32_t e : cpu.evaluations) asked += e;
+    CHECK(cpu.rows < asked * 9 / 10);
+    o.batch = 1;  // nothing to share a row with
+    const PlayoutResults alone = run_playouts(ev, f.jobs, o);
+    CHECK(alone.rows == asked);
+    REQUIRE(alone.result == cpu.result);
+    REQUIRE(alone.evaluations == cpu.evaluations);
+
+    o.batch = 30;
+    atomic<int64_t> none{0}, some{0};
+    o.forward = forward_of(net, ev, none);
+    const PlayoutResults served = run_playouts(ev, f.jobs, o);
+    CHECK(none == served.rows);
+    for (const int first : {0, 7}) {
+        o.first_sample = first;
+        some = 0;
+        o.forward = forward_of(net, ev, some);
+        o.local_sixteenths = 5;
+        o.local_threads = 2;
+        const PlayoutResults split = run_playouts(ev, f.jobs, o);
+        CHECK(some > 0);
+        CHECK(some < split.rows);
+        o.local_sixteenths = 0;
+        const PlayoutResults all = run_playouts(ev, f.jobs, o);
+        o.forward = nullptr;
+        const PlayoutResults here = run_playouts(ev, f.jobs, o);
+        for (size_t i = 0; i < split.result.size(); ++i) {
+            const bool local = (static_cast<size_t>(first) + i % 40) % 16 < 5;
+            REQUIRE(split.result[i] == (local ? here : all).result[i]);
+        }
+    }
+}
+
 TEST_CASE("a served forward gives the same playouts, and its failure is reported", "[playout]") {
     const GraphNet net = graph_net(5);
     const GraphEvaluator ev(net);
@@ -283,6 +342,8 @@ TEST_CASE("bad playout options are refused", "[playout]") {
     refused([](auto& o, auto&) { o.samples = 0; });
     refused([](auto& o, auto&) { o.first_sample = -1; });
     refused([](auto& o, auto&) { o.batch = 0; });
+    refused([](auto& o, auto&) { o.local_sixteenths = 16; });
+    refused([](auto& o, auto&) { o.local_threads = 0; });
     refused([](auto& o, auto&) { o.horizons = {3, 1}; });
     refused([](auto& o, auto&) { o.to_end = false; });
     refused([](auto& o, auto&) { o.search.simulations = -1; });

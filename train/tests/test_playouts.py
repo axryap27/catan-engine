@@ -38,7 +38,8 @@ def test_shapes_and_common_random_numbers(nets):
     assert r["result"].shape == r["evaluations"].shape == (3, 6) and r["value"].shape == (3, 6, 2)
     assert set(np.unique(r["result"])) <= {0, 0.5, 1}
     assert ((r["value"] >= 0) & (r["value"] <= 1)).all()
-    for k in r:
+    assert 0 < r["rows"] < r["evaluations"].sum()  # the equal jobs share rows
+    for k in r.keys() - {"rows"}:
         np.testing.assert_array_equal(r[k][0], r[k][1])
     late = ce.graph_playouts(nets[1], [g], [[a]], [5], samples=3, first_sample=3, horizons=[0, 4])
     np.testing.assert_array_equal(late["value"][0], r["value"][0, 3:])

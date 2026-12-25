@@ -480,7 +480,8 @@ class GraphPlayer:
     one: 32 paired playouts of the search's move and the next 3, read 8 turns on, then 96 fresh
     ones of the best other against the search's, which it replaces if the gain exceeds max(0.005,
     one standard error). check_forward evaluates the playouts in the net's place, as
-    graph_az_selfplay's `forward`, at most 128 positions a call. Reads only what
+    graph_az_selfplay's `forward`, at most 128 positions a call; the first check_local
+    of every 16 playouts then still run on the CPU, beside it. Reads only what
     the decider may know (encode_graph; the search copies out the public state, its own cards
     and its own belief; playouts deal the hidden cards afresh from that belief), so the true Game can be passed. Keeps per-player counters and scratch:
     one per thread. ValueError for bad settings or a net that does not read encode_graph (one of
@@ -497,7 +498,8 @@ class GraphPlayer:
                  extend_ratio: float = 0.3, plan: bool = False, plan_candidates: int = 6,
                  plan_screen: int = 32, plan_confirm: int = 128, plan_turns: int = 8,
                  plan_z: float = 2.0, plan_min_gain: float = 0.01, check: bool = False,
-                 check_forward: Callable[[npt.NDArray[np.float16]], tuple] | None = None) -> None: ...
+                 check_forward: Callable[[npt.NDArray[np.float16]], tuple] | None = None,
+                 check_local: int = 0) -> None: ...
     def last_search(self) -> dict:
         """The latest searched decision: "action", "simulations", "evaluations", "root_value"
         (the net's own value of the root) and "root", a list of dicts, one per legal move:
@@ -513,7 +515,8 @@ class GraphPlayer:
     def stats(self) -> dict[str, float]:
         """"decisions", "searched", "simulations", "evaluations" (the planner's and the
         check's included), "planned" and "overrides" (the planner's), "reviewed" and "replaced"
-        (the check's), "seconds" so far."""
+        and "review_rows" (the check's; its forward passes, where equal positions share one, while
+        "evaluations" counts each), "seconds" so far."""
 
 def graph_rollout(nets: list[GraphNet], lineup: npt.ArrayLike, first_seed: int = 1,
                   standard_board: bool = False, seed: int = 0, threads: int = 1,
@@ -567,7 +570,8 @@ def graph_playouts(net: GraphNet, games: Sequence[Game],
     Returns float32 "result" (J, samples): 1 if games[j]'s decider won, 0 lost, 0.5 at a cap;
     float32 "value" (J, samples, len(horizons)): the net's P(win) for that seat at the first
     choice whose turn is >= the game's turn + horizon, or the result if the playout ended before;
-    int32 "evaluations" (J, samples), forward passes. to_end=False stops at the last horizon.
+    int32 "evaluations" (J, samples), positions evaluated; "rows", the forward passes run for them
+    (playouts of a thread at equal inputs share one). to_end=False stops at the last horizon.
     With record > 0 also, for the first `record` samples, the net's input where the first horizon was
     read: float16 "input" (J, record, GRAPH_INPUT_SIZE) and uint8 "input_mine" (J, record), 1 if the
     decider there is games[j]'s, 0 if the other seat, 255 if the playout had ended (input 0)."""

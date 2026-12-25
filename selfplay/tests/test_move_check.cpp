@@ -278,6 +278,7 @@ TEST_CASE("bad move check settings are refused", "[check]") {
     refused([](auto& c) { c.min_gain = NAN; });
     refused([](auto& c) { c.batch = 0; });
     refused([](auto& c) { c.max_batch = 0; });
+    refused([](auto& c) { c.local_sixteenths = -1; });
     MoveCheck check(ev, {});
     SearchPlayer raw(ev, sims(0));
     REQUIRE_THROWS_AS(raw.set_review(&check), invalid_argument);

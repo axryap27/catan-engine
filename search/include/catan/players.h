@@ -26,6 +26,7 @@ struct PlayerStats {
     int64_t overrides = 0;    // ... whose searched move it replaced
     int64_t reviewed = 0;     // decisions given to a MoveReview
     int64_t replaced = 0;     // ... whose searched move it replaced
+    int64_t review_rows = 0;  // ... forward passes run (evaluations counts equal positions too)
     double seconds = 0;       // wall time spent on the searched decisions
 
     PlayerStats& operator+=(const PlayerStats& o);
@@ -64,7 +65,8 @@ struct ReviewedMove {
     double gain = 0;      // the challenger's estimated gain in P(win); 0 if none was compared
     double std_error = 0;
     int samples = 0;      // playouts
-    int evaluations = 0;  // network forward passes
+    int evaluations = 0;  // positions the network was asked about
+    int64_t rows = 0;     // forward passes run for them (equal positions share one)
 };
 
 class MoveReview {

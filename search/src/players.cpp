@@ -35,6 +35,7 @@ PlayerStats& PlayerStats::operator+=(const PlayerStats& o) {
     overrides += o.overrides;
     reviewed += o.reviewed;
     replaced += o.replaced;
+    review_rows += o.review_rows;
     seconds += o.seconds;
     return *this;
 }
@@ -130,6 +131,7 @@ Action SearchPlayer::choose_with_belief(const Board& board, const GameState& sta
         ++stats_.reviewed;
         stats_.replaced += check_.overridden;
         stats_.evaluations += check_.evaluations;
+        stats_.review_rows += check_.rows;
         a = check_.action;
     }
     stats_.seconds += since(t0);

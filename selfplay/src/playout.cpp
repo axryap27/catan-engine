@@ -12,7 +12,9 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
+#include <unordered_map>
 
 #include "catan/batch_rollout.h"
 #include "catan/chance.h"
@@ -38,6 +40,7 @@ struct Slot {
     size_t next_horizon = 0;
     int evaluations = 0;
     uint64_t searches = 0;
+    size_t row = 0;  // where this round's forward pass has its (first) position
     unique_ptr<Search> search;  // null: the network's top moves
 };
 
@@ -53,10 +56,10 @@ void resolve(const Board& board, GameState& s, BeliefState& b, Decision& d, uint
 class Worker {
 public:
     Worker(const PositionEvaluator& net, const PositionEvaluator& served,
-           const vector<PlayoutJob>& jobs, const PlayoutOptions& options, atomic<int64_t>& next,
-           PlayoutResults& out)
-        : net_(net), served_(served), jobs_(jobs), options_(options), next_(next), out_(out),
-          slots_(static_cast<size_t>(options.batch)) {
+           const vector<PlayoutJob>& jobs, const PlayoutOptions& options, bool local,
+           atomic<int64_t>& next, PlayoutResults& out)
+        : net_(net), served_(served), jobs_(jobs), options_(options), local_(local), next_(next),
+          out_(out), slots_(static_cast<size_t>(options.batch)) {
         if (options.search.simulations >= 2) {
             for (Slot& s : slots_) s.search = make_unique<Search>(net, options.search);
         }
@@ -70,12 +73,22 @@ public:
         }
     }
 
+    int64_t rows() const { return rows_; }
+
 private:
+    // Whether playout i is this worker's group's (local_sixteenths).
+    bool mine(int64_t i) const {
+        const int64_t sample = options_.first_sample + i % options_.samples;
+        return !options_.forward || local_ == (sample % 16 < options_.local_sixteenths);
+    }
+
     bool load(Slot& s) {
-        const int64_t i = next_.fetch_add(1);
         const auto samples = static_cast<int64_t>(options_.samples);
+        const int64_t total = static_cast<int64_t>(jobs_.size()) * samples;
+        int64_t i = next_.fetch_add(1);
+        while (i < total && !mine(i)) i = next_.fetch_add(1);
         s.index = -1;
-        if (i >= static_cast<int64_t>(jobs_.size()) * samples) return false;
+        if (i >= total) return false;
         s.index = i;
         s.job = &jobs_[static_cast<size_t>(i / samples)];
         s.key = random_u64(random_u64(options_.seed, PLAYOUT_STREAM, s.job->stream), 0,
@@ -157,37 +170,42 @@ private:
     bool round() {
         const size_t bytes = net_.input_bytes();
         const auto width = static_cast<size_t>(MASK_SIZE);
+        size_t most = 0;
+        for (const Slot& s : slots_) {
+            if (s.index >= 0) most += s.search ? s.search->requests().size() : 1;
+        }
+        if (most == 0) return false;
+        inputs_.resize(most * bytes);
         size_t rows = 0;
-        for (const Slot& s : slots_) {
-            if (s.index >= 0) rows += s.search ? s.search->requests().size() : 1;
-        }
-        if (rows == 0) return false;
-        inputs_.resize(rows * bytes);
-        logits_.resize(rows * width);
-        values_.resize(rows);
-        size_t j = 0;
-        for (const Slot& s : slots_) {
-            if (s.index < 0) continue;
-            if (s.search) {
-                for (const EvalPosition& p : s.search->requests()) {
-                    net_.encode_input(p, inputs_.data() + bytes * j++);
-                }
-            } else {
-                net_.encode_input({s.job->board, &s.state, &s.belief, s.decision.player},
-                                  inputs_.data() + bytes * j++);
-            }
-        }
-        served_.forward(inputs_.data(), static_cast<int>(rows), nullptr, logits_.data(),
-                        values_.data(), scratch_);
-        j = 0;
+        seen_.clear();
         for (Slot& s : slots_) {
             if (s.index < 0) continue;
-            const float* logits = logits_.data() + width * j;
-            const float* values = values_.data() + j;
+            s.row = rows;
+            if (s.search) {
+                for (const EvalPosition& p : s.search->requests()) {
+                    net_.encode_input(p, inputs_.data() + bytes * rows++);
+                }
+            } else {
+                uint8_t* input = inputs_.data() + bytes * rows;
+                net_.encode_input({s.job->board, &s.state, &s.belief, s.decision.player}, input);
+                const string_view key(reinterpret_cast<const char*>(input), bytes);
+                const auto [it, fresh] = seen_.try_emplace(key, rows);
+                s.row = it->second;
+                rows += fresh;
+            }
+        }
+        rows_ += static_cast<int64_t>(rows);
+        logits_.resize(rows * width);
+        values_.resize(rows);
+        served_.forward(inputs_.data(), static_cast<int>(rows), nullptr, logits_.data(),
+                        values_.data(), scratch_);
+        for (Slot& s : slots_) {
+            if (s.index < 0) continue;
+            const float* logits = logits_.data() + width * s.row;
+            const float* values = values_.data() + s.row;
             Action a;
             double win;
             if (s.search) {
-                j += s.search->requests().size();
                 s.search->answer(logits, values);
                 if (!s.search->done()) continue;
                 const SearchResult& r = s.search->result();
@@ -195,8 +213,7 @@ private:
                 a = r.action;
                 win = r.root_value;
             } else {
-                if (options_.record > 0) record(s, inputs_.data() + bytes * j);
-                ++j;
+                if (options_.record > 0) record(s, inputs_.data() + bytes * s.row);
                 ++s.evaluations;
                 encode_mask(s.decision, mask_);
                 a = top_move(logits, mask_.data(), s.decision.phase);
@@ -216,12 +233,15 @@ private:
     const PositionEvaluator& served_;
     const vector<PlayoutJob>& jobs_;
     const PlayoutOptions& options_;
+    bool local_;
     atomic<int64_t>& next_;
     PlayoutResults& out_;
     vector<Slot> slots_;
     EvalScratch scratch_;
     MaskBuffer mask_{};
     vector<uint8_t> inputs_;
+    unordered_map<string_view, size_t> seen_;  // this round's inputs -> row (keys into inputs_)
+    int64_t rows_ = 0;
     vector<float> logits_;
     vector<float> values_;
 };
@@ -233,6 +253,10 @@ void check(const PositionEvaluator& net, const vector<PlayoutJob>& jobs,
     }
     if (o.threads < 1 || o.batch < 1 || o.max_batch < 1) {
         throw invalid_argument("run_playouts: threads, batch and max_batch must be >= 1");
+    }
+    if (o.local_sixteenths < 0 || o.local_sixteenths > 15 || o.local_threads < 1) {
+        throw invalid_argument(
+            "run_playouts: local_sixteenths must be 0 .. 15, local_threads >= 1");
     }
     if (!net.has_value()) throw invalid_argument("run_playouts: needs a value head");
     if (!is_sorted(o.horizons.begin(), o.horizons.end()) ||
@@ -289,26 +313,32 @@ PlayoutResults run_playouts(const PositionEvaluator& net, const vector<PlayoutJo
     out.input_mine.resize(recorded, NONE);
     if (total == 0) return out;
 
-    atomic<int64_t> next{0};
+    atomic<int64_t> next{0}, local_next{0};
     optional<ServedEvaluator> served;
     if (options.forward) served.emplace(net, options.max_batch);
     exception_ptr error;
     mutex lock;
-    const auto work = [&] {
+    const auto work = [&](bool local) {
         try {
-            Worker(net, served ? static_cast<const PositionEvaluator&>(*served) : net, jobs,
-                   options, next, out)
-                .run();
+            Worker w(net, served && !local ? static_cast<const PositionEvaluator&>(*served) : net,
+                     jobs, options, local, local ? local_next : next, out);
+            w.run();
+            const lock_guard<mutex> g(lock);
+            out.rows += w.rows();
         } catch (...) {
             const lock_guard<mutex> g(lock);
             if (!error) error = current_exception();
             next.store(static_cast<int64_t>(total));
+            local_next.store(static_cast<int64_t>(total));
         }
-        if (served) served->worker_done();
+        if (served && !local) served->worker_done();
     };
     vector<thread> pool;
     if (served) {
-        for (int t = 0; t < options.threads; ++t) pool.emplace_back(work);
+        for (int t = 0; t < options.threads; ++t) pool.emplace_back(work, false);
+        if (options.local_sixteenths > 0) {
+            for (int t = 0; t < options.local_threads; ++t) pool.emplace_back(work, true);
+        }
         exception_ptr failure;  // the forward's own error, rather than the workers' echo of it
         try {
             served->serve(options.forward, options.threads);
@@ -318,8 +348,8 @@ PlayoutResults run_playouts(const PositionEvaluator& net, const vector<PlayoutJo
         for (thread& t : pool) t.join();
         if (failure) rethrow_exception(failure);
     } else {
-        for (int t = 1; t < options.threads; ++t) pool.emplace_back(work);
-        work();
+        for (int t = 1; t < options.threads; ++t) pool.emplace_back(work, false);
+        work(false);
         for (thread& t : pool) t.join();
     }
     if (error) rethrow_exception(error);

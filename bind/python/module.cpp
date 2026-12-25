@@ -906,7 +906,8 @@ public:
                 const string& root, int gumbel_m, double gumbel_scale, double c_visit, double c_scale,
                 bool early_stop, int max_simulations, double extend_ratio, bool plan,
                 int plan_candidates, int plan_screen, int plan_confirm, int plan_turns,
-                double plan_z, double plan_min_gain, bool check, py::object check_forward)
+                double plan_z, double plan_min_gain, bool check, py::object check_forward,
+                int check_local)
         : net_(std::move(net)), eval_(make_eval(*net_, legacy_features)) {
         if (simulations < 0) throw py::value_error("GraphPlayer: simulations must be >= 0");
         if (plan && simulations < 2) {
@@ -966,6 +967,7 @@ public:
                 search_ = make_unique<SearchPlayer>(*eval_, c, o);
                 if (check) {
                     MoveCheckConfig m;
+                    m.local_sixteenths = check_local;
                     check_forward_ = std::move(check_forward);
                     if (!check_forward_.is_none()) {
                         m.forward = catan_bind::batch_forward(
@@ -1068,6 +1070,7 @@ public:
         d["overrides"] = s.overrides;
         d["reviewed"] = s.reviewed;
         d["replaced"] = s.replaced;
+        d["review_rows"] = s.review_rows;
         d["seconds"] = s.seconds;
         return d;
     }
@@ -1148,6 +1151,7 @@ py::dict graph_playouts(const shared_ptr<GraphNet>& net, const vector<const Game
     out["result"] = result;
     out["value"] = value;
     out["evaluations"] = evaluations;
+    out["rows"] = r.rows;
     if (record > 0) {
         out["input"] = py::array(py::dtype("float16"),
                                  vector<py::ssize_t>{shape[0], record, GRAPH_INPUT_SIZE},
@@ -1172,7 +1176,7 @@ void bind_graph_player(py::module_& m) {
         .def(py::init<shared_ptr<GraphNet>, int, bool, int, double, double, const string&,
                       const string&, const string&, const string&, bool, const string&,
                       int, double, double, double, bool, int, double, bool, int, int, int, int,
-                      double, double, bool, py::object>(),
+                      double, double, bool, py::object, int>(),
              py::arg("net"), py::arg("simulations") = 0, py::arg("sample") = false,
              py::arg("determinizations") = 8, py::arg("c_puct") = 0.05,
              py::arg("temperature") = 0.0, py::arg("opponents") = "network",
@@ -1185,7 +1189,7 @@ void bind_graph_player(py::module_& m) {
              py::arg("plan_screen") = 32, py::arg("plan_confirm") = 128,
              py::arg("plan_turns") = 8, py::arg("plan_z") = 2.0,
              py::arg("plan_min_gain") = 0.01, py::arg("check") = false,
-             py::arg("check_forward") = py::none())
+             py::arg("check_forward") = py::none(), py::arg("check_local") = 0)
         .def("last_search", &GraphPlayer::last_search)
         .def("choose", &GraphPlayer::choose, py::arg("game"), py::arg("rng") = 0)
         .def("stats", &GraphPlayer::stats);

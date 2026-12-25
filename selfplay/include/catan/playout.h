@@ -64,12 +64,22 @@ struct PlayoutOptions {
     // for it, called on run_playouts' own thread.
     BatchForward forward;
     int max_batch = 1024;
+    // With `forward`: of every 16 consecutive samples, the first this many are evaluated by the
+    // network itself on `local_threads` more threads (CPU and GPU together). By sample number, so
+    // the moves of one decision stay paired within one of the two and the split never depends on
+    // timing. 0 .. 15.
+    int local_sixteenths = 0;
+    int local_threads = 1;
 };
 
 struct PlayoutResults {
     std::vector<float> result;        // jobs x samples
     std::vector<float> value;         // jobs x samples x horizons
-    std::vector<int32_t> evaluations;  // jobs x samples: network forward passes
+    std::vector<int32_t> evaluations;  // jobs x samples: positions the network was asked about
+    // Rows of forward passes run for them. Playouts of one thread that wait on the same input
+    // (common until the first roll, where only hidden cards differ) share its row, so this is
+    // smaller, and depends on threads and batch.
+    int64_t rows = 0;
     // jobs x record: half-float inputs (input_bytes() / 4 each), and who decided there: 1 the
     // job's seat, 0 its opponent, NONE if the playout ended before (the input is then 0).
     std::vector<uint16_t> input;

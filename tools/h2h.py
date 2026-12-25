@@ -88,7 +88,8 @@ Player specs:
                                    check=1: the move check (selfplay/move_check.h) reviews
                                    the moves after the setup by playouts; evals and ms per
                                    decision then include them. Their positions go to the
-                                   evaluation server when the match runs one.
+                                   evaluation server when the match runs one, but for a
+                                   fixed share (CHECK_LOCAL) that stays on the CPU.
                                    A net of graph feature version 1 is given version 1
                                    features, so old and new nets can meet
   theirs:<load_player spec>        e.g. theirs:greedy, theirs:checkpoint:weights/catan.safetensors,
@@ -127,6 +128,7 @@ LUCK_DEFAULT = "theirs:weights/catan.safetensors"
 STREAM_CHANCE = 40      # + kind (0 roll, 1 dev draw, 2 steal): the shared chance stream
 STREAM_PLAYER = 50      # + side: our players' rng
 STREAM_THEIRS = 60      # + side: their views' determinization / rng
+CHECK_LOCAL = 8         # of 16 of a move check's playouts, those run on the CPU beside the server
 
 
 # ---- the two engines --------------------------------------------------------------------------
@@ -224,6 +226,7 @@ class OurGraph:
                 from eval_server import RemoteEvaluator
                 ev = RemoteEvaluator(_SERVER, str(p.resolve()), ce.GRAPH_INPUT_SIZE, net.mask_size)
                 opts["check_forward"] = lambda x: ev(x, None, len(x))
+                opts["check_local"] = CHECK_LOCAL
         self.player = ce.GraphPlayer(net, simulations=self.sims, **opts)
         setup = int(kv.get("setup", 0))
         opts["max_simulations"] = 0
@@ -544,6 +547,7 @@ def _search_deltas(by_seat: dict, stats0: dict, a_seat: int) -> dict:
             if now.get("reviewed", 0) > before.get("reviewed", 0):     # the move check
                 out[f"reviewed_{k}"] = int(now["reviewed"] - before["reviewed"])
                 out[f"replaced_{k}"] = int(now["replaced"] - before["replaced"])
+                out[f"review_rows_{k}"] = int(now["review_rows"] - before["review_rows"])
     return out
 
 

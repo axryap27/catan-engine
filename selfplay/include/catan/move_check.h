@@ -38,6 +38,7 @@ struct MoveCheckConfig {
     int batch = 128;          // playouts run at once: no effect on the result
     BatchForward forward;     // as PlayoutOptions': evaluates in the network's place
     int max_batch = 128;
+    int local_sixteenths = 0;  // as PlayoutOptions': the share of the CPU beside `forward`
 };
 
 class MoveCheck final : public MoveReview {
