@@ -504,6 +504,9 @@ def test_move_checks_on_the_evaluation_server(net_path, tmp_path):
     assert all("error" not in r for r in rows) and "unused" not in log[-1]
     assert all(r["reviewed_a"] > 0 and r["evals_a"] > 100 * r["reviewed_a"] for r in rows)
     assert all(0 < r["review_rows_a"] < r["evals_a"] for r in rows)
+    rows = H.run_match(f"{a}&stop=1&cap=16&setup=16", "ours:greedy", [31], str(tmp_path / "d.jsonl"), workers=2,
+                       luck=None, log=log.append)      # a second player for the setup, on the same server
+    assert len(rows) == 2 and all("error" not in r and r["reviewed_a"] > 0 for r in rows)
 
 
 def test_a_version_1_net_plays_a_version_2_net(net_path, tmp_path):
