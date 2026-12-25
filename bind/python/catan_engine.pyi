@@ -148,6 +148,21 @@ class Game:
 
     def __init__(self, seed: int, standard_board: bool = False,
                  auto_chance: bool = True, variant: str = "standard") -> None: ...
+    @staticmethod
+    def from_position(board: dict, state: dict, dice: dict, seed: int = 0,
+                      variant: str = "dcog1v1") -> "Game":
+        """A game that starts at a given position, e.g. one followed on another server
+        (tools/ladder.py); auto_chance is off. `board` as board() ("hex_type", "token",
+        "port_type", "ports", of which only the edge is read), `dice` as dice_state(), `state` as
+        state_dict(): "vertex", "roads", "road_len", "hands", "dev_held", "dev_bought_this_turn",
+        "dev_played_by", "vp_at_turn_end", "longest_road_holder", "largest_army_holder",
+        "current_player", "phase", "turn", "actions", "setup_step", "dice", "robber",
+        "played_dev_this_turn", "free_roads", "traded_for", "pending_discard"; what follows from
+        these (bank, counts, public VP, the deck) is computed. 2-player variants only, whose hands
+        both players know; `dev_held` of a seat whose cards you cannot see may be any cards that
+        could be there: no player reads it. ValueError for a position inside a move (STEAL,
+        YOP_PICK, MONOPOLY_PICK, EXCHANGE_RECV), a finished game, or one that breaks a rule of
+        invariant_violation or belief_violation."""
     @property
     def seed(self) -> int: ...
     @property
@@ -196,7 +211,8 @@ class Game:
         PublicState fields by name ("vertex" [(owner, is_city) | None] * 54, "roads" [[edge]]
         per seat, "hand_size", "public_vp", "road_len", "pieces_left", "robber",
         "longest_road_holder", ... ) and HiddenState's "hands", "dev_held", "dev_deck",
-        "dev_bought_this_turn"."""
+        "dev_bought_this_turn", and the public part of the belief ("dev_played_by",
+        "vp_at_turn_end")."""
     def robber_protected(self, player: int) -> bool:
         """The friendly robber spares this seat now (public VP below the threshold)."""
     @property
@@ -481,7 +497,7 @@ class GraphPlayer:
     ones of the best other against the search's, which it replaces if the gain exceeds max(0.005,
     one standard error). check_forward evaluates the playouts in the net's place, as
     graph_az_selfplay's `forward`, at most 128 positions a call; the first check_local
-    of every 16 playouts then still run on the CPU, beside it. Reads only what
+    of every 16 playouts then still run on the CPU, beside it. check_threads splits its playouts over threads. Reads only what
     the decider may know (encode_graph; the search copies out the public state, its own cards
     and its own belief; playouts deal the hidden cards afresh from that belief), so the true Game can be passed. Keeps per-player counters and scratch:
     one per thread. ValueError for bad settings or a net that does not read encode_graph (one of
@@ -499,7 +515,7 @@ class GraphPlayer:
                  plan_screen: int = 32, plan_confirm: int = 128, plan_turns: int = 8,
                  plan_z: float = 2.0, plan_min_gain: float = 0.01, check: bool = False,
                  check_forward: Callable[[npt.NDArray[np.float16]], tuple] | None = None,
-                 check_local: int = 0) -> None: ...
+                 check_local: int = 0, check_threads: int = 1) -> None: ...
     def last_search(self) -> dict:
         """The latest searched decision: "action", "simulations", "evaluations", "root_value"
         (the net's own value of the root) and "root", a list of dicts, one per legal move:

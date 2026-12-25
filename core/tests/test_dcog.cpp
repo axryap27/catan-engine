@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <set>
+#include <stdexcept>
 #include <vector>
 
 #include "catan/action.h"
@@ -727,4 +728,37 @@ TEST_CASE("dcog: the variant block enters the hash only when in use") {
     s.pub.actions = 0;
     CHECK(state_hash(s) == h);
     CHECK(state_hash(initial_state(standard_board(Variant::DCOG_1V1))) != h);
+}
+
+TEST_CASE("dcog: a board from its layout", "[dcog]") {
+    for (uint64_t seed = 1; seed <= 20; ++seed) {
+        const Board want = random_board(seed, Variant::DCOG_1V1);
+        array<uint8_t, NUM_PORTS> edges;
+        for (int p = 0; p < NUM_PORTS; ++p) edges[p] = want.ports[p].edge;
+        const Board got = board_from_layout(want.hex_type, want.token, edges, want.port_type,
+                                            Variant::DCOG_1V1);
+        CHECK(got.desert_hex == want.desert_hex);
+        CHECK(got.vertex_port == want.vertex_port);
+        CHECK(got.hexes_for_roll == want.hexes_for_roll);
+        CHECK(got.rules.vp_to_win == 15);
+
+        const auto refused = [&](auto change) {
+            auto hexes = want.hex_type;
+            auto token = want.token;
+            auto e = edges;
+            change(hexes, token, e);
+            CHECK_THROWS_AS(
+                board_from_layout(hexes, token, e, want.port_type, Variant::DCOG_1V1),
+                invalid_argument);
+        };
+        const int land = want.desert_hex == 0 ? 1 : 0;
+        refused([&](auto& h, auto&, auto&) { h[want.desert_hex] = HexType::ORE; });
+        refused([&](auto&, auto& t, auto&) { t[want.desert_hex] = 8; });
+        refused([&](auto&, auto& t, auto&) { t[land] = 7; });
+        refused([&](auto&, auto& t, auto&) {
+            for (int h = 0; h < NUM_HEXES; ++h) t[h] = t[h] ? 6 : 0;
+        });
+        refused([&](auto&, auto&, auto& e) { e[1] = e[0]; });
+        refused([&](auto&, auto&, auto& e) { e[0] = NUM_EDGES; });
+    }
 }

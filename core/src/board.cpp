@@ -1,5 +1,7 @@
 #include "catan/board.h"
 
+#include <algorithm>
+#include <stdexcept>
 #include <utility>
 
 #include "catan/rng.h"
@@ -156,6 +158,46 @@ void rotate_ports(Board& board, int offset) {
         board.ports[p] = topo.coast[(topo.port_slot_coast[p] + offset) % NUM_COAST];
     }
     finalize(board);
+}
+
+Board board_from_layout(const array<HexType, NUM_HEXES>& hex_type,
+                        const array<uint8_t, NUM_HEXES>& token,
+                        const array<uint8_t, NUM_PORTS>& port_edge,
+                        const array<PortType, NUM_PORTS>& port_type, Variant variant) {
+    Board board{};
+    board.rules = rules_of(variant);
+    int deserts = 0;
+    array<int, 13> count{};
+    for (int h = 0; h < NUM_HEXES; ++h) {
+        const bool desert = hex_type[h] == HexType::DESERT;
+        const uint8_t t = token[h];
+        deserts += desert;
+        if (hex_type[h] > HexType::DESERT) throw invalid_argument("board: no such hex type");
+        if (desert ? t != 0 : t < 2 || t > 12 || t == 7) {
+            throw invalid_argument("board: a token does not fit its hex");
+        }
+        // hexes_for_roll has two places per number.
+        if (!desert && ++count[t] > 2) throw invalid_argument("board: a token is used 3 times");
+    }
+    if (deserts != 1) throw invalid_argument("board: needs exactly one desert");
+    board.hex_type = hex_type;
+    board.token = token;
+
+    const auto& coast = topology().coast;
+    VertexSet used = 0;
+    for (int p = 0; p < NUM_PORTS; ++p) {
+        const auto* slot = find_if(coast.begin(), coast.end(),
+                                   [&](const PortSlot& s) { return s.edge == port_edge[p]; });
+        if (slot == coast.end()) throw invalid_argument("board: a harbor is not on the coast");
+        if (port_type[p] > PortType::GENERIC) throw invalid_argument("board: no such harbor type");
+        const VertexSet ends = (VertexSet{1} << slot->v0) | (VertexSet{1} << slot->v1);
+        if ((used & ends) != 0) throw invalid_argument("board: two harbors share a vertex");
+        used |= ends;
+        board.ports[p] = *slot;
+        board.port_type[p] = port_type[p];
+    }
+    finalize(board);
+    return board;
 }
 
 GameState initial_state(const Board& board) {

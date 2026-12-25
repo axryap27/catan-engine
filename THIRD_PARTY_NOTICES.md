@@ -5,7 +5,7 @@
 - **Source:** https://github.com/jvstokes/catan
 - **Licence:** MIT, Copyright (c) 2026 Jackson Stokes. The full text is [below](#licence-text).
 
-Five files in this repository copy or adapt its code.
+Six files in this repository copy or adapt its code.
 
 ### `train/catan_rl/mlx_net/kernels.py`
 
@@ -34,6 +34,12 @@ From `engine/catan.cpp`:
 ### `train/catan_rl/mlx_net/az.py`
 
 `lambda_returns` and `improved_policy`, adapted from `td_targets` and `policy_targets` in `catan/azero.py`.
+
+### `tools/ladder_sim.py`
+
+The stand-in site's view and event format, its relabelled and turned boards, and its answers follow `Synth` and `FakeServer` in `tests/test_dcog.py`, rewritten over our engine.
+
+`tools/ladder.py` contains none of their code: it imports `catan/dcog.py` from a separate clone.
 
 ### Methods, reimplemented
 

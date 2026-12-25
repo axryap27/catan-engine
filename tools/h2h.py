@@ -90,6 +90,8 @@ Player specs:
                                    decision then include them. Their positions go to the
                                    evaluation server when the match runs one, but for a
                                    fixed share (CHECK_LOCAL) that stays on the CPU.
+                                   threads=N: CPU threads for its playouts (one game at a
+                                   time: tools/ladder.py).
                                    A net of graph feature version 1 is given version 1
                                    features, so old and new nets can meet
   theirs:<load_player spec>        e.g. theirs:greedy, theirs:checkpoint:weights/catan.safetensors,
@@ -186,7 +188,7 @@ class OurGraph:
     side = "ours"
     # Spec keys. Any other is an error: a match must not run without an option its label names.
     KEYS = frozenset("""sims sample dets c temp opp leaf values chance backend root m gscale cvisit
-        cscale stop cap close setup plan pk pn pc pt pz pmin check""".split())
+        cscale stop cap close setup plan pk pn pc pt pz pmin check threads""".split())
 
     def __init__(self, ce, spec: str):
         path, _, query = spec.partition("?")
@@ -222,6 +224,7 @@ class OurGraph:
             plan_z=float(kv.get("pz", 2)), plan_min_gain=float(kv.get("pmin", 0.01)), **old)
         if kv.get("check", "0") == "1":
             opts["check"] = True
+            opts["check_threads"] = int(kv.get("threads", 1))
             if _SERVER:
                 from eval_server import RemoteEvaluator
                 ev = RemoteEvaluator(_SERVER, str(p.resolve()), ce.GRAPH_INPUT_SIZE, net.mask_size)

@@ -262,6 +262,29 @@ TEST_CASE("whole games: the check reviews moves after the setup and nothing else
     CHECK(checked.stats().evaluations > plain.stats().evaluations);
 }
 
+TEST_CASE("the move check does not depend on its threads", "[check]") {
+    const GraphNet net = graph_net(3);  // the portable backend is bit-exact in any batch
+    const GraphEvaluator ev(net);
+    const Board board = random_board(5, Variant::DCOG_1V1);
+    MoveCheckConfig c = loose();
+    MoveCheck one(ev, c);
+    c.threads = 3;
+    MoveCheck three(ev, c);
+    Search search(ev, sims(12));
+    int n = 0;
+    for (const Point& p : points(board, 5, 7)) {
+        if (!one.applies(board, p.d)) continue;
+        const SearchResult r = search.run(board, p.state, p.belief, p.d, 1);
+        const ReviewedMove a = one.review(board, p.state, p.belief, p.d, r, 9);
+        const ReviewedMove b = three.review(board, p.state, p.belief, p.d, r, 9);
+        CHECK(same(a.action, b.action));
+        CHECK(a.gain == b.gain);
+        CHECK(a.evaluations == b.evaluations);
+        ++n;
+    }
+    CHECK(n > 5);
+}
+
 TEST_CASE("bad move check settings are refused", "[check]") {
     const GraphNet net = graph_net(6);
     const GraphEvaluator ev(net);
@@ -278,6 +301,7 @@ TEST_CASE("bad move check settings are refused", "[check]") {
     refused([](auto& c) { c.min_gain = NAN; });
     refused([](auto& c) { c.batch = 0; });
     refused([](auto& c) { c.max_batch = 0; });
+    refused([](auto& c) { c.threads = 0; });
     refused([](auto& c) { c.local_sixteenths = -1; });
     MoveCheck check(ev, {});
     SearchPlayer raw(ev, sims(0));

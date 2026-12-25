@@ -38,6 +38,8 @@ struct MoveCheckConfig {
     int batch = 128;          // playouts run at once: no effect on the result
     BatchForward forward;     // as PlayoutOptions': evaluates in the network's place
     int max_batch = 128;
+    int threads = 1;           // that run the playouts, `batch` each: for one game at a time. The
+                               // result can differ in near-ties (batch composition under BLAS)
     int local_sixteenths = 0;  // as PlayoutOptions': the share of the CPU beside `forward`
 };
 

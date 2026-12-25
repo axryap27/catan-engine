@@ -46,6 +46,14 @@ Board random_board(uint64_t seed, Variant variant);
 // refreshes the derived lookups. offset 0 is the printed frame.
 void rotate_ports(Board& board, int offset);
 
+// A given layout, e.g. of a game played elsewhere: hex types, tokens (0 on the desert), and harbor i
+// of port_type[i] on coastal edge port_edge[i]. std::invalid_argument unless it has one desert, a
+// token of 2..12 but 7 on every other hex, none more than twice, and harbors that share no vertex.
+Board board_from_layout(const std::array<HexType, NUM_HEXES>& hex_type,
+                        const std::array<uint8_t, NUM_HEXES>& token,
+                        const std::array<uint8_t, NUM_PORTS>& port_edge,
+                        const std::array<PortType, NUM_PORTS>& port_type, Variant variant);
+
 // Fresh game on this board under its rules (the robber starts on the desert).
 GameState initial_state(const Board& board);
 

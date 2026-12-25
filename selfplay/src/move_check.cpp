@@ -23,6 +23,7 @@ MoveCheck::MoveCheck(const PositionEvaluator& evaluator, const MoveCheckConfig& 
     if (config.batch < 1 || config.max_batch < 1) {
         throw invalid_argument("MoveCheck: batch and max_batch must be >= 1");
     }
+    if (config.threads < 1) throw invalid_argument("MoveCheck: threads must be >= 1");
     if (config.local_sixteenths < 0 || config.local_sixteenths > 15) {
         throw invalid_argument("MoveCheck: local_sixteenths must be 0 .. 15");
     }
@@ -59,13 +60,15 @@ ReviewedMove MoveCheck::review(const Board& board, const GameState& state,
     o.forward = config_.forward;
     o.max_batch = config_.max_batch;
     o.local_sixteenths = config_.local_sixteenths;
+    o.threads = config_.threads;
     // Paired playouts of `actions`; their results, moves x samples.
     const auto play = [&](const vector<Action>& actions, int first, int samples) {
         vector<PlayoutJob> jobs;
         for (const Action a : actions) jobs.push_back({&board, state, belief, d.player, {a}, 0});
         o.first_sample = first;
         o.samples = samples;
-        o.batch = min(config_.batch, static_cast<int>(jobs.size()) * samples);
+        const int playouts = static_cast<int>(jobs.size()) * samples;
+        o.batch = min(config_.batch, (playouts + o.threads - 1) / o.threads);
         const PlayoutResults r = run_playouts(eval_, jobs, o);
         out.samples += static_cast<int>(r.result.size());
         for (const int32_t e : r.evaluations) out.evaluations += e;

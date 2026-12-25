@@ -414,6 +414,38 @@ This needs MLX and `CATAN_THEIRS`, as for distillation. Without `sims` the raw n
 - **Luck-adjusted score:** at every chance event, a reference value network (by default the other project's published one) scores each possible outcome. The difference between the drawn outcome and the average is subtracted from the result. This is unbiased whatever the reference network, and usually has less variance than the raw score.
 - **Intervals:** Wilson for win rates, and a bootstrap over board pairs for scores.
 
+### Playing on catan.dcog.com: `ladder.py`
+
+A client that lets a 1v1 player play guest games on catan.dcog.com. **It is offline by default.** The site's terms ask for permission before an automated client connects, so `play` refuses to open a connection unless it gets both `--live` and a permission file, which you write by hand after the site has said yes. It has never been run against the real site.
+
+```bash
+# Offline: whole games against a stand-in site inside the process.
+.venv/bin/python tools/ladder.py rehearse --games 2 --player 'ours:<net>.bin?sims=2048&stop=1&cap=4096&setup=8192&backend=blas&check=1&threads=4'
+.venv/bin/python tools/ladder.py summary --rehearsal
+
+# Online, only after the site's approval (caffeinate keeps a Mac awake):
+caffeinate -i .venv/bin/python tools/ladder.py play --live --games 1
+.venv/bin/python tools/ladder.py summary
+```
+
+The permission file is `runs/ladder/permission.json`. All keys are required, unknown keys are refused, and the limits are enforced:
+
+```json
+{"site": "catan.dcog.com", "approved_by": "<who said yes>", "approved_on": "YYYY-MM-DD",
+ "how": "<where the approval can be found>", "max_games": 20, "max_games_per_day": 5,
+ "min_seconds_between_requests": 1}
+```
+
+It needs `CATAN_THEIRS` (it imports the other project's site client, `catan/dcog.py`) and a `catan_engine` with `Game.from_position`.
+
+- **Hidden cards:** at every decision the client rebuilds our `Game` from what the site has shown: the board, our cards and the public moves. The opponent's development cards and the deck in it are placeholders that no player reads. If the site hides what the opponent discards, the opponent's hand becomes an estimate, and those decisions are counted as `guessed_hands`.
+- **Manners:** a User-Agent that says it is a bot (your address only with `--contact`), one game at a time, at least 1 s between requests, `Retry-After` honoured, growing pauses after errors. It stops at once on a 401 or 403.
+- **Stopping:** Ctrl-C once, or `touch runs/ladder/STOP`, stops after the current game. A second Ctrl-C leaves at once.
+- **Resuming:** after a crash or a sleep, run the same command. The site names the running game, and the saved responses restore its history. The client never resigns. If it cannot go on, it says so, with the time left before the site's idle timeout.
+- **Records:** `runs/ladder/live/games/<id>/` holds every response, each decision with the search's evaluation, and the result. `summary` prints games, wins and a Wilson interval.
+
+`tools/ladder_sim.py` is the stand-in site, built from the other project's client and its tests. What the real site does beyond those is unknown.
+
 ### Checks against the jvstokes/catan engine
 
 ```bash
@@ -581,6 +613,7 @@ cmake --preset python && cmake --build --preset python && ctest --preset python 
 | Fuzz (`test_fuzz`) | Invariants after every step, legal moves against an independent reference implementation, replay determinism. `CATAN_FUZZ_GAMES` sets the number of games (default 30) |
 | Golden replays | Whole games and encodings are pinned by hash, so any change in play or layout shows up |
 | Leak tests | Redealing hidden cards changes neither the encodings nor the search |
+| Site client (`test_ladder`) | Rebuilt games equal the stand-in site's true game at every decision; every failure, stop and permission rule. Fails if a socket is opened |
 | Parity | C++ and MLX networks against PyTorch; fused Metal kernels against plain MLX |
 | Thread independence | The same matches, rollouts and self-play for any thread count |
 

@@ -10,11 +10,14 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -23,6 +26,7 @@
 #include "catan/belief.h"
 #include "catan/board.h"
 #include "catan/chance.h"
+#include "catan/invariants.h"
 #include "catan/encode.h"
 #include "catan/evaluator.h"
 #include "catan/graph_encode.h"
@@ -432,7 +436,221 @@ py::dict game_state_dict(const Game& g) {
     d["dev_held"] = dev_held;
     d["dev_deck"] = ints(hid.dev_deck);
     d["dev_bought_this_turn"] = ints(hid.dev_bought_this_turn);
+    vector<vector<int>> played_by;
+    for (int p = 0; p < NUM_PLAYERS; ++p) played_by.push_back(ints(g.belief.dev_played_by[p]));
+    d["dev_played_by"] = played_by;
+    d["vp_at_turn_end"] = ints(g.belief.vp_at_turn_end);
     return d;
+}
+
+// ---- Game from a position ----------------------------------------------------------------------
+
+// d[key] as a C++ value; ValueError naming the key if it is missing or of another type.
+template <class T>
+T field(const py::dict& d, const char* key) {
+    if (!d.contains(key)) throw py::value_error(string("from_position: missing '") + key + "'");
+    try {
+        return py::cast<T>(d[key]);
+    } catch (const py::cast_error&) {
+        throw py::value_error(string("from_position: bad value for '") + key + "'");
+    }
+}
+
+// An integer in [0, 255], and exactly N of them.
+uint8_t byte_of(int64_t v, const char* key) {
+    if (v < 0 || v > 255) throw py::value_error(string("from_position: '") + key + "' out of range");
+    return static_cast<uint8_t>(v);
+}
+template <size_t N>
+array<uint8_t, N> bytes_of(const vector<int64_t>& v, const char* key) {
+    if (v.size() != N) {
+        throw py::value_error(string("from_position: '") + key + "' needs " + to_string(N) +
+                              " entries");
+    }
+    array<uint8_t, N> out;
+    for (size_t i = 0; i < N; ++i) out[i] = byte_of(v[i], key);
+    return out;
+}
+template <size_t N>
+array<uint8_t, N> byte_field(const py::dict& d, const char* key) {
+    return bytes_of<N>(field<vector<int64_t>>(d, key), key);
+}
+uint8_t byte_field(const py::dict& d, const char* key) {
+    return byte_of(field<int64_t>(d, key), key);
+}
+uint8_t seat_field(const py::dict& d, const char* key) {
+    const auto v = field<optional<int64_t>>(d, key);
+    return v ? byte_of(*v, key) : NONE;
+}
+
+// See catan_engine.pyi. Counts that follow from others (bank, hand sizes, pieces, public VP, the
+// deck, ...) are computed, not read; invariant_violation and belief_violation judge the result.
+Game game_from_position(const py::dict& b, const py::dict& d, const py::dict& dice, uint64_t seed,
+                        const string& variant) {
+    Game g(seed, false, false, variant_arg(variant));
+    const int n = g.board.rules.num_players;
+    if (n != 2) throw py::value_error("from_position: only for 2-player variants");
+
+    array<HexType, NUM_HEXES> hex_type;
+    array<PortType, NUM_PORTS> port_type;
+    array<uint8_t, NUM_PORTS> port_edge;
+    const auto hexes = byte_field<NUM_HEXES>(b, "hex_type");
+    const auto kinds = byte_field<NUM_PORTS>(b, "port_type");
+    const auto ports = field<vector<vector<int64_t>>>(b, "ports");
+    if (ports.size() != NUM_PORTS) throw py::value_error("from_position: 'ports' needs 9 entries");
+    for (int h = 0; h < NUM_HEXES; ++h) hex_type[h] = static_cast<HexType>(hexes[h]);
+    for (int p = 0; p < NUM_PORTS; ++p) {
+        if (ports[p].empty()) throw py::value_error("from_position: a harbor without an edge");
+        port_type[p] = static_cast<PortType>(kinds[p]);
+        port_edge[p] = byte_of(ports[p][0], "ports");
+    }
+    try {
+        g.board = board_from_layout(hex_type, byte_field<NUM_HEXES>(b, "token"), port_edge,
+                                    port_type, g.variant);
+    } catch (const invalid_argument& e) {
+        throw py::value_error(string("from_position: ") + e.what());
+    }
+
+    g.state = initial_state(g.board);
+    g.belief = initial_belief();
+    PublicState& pub = g.state.pub;
+    HiddenState& hid = g.state.hid;
+
+    const auto vertex = field<vector<optional<pair<int64_t, bool>>>>(d, "vertex");
+    const auto roads = field<vector<vector<int64_t>>>(d, "roads");
+    const auto hands = field<vector<vector<int64_t>>>(d, "hands");
+    const auto held = field<vector<vector<int64_t>>>(d, "dev_held");
+    const auto played = field<vector<vector<int64_t>>>(d, "dev_played_by");
+    const auto vp_end = field<vector<int64_t>>(d, "vp_at_turn_end");
+    const auto road_len = field<vector<int64_t>>(d, "road_len");
+    const auto owed = field<vector<int64_t>>(d, "pending_discard");
+    const auto seats = static_cast<size_t>(n);
+    if (vertex.size() != NUM_VERTICES) {
+        throw py::value_error("from_position: 'vertex' needs 54 entries");
+    }
+    if (min({roads.size(), hands.size(), held.size(), played.size(), vp_end.size(),
+             road_len.size(), owed.size()}) < seats) {
+        throw py::value_error("from_position: a per-seat entry has fewer than 2 seats");
+    }
+
+    const auto take = [](uint8_t& from, int k, const char* what) {
+        if (from < k) throw py::value_error(string("from_position: too many ") + what);
+        from = static_cast<uint8_t>(from - k);
+    };
+    pub.longest_road_holder = seat_field(d, "longest_road_holder");
+    pub.largest_army_holder = seat_field(d, "largest_army_holder");
+    for (int v = 0; v < NUM_VERTICES; ++v) {
+        if (!vertex[v]) continue;
+        const auto [owner, city] = *vertex[v];
+        if (owner < 0 || owner >= n) throw py::value_error("from_position: a building of no seat");
+        const auto p = static_cast<uint8_t>(owner);
+        pub.vertex[v] = city ? make_city(p) : make_settlement(p);
+        take(pub.pieces_left[p][city ? PIECE_CITY : PIECE_SETTLEMENT], 1, "buildings");
+        pub.public_vp[p] = static_cast<uint8_t>(pub.public_vp[p] + (city ? 2 : 1));
+    }
+    for (int p = 0; p < n; ++p) {
+        for (const int64_t e : roads[p]) {
+            if (e < 0 || e >= NUM_EDGES || edge_set_has(pub.roads[p], static_cast<int>(e))) {
+                throw py::value_error("from_position: a road on no edge, or twice");
+            }
+            edge_set_add(pub.roads[p], static_cast<int>(e));
+            take(pub.pieces_left[p][PIECE_ROAD], 1, "roads");
+        }
+        hid.hands[p] = bytes_of<NUM_RES>(hands[p], "hands");
+        hid.dev_held[p] = bytes_of<NUM_DEV>(held[p], "dev_held");
+        const auto out = bytes_of<NUM_DEV>(played[p], "dev_played_by");
+        int cards = 0, devs = 0;
+        for (int r = 0; r < NUM_RES; ++r) {
+            take(pub.bank[r], hid.hands[p][r], "cards of a resource");
+            cards += hid.hands[p][r];
+        }
+        for (int c = 0; c < NUM_DEV; ++c) {
+            take(hid.dev_deck[c], hid.dev_held[p][c] + out[c], "development cards of a type");
+            take(pub.dev_deck_remaining, hid.dev_held[p][c] + out[c], "development cards");
+            devs += hid.dev_held[p][c];
+            g.belief.dev_played[c] = static_cast<uint8_t>(g.belief.dev_played[c] + out[c]);
+        }
+        g.belief.dev_played_by[p] = out;
+        g.belief.vp_at_turn_end[p] = byte_of(vp_end[p], "vp_at_turn_end");
+        // Every card that enters or leaves a hand is seen by both players (graph_encode.h).
+        for (auto& row : g.belief.hand) row[p].known = hid.hands[p];
+        pub.hand_size[p] = static_cast<uint8_t>(cards);
+        pub.dev_count[p] = static_cast<uint8_t>(devs);
+        pub.knights_played[p] = out[idx(DevCard::KNIGHT)];
+        pub.road_len[p] = byte_of(road_len[p], "road_len");
+        pub.pending_discard[p] = byte_of(owed[p], "pending_discard");
+        pub.public_vp[p] = static_cast<uint8_t>(pub.public_vp[p] +
+                                                (pub.longest_road_holder == p ? 2 : 0) +
+                                                (pub.largest_army_holder == p ? 2 : 0));
+    }
+    hid.dev_bought_this_turn = byte_field<NUM_DEV>(d, "dev_bought_this_turn");
+    for (const uint8_t c : hid.dev_bought_this_turn) {
+        g.belief.bought_this_turn = static_cast<uint8_t>(g.belief.bought_this_turn + c);
+    }
+
+    pub.phase = field<Phase>(d, "phase");
+    switch (pub.phase) {
+        case Phase::SETUP:
+        case Phase::ROLL:
+        case Phase::DISCARD:
+        case Phase::MOVE_ROBBER:
+        case Phase::MAIN:
+        case Phase::ROAD_BUILDING: break;
+        default: throw py::value_error("from_position: a position must be at the start of a move");
+    }
+    pub.current_player = byte_field(d, "current_player");
+    const auto turn = field<int64_t>(d, "turn"), actions = field<int64_t>(d, "actions");
+    if (turn < 0 || turn > 65535 || actions < 0 || actions > 65535) {
+        throw py::value_error("from_position: 'turn' or 'actions' out of range");
+    }
+    pub.turn = static_cast<uint16_t>(turn);
+    pub.actions = static_cast<uint16_t>(actions);
+    pub.ply = pub.actions;
+    pub.setup_step = byte_field(d, "setup_step");
+    pub.dice = byte_field(d, "dice");
+    pub.robber_hex = byte_field(d, "robber");
+    pub.played_dev_this_turn = byte_field(d, "played_dev_this_turn");
+    pub.free_roads = byte_field(d, "free_roads");
+    pub.traded_for = byte_field(d, "traded_for");
+
+    BalancedDice& bd = pub.balanced;
+    bd.left = byte_field<11>(dice, "left");
+    const auto recent = field<vector<int64_t>>(dice, "recent");
+    if (recent.size() > bd.recent.size()) {
+        throw py::value_error("from_position: 'recent' has more than 5 rolls");
+    }
+    bd.n_recent = static_cast<uint8_t>(recent.size());
+    for (size_t i = 0; i < recent.size(); ++i) bd.recent[i] = byte_of(recent[i], "recent");
+    const auto sevens = field<vector<int64_t>>(dice, "sevens");
+    if (sevens.size() < seats) throw py::value_error("from_position: 'sevens' needs 2 seats");
+    for (int p = 0; p < n; ++p) bd.sevens[p] = byte_of(sevens[p], "sevens");
+    bd.streak_seat = seat_field(dice, "streak_seat");
+    bd.streak = byte_field(dice, "streak");
+    for (const int64_t p : field<vector<int64_t>>(dice, "rolled")) {
+        bd.rolled = static_cast<uint8_t>(bd.rolled | (1u << seat_arg(p, "rolled")));
+    }
+
+    if (pub.phase == Phase::SETUP && pub.setup_step % 2 == 1) {
+        // setup_decision relies on the settlement this road starts from.
+        const Topology& topo = topology();
+        bool found = false;
+        for (int v = 0; v < NUM_VERTICES; ++v) {
+            if (pub.current_player >= n || pub.vertex[v] != make_settlement(pub.current_player)) {
+                continue;
+            }
+            const EdgeSet &inc = topo.vertex_edge_mask[v], &own = pub.roads[pub.current_player];
+            found = found || ((inc[0] & own[0]) | (inc[1] & own[1])) == 0;
+        }
+        if (!found) throw py::value_error("from_position: no settlement to start a setup road from");
+    }
+    if (const char* why = invariant_violation(g.board, g.state)) {
+        throw py::value_error(string("from_position: ") + why);
+    }
+    if (const char* why = belief_violation(g.board, g.belief, g.state)) {
+        throw py::value_error(string("from_position: ") + why);
+    }
+    g.decision = next_decision(g.board, g.state);
+    return g;
 }
 
 vector<int> game_traded_for(const Game& g) {
@@ -870,6 +1088,9 @@ void bind_game(py::module_& m) {
              py::arg("player"))
         .def("board", game_board)
         // acting
+        .def_static("from_position", game_from_position, py::arg("board"), py::arg("state"),
+                    py::arg("dice"), py::arg("seed") = 0, py::arg("variant") = "dcog1v1")
+
         .def("legal_actions", game_legal_actions)
         .def("is_legal", &Game::legal, py::arg("type"), py::arg("arg") = 0)
         .def("step", game_step, py::arg("type"), py::arg("arg") = 0)
@@ -907,7 +1128,7 @@ public:
                 bool early_stop, int max_simulations, double extend_ratio, bool plan,
                 int plan_candidates, int plan_screen, int plan_confirm, int plan_turns,
                 double plan_z, double plan_min_gain, bool check, py::object check_forward,
-                int check_local)
+                int check_local, int check_threads)
         : net_(std::move(net)), eval_(make_eval(*net_, legacy_features)) {
         if (simulations < 0) throw py::value_error("GraphPlayer: simulations must be >= 0");
         if (plan && simulations < 2) {
@@ -968,6 +1189,7 @@ public:
                 if (check) {
                     MoveCheckConfig m;
                     m.local_sixteenths = check_local;
+                    m.threads = check_threads;
                     check_forward_ = std::move(check_forward);
                     if (!check_forward_.is_none()) {
                         m.forward = catan_bind::batch_forward(
@@ -1176,7 +1398,7 @@ void bind_graph_player(py::module_& m) {
         .def(py::init<shared_ptr<GraphNet>, int, bool, int, double, double, const string&,
                       const string&, const string&, const string&, bool, const string&,
                       int, double, double, double, bool, int, double, bool, int, int, int, int,
-                      double, double, bool, py::object, int>(),
+                      double, double, bool, py::object, int, int>(),
              py::arg("net"), py::arg("simulations") = 0, py::arg("sample") = false,
              py::arg("determinizations") = 8, py::arg("c_puct") = 0.05,
              py::arg("temperature") = 0.0, py::arg("opponents") = "network",
@@ -1189,7 +1411,8 @@ void bind_graph_player(py::module_& m) {
              py::arg("plan_screen") = 32, py::arg("plan_confirm") = 128,
              py::arg("plan_turns") = 8, py::arg("plan_z") = 2.0,
              py::arg("plan_min_gain") = 0.01, py::arg("check") = false,
-             py::arg("check_forward") = py::none(), py::arg("check_local") = 0)
+             py::arg("check_forward") = py::none(), py::arg("check_local") = 0,
+             py::arg("check_threads") = 1)
         .def("last_search", &GraphPlayer::last_search)
         .def("choose", &GraphPlayer::choose, py::arg("game"), py::arg("rng") = 0)
         .def("stats", &GraphPlayer::stats);
