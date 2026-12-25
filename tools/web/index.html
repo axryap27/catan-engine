@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="token" content="{{token}}">
+<title>Fifteen</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 2l12 7v14l-12 7L4 23V9z' fill='%231f4e9e'/%3E%3Cpath d='M9 21v-6l7-5 7 5v6z' fill='%23fff'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <h1>Fifteen</h1>
+  <div id="race" aria-label="Victory points"></div>
+  <nav>
+    <button id="open-new">New game</button>
+    <button id="open-saved">Saved games</button>
+    <button id="insight" aria-pressed="false" title="Win chance, the bot's thoughts and hints">Insight</button>
+    <button id="count" aria-pressed="false" title="Show the bot's resource cards, counted from what both players have seen">Count cards</button>
+    <button id="theme"></button>
+  </nav>
+</header>
+<p id="banner" role="alert" hidden></p>
+<main>
+  <section id="stage" aria-label="Board">
+    <svg id="board" viewBox="-535 -478 1070 956" role="group" aria-label="The island"></svg>
+    <div id="dice" hidden></div>
+  </section>
+  <aside>
+    <section id="seats"></section>
+    <section id="bank" aria-label="Bank"></section>
+    <section id="thoughts" aria-label="Insight" hidden></section>
+    <section id="log" aria-label="Turn log" tabindex="0"></section>
+  </aside>
+  <section id="dock" aria-label="Your move">
+    <p id="prompt" role="status"></p>
+    <div id="panel" hidden></div>
+    <div id="hand"></div>
+    <div id="actions"></div>
+    <div id="player" hidden></div>
+  </section>
+</main>
+
+<dialog id="new" aria-labelledby="new-title">
+  <form method="dialog">
+    <h2 id="new-title">New game</h2>
+    <p>First to 15 points wins. Hands above 9 cards discard on a 7, the robber spares anyone below 3 points, and there is no trading between players.</p>
+    <fieldset class="pick" id="mode"><legend>Who plays</legend>
+      <label><input type="radio" name="mode" value="play" checked><span>You against the bot</span></label>
+      <label><input type="radio" name="mode" value="watch"><span>Watch the bot</span></label>
+    </fieldset>
+    <fieldset class="pick stack"><legend>Bot strength</legend>
+      <label><input type="radio" name="strength" value="quick"><span><b>Quick</b> moves at once</span></label>
+      <label><input type="radio" name="strength" value="strong" checked><span><b>Strong</b> searches, then double-checks its move</span></label>
+      <label><input type="radio" name="strength" value="full"><span><b>Full</b> the strongest; opening placements take longer</span></label>
+    </fieldset>
+    <fieldset class="pick" data-mode="play"><legend>You place</legend>
+      <label><input type="radio" name="seat" value="" checked><span>Either</span></label>
+      <label><input type="radio" name="seat" value="0"><span>First</span></label>
+      <label><input type="radio" name="seat" value="1"><span>Second</span></label>
+    </fieldset>
+    <fieldset class="pick" data-mode="watch" hidden><legend>Its opponent</legend>
+      <label><input type="radio" name="opponent" value="same" checked><span>Itself</span></label>
+      <label><input type="radio" name="opponent" value="greedy"><span>Greedy bot</span></label>
+    </fieldset>
+    <label class="field">Board number <input name="seed" inputmode="numeric" autocomplete="off" placeholder="random"></label>
+    <p class="warn" id="replace" hidden>This ends the game in progress. It will not be saved.</p>
+    <p class="warn" id="new-error" role="alert" hidden></p>
+    <div class="row"><button value="cancel" formnovalidate>Cancel</button><button id="start" class="main" value="start">Start game</button></div>
+  </form>
+</dialog>
+
+<dialog id="saved" aria-labelledby="saved-title">
+  <h2 id="saved-title">Saved games</h2>
+  <div id="games"></div>
+  <form method="dialog" class="row"><button>Close</button></form>
+</dialog>
+<noscript>This page needs JavaScript.</noscript>
+<script src="/app.js"></script>
+</body>
+</html>

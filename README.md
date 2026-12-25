@@ -363,6 +363,7 @@ PYTHONPATH=build/python/bind .venv/bin/python tools/reencode_shards.py data/dist
 | `train/evaluate.py` | PyTorch runs, checkpoints and clones, compared on the same boards |
 | `train/paired_match.py` | Paired difference between two `catan_match --csv` files |
 | `tools/h2h.py` | GraphNet players against jvstokes/catan players, or any two of them |
+| `tools/web.py` | Play the 1v1 game against the bot in a browser, watch it, replay games |
 | `tools/eval_server.py` | One GPU process that batches all `h2h.py` workers' evaluations of a jvstokes/catan network |
 | `tools/dcog_diff.py` | Checks the `dcog1v1` rules against the jvstokes/catan engine |
 | `tools/feature_diff.py` | Compares the graph features with the jvstokes/catan encoder |
@@ -445,6 +446,27 @@ It needs `CATAN_THEIRS` (it imports the other project's site client, `catan/dcog
 - **Records:** `runs/ladder/live/games/<id>/` holds every response, each decision with the search's evaluation, and the result. `summary` prints games, wins and a Wilson interval.
 
 `tools/ladder_sim.py` is the stand-in site, built from the other project's client and its tests. What the real site does beyond those is unknown.
+
+### Playing in the browser: `web.py`
+
+```bash
+.venv/bin/python tools/web.py            # then open the address it prints; Ctrl-C stops it
+```
+
+This is the 1v1 game against a GraphNet player (`--net`, by default `runs/h2h/distill2_v2.bin`). It needs a current build of the Python module and runs offline, on this computer only.
+
+| Strength | Player options (`h2h.py`) |
+|---|---|
+| Quick | `sims=64&stop=1` |
+| Strong | `sims=256&check=1` |
+| Full | `sims=2048&stop=1&cap=4096&setup=8192&check=1` |
+
+On an M3 Pro a searched move takes about 0.01 s at quick, 0.14 s at strong and 0.4 s at full (0.7 s, at most 1.1 s, for an opening placement). The page shows the bot's moves at least half a second apart (`--pace`). The move check splits its positions over CPU threads (`--threads`, default 6); running them on the GPU through `eval_server.py` was no faster.
+
+- **Insight** (off at first) shows the bot's chance to win over the game, the moves its last search considered, whether the move check changed its move, and hints for your own move.
+- **Watch** plays the bot against itself or the greedy bot, with pause, single moves and three speeds.
+- **Saved games:** a finished game is saved in `runs/web/games` as its seed, moves and the bot's thoughts, and can be stepped through. An unfinished game lasts as long as the server.
+- **Hidden cards:** the bot does not see your development cards, and the page is not sent the bot's until the game is over. During a game the win chance is therefore the network's estimate from what you can see, and the bot's considered moves leave out unplayed development cards. "Count cards" shows the bot's resources, which both players can work out from what they have seen.
 
 ### Checks against the jvstokes/catan engine
 

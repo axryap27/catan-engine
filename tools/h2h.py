@@ -190,7 +190,8 @@ class OurGraph:
     KEYS = frozenset("""sims sample dets c temp opp leaf values chance backend root m gscale cvisit
         cscale stop cap close setup plan pk pn pc pt pz pmin check threads""".split())
 
-    def __init__(self, ce, spec: str):
+    def __init__(self, ce, spec: str, forward=None):
+        """forward(net): the move check's check_forward, where there is no evaluation server."""
         path, _, query = spec.partition("?")
         kv = dict(x.split("=", 1) for x in query.split("&") if x)
         if unknown := sorted(set(kv) - self.KEYS):
@@ -230,6 +231,8 @@ class OurGraph:
                 ev = RemoteEvaluator(_SERVER, str(p.resolve()), ce.GRAPH_INPUT_SIZE, net.mask_size)
                 opts["check_forward"] = lambda x: ev(x, None, len(x))
                 opts["check_local"] = CHECK_LOCAL
+            elif forward:
+                opts["check_forward"] = forward(net)
         self.player = ce.GraphPlayer(net, simulations=self.sims, **opts)
         setup = int(kv.get("setup", 0))
         opts["max_simulations"] = 0
