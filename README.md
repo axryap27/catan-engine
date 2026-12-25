@@ -539,14 +539,20 @@ These matches use `h2h.py` on `dcog1v1`, and scores are for this project's playe
 | The same, 4.5M more labelled positions | Their network | 400 | 52.0% | 47.6% [44.7, 50.5] |
 | Distilled network + search, 64 simulations | Their network | 200 | 57.0% | 61.7% [56.5, 67.1] |
 | Distilled network + search, 256 simulations | Their network + their search, 256 simulations | 100 | 50.0% | 56.7% [50.8, 62.6] |
+| The same, version 2 features | Their network + their search, 256 simulations | 3500 | 52.6% | 53.0% [51.9, 54.0] |
+| The same + move check (`check=1`) | Their network + their search, 256 simulations | 2500 | 59.0% | 59.5% [58.3, 60.7] |
+| Strongest search, no move check | Their full player | 200 | 49.0% | 49.2% [44.8, 53.6] |
+| **Strongest search + move check** | **Their full player** | **400** | **55.8%** | **54.8% [51.6, 58.1]** |
 
 - The distilled network started from the PPO run (update 2010) and trained for 2 epochs on 8.9M labelled positions, to a held-out KL divergence of 0.055.
 - The raw distilled network is about level with its teacher, and more labels did not help.
 - With search it beats the teacher's raw policy. That is not a like-for-like comparison.
-- The equal-simulation match is short (50 board pairs) and its raw score is even, so it does not establish an advantage.
-- **Beating the other project's full player has not been shown.** That player adds opening and rollout analysis to search.
+- At equal simulations the 100-game match was too short to show an advantage; the 3500-game match shows a small one.
+- **With the move check, this project's player beats the other project's full player:** 223 games to 177. The player, the boards, the number of games and the criterion were fixed beforehand, and the score was read once.
+- "Strongest search" is `sims=2048&stop=1&cap=4096&setup=8192`. With six games running at once, a decision took 0.9 s, against 4.8 s for their full player.
+- The move check evaluates about 17 times as many positions per decision as the 256-simulation search it was added to. Whether it beats a plain search of equal cost has not been tested in games.
 
-These networks used version 1 graph features.
+The first five rows used version 1 graph features, the others version 2.
 
 **The search options**, measured with the distilled network (converted to version 2 features) against the same network at a fixed 64 simulations:
 
