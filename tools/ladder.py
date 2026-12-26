@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Plays our 1v1 player as a guest on catan.dcog.com, one game at a time. OFFLINE unless the site has
-said yes: `play` opens a connection only with --live AND a permission file the user wrote after the
-approval (Permission); without both it refuses before anything is loaded. `rehearse` plays the same
-client against a stand-in site in this process (ladder_sim.py) and needs no permission.
+"""Plays our 1v1 player on catan.dcog.com, one game at a time, as a guest or (--account) for the
+user's own signed-in account. OFFLINE unless the site has said yes: `play` opens a connection only with
+--live AND a permission file the user wrote after the approval (Permission); without both it refuses
+before anything is loaded. `rehearse` plays the same client against a stand-in site in this process
+(ladder_sim.py) and needs no permission.
 
 The site client is jvstokes/catan's (catan/dcog.py, MIT, imported from CATAN_THEIRS, not copied): the
 board map, the public-move tracker, the HTTP client. What is ours:
@@ -12,10 +13,13 @@ board map, the public-move tracker, the HTTP client. What is ours:
 - Ladder: the game loop: refusals, conflicts, outages, resuming, stopping, records. It never resigns.
 - Polite: Retry-After on any answer holds back every later request; the resign path is blocked.
 - Record / summary: every response, decision (with our evaluation) and result, for later analysis.
+- Account play (ladder_account.py): the user signs in themself and puts the session in a private file.
+  Before every game the site must name exactly that account; there is no way back to guest play.
 
 Usage:
   .venv/bin/python tools/ladder.py rehearse --games 2 [--opponent ours:greedy] [--faults 0.05]
   caffeinate -i .venv/bin/python tools/ladder.py play --live --games 1
+  caffeinate -i .venv/bin/python tools/ladder.py play --live --account NAME --games 1
   .venv/bin/python tools/ladder.py summary
 Stop after the current game: Ctrl-C once, or `touch runs/ladder/STOP` (remove it to play again).
 If the client dies in mid-game, run the same command: it takes up the running game.
@@ -45,25 +49,19 @@ import h2h as H  # noqa: E402
 from dcog_bridge import (  # noqa: E402
     P_DISCARD, P_FREE_ROAD, P_MAIN, P_PRE_ROLL, P_ROBBER, P_SETUP_ROAD, P_SETUP_SETTLE, Ours,
     Reference)
+from ladder_account import (  # noqa: E402
+    HOST, SESSION_FILE, SITE, AccountTransport, Refused, SessionFile, SignedOut, Stuck, check_account,
+    ranking)
 from ladder_sim import whole_move  # noqa: E402
 
 RUNS = H.REPO / "runs" / "ladder"
 PLAYER = ("ours:runs/h2h/distill2_v2.bin?sims=2048&stop=1&cap=4096&setup=8192&backend=blas"
           "&check=1&threads=4")
-SITE = "https://catan.dcog.com"
 BOT = "catan-engine-bot/1.0"
 MAX_REFUSED = 5         # refused moves or conflicts at one revision before the client gives up
 POLL = (2.0, 20.0)      # seconds between looks at a game in which it is not our turn: first, most
 RETRY = (30.0, 300.0)   # seconds between tries when the site cannot be reached: first, most
 FULL_DECK = [1, 2, 3, 4, 5, 6, 5, 4, 3, 2, 1]
-
-
-class Refused(PermissionError):
-    """Live play is not allowed."""
-
-
-class Stuck(RuntimeError):
-    """The client cannot go on; the game may still be running on the site."""
 
 
 # ---- permission -------------------------------------------------------------------------------
@@ -79,6 +77,7 @@ class Permission:
     max_games: int          # in all
     max_games_per_day: int
     min_seconds_between_requests: float     # at least 1
+    ranked_account: str | None = None       # the account the site lets this client play ranked games for
 
 
 def read_permission(path: Path) -> Permission:
@@ -90,12 +89,14 @@ def read_permission(path: Path) -> Permission:
         raise Refused(f"no permission file at {path}") from None
     except (OSError, ValueError, TypeError) as e:
         raise Refused(f"the permission file {path} is not valid: {e}") from None
-    if p.site != SITE.removeprefix("https://"):
+    if p.site != HOST:
         raise Refused(f"the permission is for {p.site!r}, not {SITE}")
     for key in ("approved_by", "how"):
         text = getattr(p, key)
         if not isinstance(text, str) or len(text.strip()) < 3 or "<" in text or "..." in text:
             raise Refused(f"the permission file must say {key!r}")
+    if "ranked_account" in d:
+        check_account(p.ranked_account)
     if day > datetime.now():
         raise Refused("the permission is dated in the future")
     for key, least, kinds in (("max_games", 1, int), ("max_games_per_day", 1, int),
@@ -106,11 +107,21 @@ def read_permission(path: Path) -> Permission:
     return p
 
 
-def live_transport(live: bool, permission: Path, cookies: Path):
-    """(transport, Permission): the only place that builds a transport able to reach the site."""
+def live_transport(live: bool, permission: Path, cookies: Path, account: str | None = None,
+                   session: Path | None = None, log=print):
+    """(transport, Permission): the only place that builds a transport able to reach the site. For an
+    account the permission must name it, and the session comes from the user's file."""
     if live is not True:
         raise Refused("live play needs --live")
     p = read_permission(permission)
+    if account is not None:
+        check_account(account)
+        if p.ranked_account is None:
+            raise Refused('the permission covers guest games only: it has no "ranked_account"')
+        if p.ranked_account != account:
+            raise Refused(f"the permission is for ranked games of {p.ranked_account!r}, not {account!r}")
+        file = SessionFile(session or SESSION_FILE, account)
+        return AccountTransport(file, import_dcog().TransportError, log), p
     D = import_dcog()
     cookies.parent.mkdir(parents=True, exist_ok=True)
     cookies.touch(mode=0o600)       # the guest session: what lets a crashed game be resumed
@@ -176,11 +187,32 @@ class Polite:
         return status, data, headers
 
 
+def account_client(D, account: str):
+    """Their client, which plays for one signed-in account instead of refusing it."""
+    class AccountClient(D.DcogClient):
+        def session(self) -> dict:
+            s = self.request("GET", "/api/session")
+            if s.get("idleTimeoutMs"):
+                self.idle_timeout_s = float(s["idleTimeoutMs"]) / 1000.0
+            user = s.get("user")
+            if user is None:
+                raise SignedOut(f"the site says nobody is signed in: the session of account {account!r} "
+                                "has expired, was signed out or is wrong")
+            name = user.get("username") if isinstance(user, dict) else None
+            if not isinstance(name, str):
+                raise SignedOut("the site's answer does not name the account in user.username")
+            if name != account:
+                raise SignedOut(f"the session belongs to another account, not to {account!r}")
+            return s
+    return AccountClient
+
+
 def make_client(transport, *, min_interval: float = 1.0, contact: str | None = None,
-                clock=boot_clock, sleep=time.sleep, log=print):
+                clock=boot_clock, sleep=time.sleep, log=print, account: str | None = None):
     D = import_dcog()
-    client = D.DcogClient(Polite(transport, clock, sleep, log), clock=clock, sleep=sleep, log=log,
-                          min_interval=max(1.0, min_interval))
+    kind = D.DcogClient if account is None else account_client(D, account)
+    client = kind(Polite(transport, clock, sleep, log), clock=clock, sleep=sleep, log=log,
+                  min_interval=max(1.0, min_interval))
     client.user_agent = user_agent(contact)
     return client
 
@@ -424,9 +456,10 @@ def _int(x, default: int = 0) -> int:
 class Record:
     """One game's folder: matches.jsonl.gz (every response that brought news; catan/dcog.py's
     load_matches reads its lines), decisions.jsonl (our moves and evaluations) and, once the game
-    has ended, result.json. Nothing in it identifies the session."""
+    has ended, result.json. Nothing in it identifies the session. account: whose game it is; None
+    is a guest."""
 
-    def __init__(self, root: Path, match_id: str):
+    def __init__(self, root: Path, match_id: str, account: str | None = None):
         if not re.fullmatch(r"[A-Za-z0-9_\-]+", str(match_id)):
             raise Stuck(f"unexpected match id {match_id!r}")
         self.dir = Path(root) / "games" / match_id
@@ -435,8 +468,12 @@ class Record:
         info = self.dir / "game.json"
         self.new = not info.exists()
         if self.new:
-            info.write_text(json.dumps({"id": match_id, "started": time.time()}))
-        self.started = json.loads(info.read_text())["started"]
+            info.write_text(json.dumps({"id": match_id, "started": time.time(), "account": account}))
+        saved = json.loads(info.read_text())
+        self.started = saved["started"]
+        if saved.get("account") != account:
+            raise Stuck(f"game {match_id} was begun by {saved.get('account') or 'a guest'}, "
+                        f"not by {account or 'a guest'}")
 
     def save_match(self, match: dict):
         view = match.get("view") or {}
@@ -481,6 +518,20 @@ def games_started(root: Path) -> list[float]:
     return [json.loads(p.read_text())["started"] for p in Path(root).glob("games/*/game.json")]
 
 
+UNKNOWN = "unknown-"    # + time: a game that was asked for, whose answer never arrived
+
+
+def unfinished_games(root: Path) -> list[dict]:
+    """Our games without a result: id, account, seconds since the site last told us something new."""
+    out = []
+    for p in Path(root).glob("games/*/game.json"):
+        if not p.parent.name.startswith(UNKNOWN) and not (p.parent / "result.json").exists():
+            d = json.loads(p.read_text())
+            out.append({"id": d["id"], "account": d.get("account"),
+                        "age": time.time() - max(f.stat().st_mtime for f in p.parent.iterdir())})
+    return out
+
+
 # ---- the loop ---------------------------------------------------------------------------------
 
 class Stop:
@@ -505,9 +556,10 @@ class Stop:
 
 class Ladder:
     def __init__(self, client, engines: Engines, player, root: Path, *, stop=lambda: False, log=print,
-                 permission: Permission | None = None, label: str = ""):
+                 permission: Permission | None = None, label: str = "", account: str | None = None):
         self.client, self.x, self.player, self.root = client, engines, player, Path(root)
         self.stop, self.log, self.permission, self.label = stop, log, permission, label
+        self.account, self.asked = account, self.root / "starting.json"
         self.follower: Follower | None = None
         self.record: Record | None = None
         self.troubles: Counter = Counter()
@@ -538,19 +590,72 @@ class Ladder:
             return self.patiently("reload the game", lambda: self.client.get_game(match_id))
         except self.x.D.HttpError as e:
             if e.status not in (404, 410):
-                raise Stuck(f"the site refused to show the game: {e}") from e
+                raise self.refused("to show the game", e) from e
+            self.check_signed_in()
             return {"id": match_id, "status": "gone", "view": None}
+
+    def refused(self, what: str, e) -> Stuck:
+        """The site's HttpError as the reason to stop; for an account, a session that is over."""
+        text = f"the site refused {what}: {e}"
+        if 300 <= e.status < 400:
+            text += " (a redirect, which is never followed)"
+        if self.account and (e.status in (401, 403) or 300 <= e.status < 400):
+            text += f"; the session of account {self.account!r} may have expired, or the site refuses us"
+            if e.status != 403:
+                return SignedOut(text)
+        return Stuck(text)
+
+    def check_signed_in(self):
+        """For an account: raises SignedOut unless the session still is that account's. An expired
+        session may be told that its game does not exist."""
+        if self.account:
+            try:
+                self.patiently("check the session", self.client.session)
+            except self.x.D.HttpError as e:
+                raise self.refused("to say who is signed in", e) from e
 
     def open_game(self) -> dict | None:
         """The running game of this session, else a new one; None if the permission allows no more."""
         active = self.client.session().get("activeMatchId")
+        asked = json.loads(self.asked.read_text()) if self.asked.exists() else None
         if active:
+            ours = (self.root / "games" / str(active) / "game.json").exists() or \
+                asked is not None and asked["account"] == self.account
+            if self.account and not ours:
+                raise Stuck(f"account {self.account!r} has a running game that this client did not "
+                            f"start ({active}); finish it yourself first")
             self.log(f"game {active} is already running: resuming it")
-            return self.client.get_game(active)
+            return self.begun(self.client.get_game(active))
+        idle = self.client.idle_timeout_s
+        if asked is not None:
+            if asked["account"] != self.account or time.time() - asked["time"] > idle:
+                # It may have run and expired unseen: it counts as a game without a result.
+                Record(self.root, f"{UNKNOWN}{int(asked['time'])}", asked["account"])
+                self.log("an earlier request for a game was never answered: counted as a game started")
+            self.asked.unlink()     # else the site would still name it: it never began
+        for g in unfinished_games(self.root):
+            if g["account"] != self.account and g["age"] < idle:
+                raise Stuck(f"game {g['id']} of {g['account'] or 'a guest'} may still be running: finish "
+                            f"it, or wait {idle - g['age']:.0f} s until it has timed out")
         if (why := self.quota()) is not None:
             self.log(why)
             return None
-        return self.client.create_game()
+        self.asked.write_text(json.dumps({"time": time.time(), "account": self.account}))
+        try:
+            match = self.begun(self.client.create_game())
+        except self.x.D.HttpError:
+            self.asked.unlink()     # refused: no game
+            raise
+        if self.account and self.client.session().get("activeMatchId") != match["id"]:
+            raise Stuck(f"the site does not show the new game {match['id']} as one of account "
+                        f"{self.account!r}")
+        return match
+
+    def begun(self, match: dict) -> dict:
+        """The game exists, so it counts, whatever happens next."""
+        self.record = Record(self.root, match["id"], self.account)
+        self.asked.unlink(missing_ok=True)
+        return match
 
     def quota(self) -> str | None:
         p, started = self.permission, games_started(self.root)
@@ -582,11 +687,11 @@ class Ladder:
         try:
             match = self.patiently("open a game", self.open_game)
         except self.x.D.HttpError as e:
-            raise Stuck(f"the site refused a game: {e}") from e
+            raise self.refused("a game", e) from e
         if match is None:
             return None
         self.troubles = Counter()
-        self.record = record = Record(self.root, match["id"])
+        record = self.record
         self.follower = Follower(self.x, self.player, self.log)
         if saved := record.matches():
             self.log(f"replaying {len(saved)} saved responses")
@@ -648,8 +753,11 @@ class Ladder:
                 elif e.status in (400, 422):
                     refused.setdefault(revision, []).append(action)
                     self.troubles["refused"] += 1
-                elif e.status not in (404, 410):
-                    raise Stuck(f"the site refused our request: {e}") from e
+                elif e.status in (404, 410):
+                    self.check_signed_in()
+                    conflicts[revision] += 1    # the game is shown but takes no moves: not for ever
+                else:
+                    raise self.refused("our request", e) from e
                 if max(conflicts[revision], len(refused.get(revision, ()))) > MAX_REFUSED:
                     raise Stuck(f"the site turned down {MAX_REFUSED + 1} moves at revision "
                                 f"{revision}") from e
@@ -663,8 +771,8 @@ class Ladder:
             won = view.get("winner") == view.get("human")
         searched = [d["seconds"] for d in made if "value" in d]
         out = {
-            "id": match["id"], "player": self.label, "won": won, "status": match.get("status"),
-            "reason": res.get("reason"), "our_score": res.get("humanScore"),
+            "id": match["id"], "player": self.label, "account": self.account, "won": won,
+            "status": match.get("status"), "reason": res.get("reason"), **ranking(match), "our_score": res.get("humanScore"),
             "their_score": res.get("aiScore"), "seat": tr.human, "revisions": tr.rev, "turns": tr.turn,
             "decisions": len(made), "searched": len(searched),
             "seconds_per_search": round(sum(searched) / max(1, len(searched)), 3),
@@ -680,10 +788,37 @@ class Ladder:
                  f"{out['seconds_per_search']} s a search, troubles: {out['troubles'] or 'none'}")
         if match.get("status") != "completed":
             self.log(f"NOTE: the site ended this game as {match.get('status')!r}, not by its rules")
+        if self.account:
+            change = out["rating_change"]
+            self.log(f"account {self.account!r}: ranked: {out['ranked']}, rating change: "
+                     f"{'not given' if change is None else f'{change:+g}'}")
         return out
+
+    def not_ranked(self, result: dict) -> str | None:
+        """Why this result is not what an account's ranked game should look like."""
+        if not self.account:
+            return None
+        if result["credited_to"] not in (None, self.account):
+            return "the site credits this game to another name than the account's"
+        if result["ranked"] is not True:
+            return "the site does not mark this game as ranked" + (
+                "" if result["ranked"] is False else " (its result says nothing about it)")
+        return None
+
+    def sign_in_check(self) -> int:
+        """Asks the site who we are, and starts nothing."""
+        try:
+            self.check_signed_in()
+        except Stuck as e:
+            self.unfinished(str(e))
+            return 1
+        self.log(f"signed in as {self.account!r}; no game started")
+        return 0
 
     def run(self, games: int) -> int:
         """Up to `games` games; the exit code: 0, or 1 if something needs a look."""
+        if self.account and games == 0:
+            return self.sign_in_check()
         for i in range(games):
             if self.stop():
                 self.log("stopped")
@@ -705,6 +840,9 @@ class Ladder:
                 self.log(f"not starting another game: {', '.join(sorted(bad))} in this one. "
                          f"See {self.record.dir}")
                 return 1
+            if why := self.not_ranked(result):
+                self.log(f"not starting another game: {why}. See {self.record.dir / 'result.json'}")
+                return 1
         return 0
 
     def unfinished(self, why: str):
@@ -715,21 +853,48 @@ class Ladder:
                      f"{max(0, self.client.idle_remaining()):.0f} s are left before it times out.")
             self.log("To go on with it, run the same command again. "
                      f"Its record: {self.record.dir}")
+        elif self.account:
+            for g in unfinished_games(self.root):
+                if (left := self.client.idle_timeout_s - g["age"]) > 0:
+                    self.log(f"Game {g['id']} of {g['account'] or 'a guest'} may still be running: about "
+                             f"{left:.0f} s are left before it times out.")
+        if self.account and isinstance(sys.exception(), SignedOut):
+            self.log("Sign in again in your browser, renew the session file, and run the same command. "
+                     "No other game was started, and none will be as a guest.")
         self.log("=" * 78)
 
 
 # ---- summary ----------------------------------------------------------------------------------
 
+def account_lines(account: str, started: int, rows: list[dict]) -> list[str]:
+    """An account's record: every game begun counts, one without a result as not won."""
+    wins, lost = sum(r["won"] is True for r in rows), sum(r["won"] is False for r in rows)
+    lo, hi = H.wilson(wins, started)
+    changes = [r["rating_change"] for r in rows if r.get("rating_change") is not None]
+    marked = [r.get("ranked") for r in rows]
+    return [f"account {account}: {started} games started, {wins} won, {lost} lost, "
+            f"{started - wins - lost} without a result",
+            f"  won {100 * wins / started:.1f}% of all started, Wilson 95% [{100 * lo:.1f}, {100 * hi:.1f}]",
+            f"  marked ranked by the site: {marked.count(True)}, not ranked: {marked.count(False)}, "
+            f"not said: {started - marked.count(True) - marked.count(False)}",
+            f"  rating change {sum(changes):+g} over {len(changes)} games"
+            + (f"; not given for {started - len(changes)}" if len(changes) < started else "")]
+
+
 def summarize(root: Path) -> str:
     done = [json.loads(p.read_text()) for p in sorted(Path(root).glob("games/*/result.json"))]
+    begun = [json.loads(p.read_text()).get("account") for p in Path(root).glob("games/*/game.json")]
     open_ = len(games_started(root)) - len(done)
     lines = []
-    for label in sorted({r["player"] for r in done}):
-        rows = [r for r in done if r["player"] == label]
+    for account in sorted({a for a in begun if a}):
+        lines += account_lines(account, begun.count(account),
+                               [r for r in done if r.get("account") == account])
+    for account, label in sorted({(r.get("account") or "", r["player"]) for r in done}):
+        rows = [r for r in done if (r.get("account") or "", r["player"]) == (account, label)]
         judged = [r for r in rows if r["won"] is not None]
         wins, n = sum(r["won"] for r in judged), len(judged)
         lo, hi = H.wilson(wins, n)
-        lines.append(label)
+        lines.append(label + (f"  [account {account}]" if account else ""))
         if n:
             lines.append(f"  {n} games, {wins} won: {100 * wins / n:.1f}%, Wilson 95% "
                          f"[{100 * lo:.1f}, {100 * hi:.1f}]")
@@ -756,9 +921,8 @@ def summarize(root: Path) -> str:
 # ---- commands ---------------------------------------------------------------------------------
 
 def logger(root: Path):
-    root.mkdir(parents=True, exist_ok=True)
-
     def log(message: str):
+        root.mkdir(parents=True, exist_ok=True)
         line = f"{datetime.now():%Y-%m-%d %H:%M:%S} {message}"
         print(line, flush=True)
         with open(root / "ladder.log", "a") as f:
@@ -774,14 +938,18 @@ def load_player(spec: str, engines: Engines):
 
 def play_main(args) -> int:
     root = Path(args.dir) / "live"
+    log = logger(root)
     try:        # before the engines, the player or anything else
-        transport, permission = live_transport(args.live, Path(args.permission), root / "cookies.txt")
+        if args.session and args.account is None:
+            raise Refused("--session needs --account")
+        transport, permission = live_transport(args.live, Path(args.permission), root / "cookies.txt",
+                                               args.account, args.session and Path(args.session), log)
     except Refused as e:
         print(f"Refusing to go online: {e}.\nLive play needs both --live and {args.permission}, "
               "written after the site has said yes (README.md, 'Playing on catan.dcog.com: ladder.py').",
               file=sys.stderr)
         return 2
-    log = logger(root)
+    root.mkdir(parents=True, exist_ok=True)
     with open(root / "lock", "w") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -792,10 +960,13 @@ def play_main(args) -> int:
         stop = Stop(Path(args.dir) / "STOP")
         stop.install(log)
         log(f"permission from {permission.approved_by} on {permission.approved_on}; {user_agent(args.contact)}")
-        client = make_client(transport, contact=args.contact, log=log,
+        if args.account:
+            log(f"playing for account {args.account!r}. REMINDER: the account's name or profile on the site "
+                "should say that a bot plays on it")
+        client = make_client(transport, account=args.account, contact=args.contact, log=log,
                              min_interval=permission.min_seconds_between_requests)
         return Ladder(client, engines, load_player(args.player, engines), root, stop=stop, log=log,
-                      permission=permission, label=args.player).run(args.games)
+                      permission=permission, label=args.player, account=args.account).run(args.games)
 
 
 def rehearse_main(args) -> int:
@@ -828,6 +999,10 @@ def main(argv=None) -> int:
     p.add_argument("--live", action="store_true", help="really go online")
     p.add_argument("--permission", default=str(RUNS / "permission.json"))
     p.add_argument("--contact", help="put this address in the User-Agent (default: none)")
+    p.add_argument("--account", metavar="NAME", help="play ranked games for this account of yours, by its "
+                   "username; --games 0 only checks the sign-in (default: play as a guest)")
+    p.add_argument("--session", metavar="FILE", help="the private file with the account's session, never "
+                   f"the session itself (default: {SESSION_FILE})")
     r = sub.add_parser("rehearse", help="play against a stand-in site in this process")
     r.add_argument("--opponent", default="ours:greedy")
     r.add_argument("--first-board", type=int, default=1)

@@ -39,7 +39,7 @@ From `engine/catan.cpp`:
 
 The stand-in site's view and event format, its relabelled and turned boards, and its answers follow `Synth` and `FakeServer` in `tests/test_dcog.py`, rewritten over our engine.
 
-`tools/ladder.py` contains none of their code: it imports `catan/dcog.py` from a separate clone.
+`tools/ladder.py` imports `catan/dcog.py` from a separate clone. It contains none of their code except in `account_client`, whose `session` is `DcogClient.session` rewritten for a signed-in account.
 
 ### Methods, reimplemented
 

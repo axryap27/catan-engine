@@ -5,13 +5,18 @@ tools/ladder.py rehearses against it and train/tests/test_ladder.py tests agains
 FakeSite.request is a DcogClient transport. The site numbers tiles, nodes and edges its own way, may
 turn or mirror the board, and shows the player at `human` what the real site is understood to show:
 no opponent cards, no deck. FakeSite.g is the truth. Faults wraps a transport and breaks it on cue.
+SignedInSite puts sessions in front of it, for the client's account mode, at the level of https requests.
 Nothing here has been compared with the real site: what is assumed is in notes/ladder.md and README.md.
 """
 from __future__ import annotations
 
+import email.message
+import io
 import json
 import math
 import re
+import urllib.request
+import urllib.response
 from collections.abc import Callable
 
 import numpy as np
@@ -71,6 +76,8 @@ class FakeSite:
         self.calls: list[tuple] = []
         self.responses: dict[str, tuple] = {}
         self.applied = 0                # moves of the player the site accepted
+        self.user = self.owner = None   # who asks now, and whose game it is: None is a guest
+        self.ranked = {"rankedEligible": True, "ratingDelta": 12}   # of a signed-in user's result
 
     # ---- a game ----
 
@@ -78,6 +85,7 @@ class FakeSite:
         ce, T = self.ce, self.ce.topology()
         self.seed = self.seeds.pop(0)
         self.g = g = ce.Game(self.seed, variant="dcog1v1")
+        self.owner = self.user
         self.id, self.status, self.revision, self.last_roll = f"sim-{self.seed}", "active", 0, 0
         self.events, self.log, self.touched = [], [], self.clock() if self.clock else 0.0
         rng = np.random.default_rng(self.seed * 7919 + 17)
@@ -224,6 +232,10 @@ class FakeSite:
                            "reason": "action_limit" if g.capped else
                            "victory" if g.done else self.status,
                            "humanScore": g.vp[self.human], "aiScore": g.vp[1 - self.human]}
+            if self.owner:
+                m["result"].update({"username": self.owner["username"], "claimed": True, **self.ranked})
+        if self.owner:
+            m["user"] = self.owner
         return json.loads(json.dumps(m))
 
     # ---- the protocol ----
@@ -245,9 +257,10 @@ class FakeSite:
         self.calls.append((method, path, json.loads(json.dumps(body)), dict(headers),
                            self.clock() if self.clock else 0.0))
         self.settle()
-        active = self.g is not None and self.status == "active"
+        mine = self.g is not None and self.owner == self.user
+        active = mine and self.status == "active"
         if (method, path) == ("GET", "/api/session"):
-            return 200, {"user": None, "xEnabled": False, "idleTimeoutMs": int(1000 * self.idle),
+            return 200, {"user": self.user, "xEnabled": False, "idleTimeoutMs": int(1000 * self.idle),
                          "activeMatchId": self.id if active else None}, {}
         command = (body or {}).get("commandId")
         if command in self.responses:
@@ -258,7 +271,7 @@ class FakeSite:
                 self.run_opponent(self.think or math.inf)
             return self.answer(command, 0)
         m = re.fullmatch(r"/api/games/([^/]+)(/actions)?", path)
-        if not m or self.g is None or m.group(1) != self.id:
+        if not m or not mine or m.group(1) != self.id:
             return 404, {"error": "not found", "code": "not_found"}, {}
         if method == "GET":
             start = self.revision
@@ -301,6 +314,65 @@ class FakeSite:
         out = 200, self.match(events), {}
         self.responses[command] = out
         return out
+
+
+class SignedInSite(urllib.request.HTTPSHandler):
+    """A site with sessions, as the https handler of ladder_account's opener: no socket is opened.
+    sessions: secret -> user; the secret comes in the cookie or header `name`. `at` maps the n-th
+    posted move to what happens then:
+
+    expire: the session ends, and requests without one get a 401; vanish: it ends, and the site sees
+    a guest; clear: it ends with a Set-Cookie; renew: the answer renews the cookie to `renewed`;
+    away: a redirect to another host; home: one within the site; quote: a 400 whose text repeats the
+    request's secret; burst: an exception that does."""
+
+    def __init__(self, inner, site: FakeSite, sessions: dict[str, dict], *, name: str = "sid",
+                 at: dict[int, str] | None = None, renewed: str = ""):
+        super().__init__()
+        self.inner, self.site, self.sessions, self.name = inner, site, dict(sessions), name
+        self.at, self.renewed, self.moves, self.strict = dict(at or {}), renewed, 0, False
+        self.seen: list[tuple[str, str, dict]] = []     # method, whole URL, headers of every request
+
+    def https_open(self, req):
+        headers = {k.lower(): v for k, v in req.header_items()}
+        self.seen.append((req.get_method(), req.full_url, headers))
+        cookies = dict(c.split("=", 1) for c in headers.get("cookie", "").split("; ") if "=" in c)
+        secret = cookies.get(self.name) or headers.get(self.name.lower())
+        path, event, extra = req.selector, None, []
+        if path.endswith("/actions"):
+            event = self.at.pop(self.moves, None)
+            self.moves += 1
+        if event in ("expire", "vanish", "clear"):
+            user = self.sessions.pop(secret)
+            self.strict = event == "expire"
+            if event == "clear":
+                self.sessions["-"], extra = user, [("Set-Cookie", f"{self.name}=; Max-Age=0; Path=/")]
+                secret = "-"        # this one answer still counts
+        if event == "renew":
+            self.sessions[self.renewed] = self.sessions.pop(secret)
+            extra, secret = [("Set-Cookie", f"{self.name}={self.renewed}; HttpOnly; Path=/")], self.renewed
+        if event == "burst":
+            raise ValueError(f"Invalid header value {secret!r}")
+        if event in ("away", "home"):
+            to = "https://evil.example/login" if event == "away" else "/login"
+            return self.reply(req, 302, None, [("Location", to)])
+        if event == "quote":
+            return self.reply(req, 400, {"error": f"bad cookie {secret} of a@b.example", "code": secret}, [])
+        self.site.user = self.sessions.get(secret)
+        if self.strict and self.site.user is None:
+            return self.reply(req, 401, {"error": "signed out", "code": "unauthorized"}, [])
+        status, data, got = self.inner.request(req.get_method(), path, json.loads(req.data) if req.data
+                                               else None, headers, req.timeout)
+        return self.reply(req, status, data, [*got.items(), *extra])
+
+    @staticmethod
+    def reply(req, status, data, headers):
+        h = email.message.Message()
+        for k, v in headers:
+            h[k] = v
+        r = urllib.response.addinfourl(io.BytesIO(json.dumps(data).encode()), h, req.full_url, status)
+        r.msg = "simulated"
+        return r
 
 
 class Crash(BaseException):

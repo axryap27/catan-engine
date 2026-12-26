@@ -417,7 +417,7 @@ This needs MLX and `CATAN_THEIRS`, as for distillation. Without `sims` the raw n
 
 ### Playing on catan.dcog.com: `ladder.py`
 
-A client that lets a 1v1 player play guest games on catan.dcog.com. **It is offline by default.** The site's terms ask for permission before an automated client connects, so `play` refuses to open a connection unless it gets both `--live` and a permission file, which you write by hand after the site has said yes. It has never been run against the real site.
+A client that lets a 1v1 player play on catan.dcog.com, as a guest or for your own account. **It is offline by default.** The site's terms ask for permission before an automated client connects, so `play` refuses to open a connection unless it gets both `--live` and a permission file, which you write by hand after the site has said yes. It has never been run against the real site.
 
 ```bash
 # Offline: whole games against a stand-in site inside the process.
@@ -429,7 +429,7 @@ caffeinate -i .venv/bin/python tools/ladder.py play --live --games 1
 .venv/bin/python tools/ladder.py summary
 ```
 
-The permission file is `runs/ladder/permission.json`. All keys are required, unknown keys are refused, and the limits are enforced:
+The permission file is `runs/ladder/permission.json`. All these keys are required, unknown keys are refused, and the limits are enforced:
 
 ```json
 {"site": "catan.dcog.com", "approved_by": "<who said yes>", "approved_on": "YYYY-MM-DD",
@@ -444,6 +444,38 @@ It needs `CATAN_THEIRS` (it imports the other project's site client, `catan/dcog
 - **Stopping:** Ctrl-C once, or `touch runs/ladder/STOP`, stops after the current game. A second Ctrl-C leaves at once.
 - **Resuming:** after a crash or a sleep, run the same command. The site names the running game, and the saved responses restore its history. The client never resigns. If it cannot go on, it says so, with the time left before the site's idle timeout.
 - **Records:** `runs/ladder/live/games/<id>/` holds every response, each decision with the search's evaluation, and the result. `summary` prints games, wins and a Wilson interval.
+
+#### Ranked games for your own account
+
+`--account NAME` plays for the account you are signed in to. It is a separate choice with a separate permission: the site must have agreed to a bot playing **ranked games on that account**, and the permission file must say so with one more key, `"ranked_account": "NAME"`. A file without it still allows guest games, and only those. The account's name or profile should also say that a bot plays on it; the client reminds you.
+
+You sign in yourself, in your own browser. The client never asks for a password, opens a sign-in page, creates an account or reads a browser's cookies. It uses only the session you put in a private file:
+
+1. Ask the site, together with the permission, how a bot should authenticate. If it gives out tokens, use one instead of the browser's session.
+2. Sign in on the site in your browser. Copy the value of its session cookie from the browser's developer tools (Application or Storage, then Cookies). The cookie's name is not known here.
+3. Create the file, then type or paste into it in an editor, so that the session never appears in a command:
+   ```bash
+   mkdir -p -m 700 ~/.catan-ladder && (umask 077; touch ~/.catan-ladder/session.json)
+   nano ~/.catan-ladder/session.json
+   ```
+   ```json
+   {"site": "catan.dcog.com", "account": "NAME", "method": "cookie", "cookies": {"<cookie name>": "<value>"}}
+   ```
+   For a token in a request header: `"method": "header", "header": "<name>", "value": "<the whole value>"` instead of `"cookies"`.
+4. Check the sign-in without starting a game, then play one:
+   ```bash
+   .venv/bin/python tools/ladder.py play --live --account NAME --games 0
+   caffeinate -i .venv/bin/python tools/ladder.py play --live --account NAME --games 1
+   .venv/bin/python tools/ladder.py summary
+   ```
+
+**The session file is as sensitive as your password:** whoever has it is signed in as you. Do not share, sync or commit it. To revoke it, sign out on the site (everywhere, if it offers that), then delete the file. Deleting the file alone does not end the session.
+
+- **The file:** refused unless it is yours, has mode 600, is not a link and, inside a git repository, is ignored. `--session FILE` names another place. If the site renews the cookie, the client updates the file.
+- **Where the session goes:** only to `https://catan.dcog.com`. No redirect is followed. It is removed from everything the site answers before that is logged or saved, as are e-mail addresses and every field of the user except the username and rating.
+- **Who is signed in:** the site must name exactly `NAME` before every game and again right after its start. If the session ends in mid-game, the client stops and says how long the game can still be resumed. It never goes on as a guest and never starts a second game. A game you started yourself on the account is left alone, so do not play on the account by hand while the bot does.
+- **Ranking:** `result.json` keeps what the site says about it (`rankedEligible`, `ratingDelta`, and any similar field). After a game the site does not mark as ranked, the client stops.
+- **Every game counts:** `summary` prints for each account the games started, won, lost and without a result, a Wilson interval over all games started, and the rating changes. The permission's limits count guest and account games together.
 
 `tools/ladder_sim.py` is the stand-in site, built from the other project's client and its tests. What the real site does beyond those is unknown.
 
@@ -636,6 +668,7 @@ cmake --preset python && cmake --build --preset python && ctest --preset python 
 | Golden replays | Whole games and encodings are pinned by hash, so any change in play or layout shows up |
 | Leak tests | Redealing hidden cards changes neither the encodings nor the search |
 | Site client (`test_ladder`) | Rebuilt games equal the stand-in site's true game at every decision; every failure, stop and permission rule. Fails if a socket is opened |
+| Account play (`test_ladder_account`) | Every refusal of a session, file or permission, and a session that ends in mid-game. A planted session never appears in any output, file or request to another host |
 | Parity | C++ and MLX networks against PyTorch; fused Metal kernels against plain MLX |
 | Thread independence | The same matches, rollouts and self-play for any thread count |
 
